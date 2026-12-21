@@ -1,0 +1,114 @@
+name: Publish Auto-Update Bundle
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release-rolling
+  cancel-in-progress: true
+
+jobs:
+  publish-rolling:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck and build app bundles
+        run: npm run typecheck && npm run build
+
+      - name: Stage update bundle and manifest
+        id: stage
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const electronPkg = JSON.parse(fs.readFileSync("node_modules/electron/package.json", "utf8"));
+            const commit = process.env.COMMIT_SHA.toLowerCase();
+            const shortCommit = commit.slice(0, 7);
+            const builtAt = new Date().toISOString();
+            const stageDir = path.join("update-stage", "app");
+            fs.rmSync("update-stage", { recursive: true, force: true });
+            fs.mkdirSync(stageDir, { recursive: true });
+            fs.writeFileSync(
+              path.join(stageDir, "package.json"),
+              JSON.stringify({ name: pkg.name, productName: "Chud Code", version: pkg.version, main: pkg.main, private: true }, null, 2)
+            );
+            fs.writeFileSync(
+              path.join(stageDir, "build-info.json"),
+              JSON.stringify({ version: pkg.version, commit, shortCommit, builtAt, electronVersion: electronPkg.version, channel: "rolling" }, null, 2)
+            );
+            fs.cpSync("dist", path.join(stageDir, "dist"), { recursive: true });
+            fs.cpSync("dist-electron", path.join(stageDir, "dist-electron"), { recursive: true });
+            if (fs.existsSync("dist-mobile")) {
+              fs.cpSync("dist-mobile", path.join(stageDir, "dist-mobile"), { recursive: true });
+            }
+          '
+          (cd update-stage/app && zip -r -q ../../app-bundle.zip .)
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const { execFileSync } = require("node:child_process");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const electronPkg = JSON.parse(fs.readFileSync("node_modules/electron/package.json", "utf8"));
+            const commit = process.env.COMMIT_SHA.toLowerCase();
+            const shortCommit = commit.slice(0, 7);
+            const builtAt = new Date().toISOString();
+            const buf = fs.readFileSync("app-bundle.zip");
+            const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+            let notes = "";
+            try {
+              notes = execFileSync("git", ["log", "-1", "--pretty=%s"], { encoding: "utf8" }).trim().slice(0, 300);
+            } catch {}
+            const manifest = {
+              schemaVersion: 1,
+              version: pkg.version,
+              commit,
+              shortCommit,
+              builtAt,
+              electronVersion: electronPkg.version,
+              asset: "app-bundle.zip",
+              url: `https://github.com/${process.env.REPO}/releases/download/rolling/app-bundle.zip`,
+              size: buf.length,
+              sha256,
+              notes,
+            };
+            fs.writeFileSync("update-manifest.json", JSON.stringify(manifest, null, 2));
+            console.log("Prepared manifest:", manifest);
+          '
+
+      - name: Upload assets to rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view rolling >/dev/null 2>&1; then
+            gh release create rolling \
+              --title "Auto-Update Channel (rolling)" \
+              --notes "Automated rolling app-bundle builds used by Chud Code's built-in auto-updater on launch. For fresh installs, download the full Windows zip from the latest versioned release." \
+              --latest=false \
+              app-bundle.zip update-manifest.json
+          else
+            gh release upload rolling app-bundle.zip update-manifest.json --clobber
+          fi

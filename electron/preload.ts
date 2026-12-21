@@ -142,6 +142,9 @@ const api: CommandDeckAPI = {
   roadmapHostStatus: () => ipcRenderer.invoke('roadmap:host-status'),
   focusMainSession: (sessionId: string) => ipcRenderer.invoke('main:focus-session', sessionId),
   relaunchApp: () => ipcRenderer.invoke('app:relaunch'),
+  getAutoUpdateStatus: () => ipcRenderer.invoke('update:status'),
+  checkForUpdates: () => ipcRenderer.invoke('update:check'),
+  restartAndUpdate: () => ipcRenderer.invoke('update:restart'),
   onStreamEvent: (cb: (event: StreamEventPayload) => void) => {
     const listener = (_evt: Electron.IpcRendererEvent, payload: StreamEventPayload) => cb(payload);
     ipcRenderer.on('stream:event', listener);

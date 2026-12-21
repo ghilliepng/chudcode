@@ -699,6 +699,8 @@ export interface AppSettings {
   autoSettleAfterDays?: number | null;
   /** Selected project ids scoping the Threads sidebar (empty = All projects). */
   sidebarProjectScopeIds?: string[];
+  /** Auto-check GitHub Releases for app updates on launch (automatically skipped in source checkouts; default on). */
+  autoUpdate?: boolean;
   /** Auto-compact context threshold percentage: null/undefined = CLI default, 0 = off, 20-95 = custom % */
   autoCompactPct?: number | null;
   /** Idle compaction test mode (off by default). */
@@ -819,6 +821,27 @@ export interface SessionContextBreakdown {
   };
 }
 
+export type AutoUpdateStateKind =
+  | 'idle'
+  | 'disabled'
+  | 'checking'
+  | 'up-to-date'
+  | 'downloading'
+  | 'ready'
+  | 'runtime-update-required'
+  | 'error';
+
+export interface AutoUpdateStatus {
+  state: AutoUpdateStateKind;
+  currentCommit?: string;
+  targetVersion?: string;
+  targetCommit?: string;
+  notes?: string;
+  releasesUrl?: string;
+  reason?: string;
+  error?: string;
+}
+
 export interface StreamEventPayload {
   type:
     | 'state-sync'
@@ -839,9 +862,11 @@ export interface StreamEventPayload {
     | 'session-approval-resolved'
     | 'idle-compact-status'
     | 'main-focus-session'
-    | 'codex-status';
+    | 'codex-status'
+    | 'auto-update-status';
   session?: Session;
   idleCompactStatus?: IdleCompactStatus;
+  autoUpdateStatus?: AutoUpdateStatus;
   entry?: UsageLedgerEntry;
   provider?: ProviderId;
   rateLimitMessage?: string;
@@ -1204,5 +1229,8 @@ export interface CommandDeckAPI {
   roadmapHostStatus: () => Promise<RoadmapHostStatus>;
   focusMainSession: (sessionId: string) => Promise<void>;
   relaunchApp: () => Promise<void>;
+  getAutoUpdateStatus: () => Promise<AutoUpdateStatus>;
+  checkForUpdates: () => Promise<AutoUpdateStatus>;
+  restartAndUpdate: () => Promise<boolean>;
   onStreamEvent: (cb: (event: StreamEventPayload) => void) => () => void;
 }

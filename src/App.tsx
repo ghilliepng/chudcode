@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type {
   AppSettings,
+  AutoUpdateStatus,
   ChatFileAttachment,
   ConfirmationDecision,
   ConnectorInfo,
@@ -224,6 +225,8 @@ export default function App() {
   const [requestedDiffFile, setRequestedDiffFile] = useState<{ path: string; nonce: number } | null>(null);
   const [settingsTab, setSettingsTab] = useState<'themes' | 'clis' | 'discord' | 'remote' | null>(null);
   const [remoteStatus, setRemoteStatus] = useState<RemoteControlStatus | null>(null);
+  const [autoUpdateStatus, setAutoUpdateStatus] = useState<AutoUpdateStatus | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState<string | null>(null);
   const [importClaudeOpen, setImportClaudeOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const usageRefreshTimerRef = useRef<number | null>(null);
@@ -535,6 +538,11 @@ export default function App() {
         setPendingConfirmations((prev) => removeConfirmation(prev, sid, reqId));
       } else if (ev.type === 'remote-status-changed' && ev.remoteStatus) {
         setRemoteStatus(ev.remoteStatus);
+      } else if (ev.type === 'auto-update-status' && ev.autoUpdateStatus) {
+        setAutoUpdateStatus(ev.autoUpdateStatus);
+        if (ev.autoUpdateStatus.state === 'ready' || ev.autoUpdateStatus.state === 'runtime-update-required') {
+          setUpdateBannerDismissed(null);
+        }
       } else if (ev.type === 'main-focus-session' && ev.sessionId) {
         const target = sessionsRef.current.find((s) => s.id === ev.sessionId);
         if (target) {
@@ -2973,6 +2981,56 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {autoUpdateStatus &&
+        (autoUpdateStatus.state === 'ready' || autoUpdateStatus.state === 'runtime-update-required') &&
+        updateBannerDismissed !== `${autoUpdateStatus.state}:${autoUpdateStatus.targetCommit || ''}` && (
+          <div className="fixed bottom-4 right-4 z-50 max-w-sm rounded-xl border border-emerald-400/35 bg-slate-950/95 backdrop-blur-md shadow-2xl px-3.5 py-2.5 text-[12px] text-slate-200 flex items-center gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="font-semibold text-emerald-200">
+                {autoUpdateStatus.state === 'ready'
+                  ? `Update ready${autoUpdateStatus.targetCommit ? ` (${autoUpdateStatus.targetCommit})` : ''}`
+                  : `New Chud Code release available${autoUpdateStatus.targetVersion ? ` (v${autoUpdateStatus.targetVersion})` : ''}`}
+              </div>
+              <div className="text-[11px] text-slate-400 truncate">
+                {autoUpdateStatus.state === 'ready'
+                  ? autoUpdateStatus.notes || 'Applies automatically when you restart or close Chud Code.'
+                  : 'Requires a fresh download because the Electron runtime updated.'}
+              </div>
+            </div>
+            {autoUpdateStatus.state === 'ready' ? (
+              <button
+                type="button"
+                onClick={() => void window.commandDeck.restartAndUpdate()}
+                className="shrink-0 px-2.5 py-1 rounded-lg bg-emerald-400 text-slate-950 font-semibold text-[11.5px] hover:bg-emerald-300 transition-colors"
+              >
+                Restart
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() =>
+                  void window.commandDeck.openExternalUrl(
+                    autoUpdateStatus.releasesUrl || 'https://github.com/ghilliepng/chudcode/releases'
+                  )
+                }
+                className="shrink-0 px-2.5 py-1 rounded-lg bg-sky-400 text-slate-950 font-semibold text-[11.5px] hover:bg-sky-300 transition-colors"
+              >
+                Download
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() =>
+                setUpdateBannerDismissed(`${autoUpdateStatus.state}:${autoUpdateStatus.targetCommit || ''}`)
+              }
+              aria-label="Dismiss update notification"
+              className="shrink-0 p-0.5 rounded text-slate-400 hover:text-white"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
     </div>
   );
 }

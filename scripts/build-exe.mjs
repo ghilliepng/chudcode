@@ -139,6 +139,29 @@ async function main() {
     private: true,
   };
   fs.writeFileSync(path.join(appDir, 'package.json'), JSON.stringify(runtimePkg, null, 2), 'utf8');
+  let gitCommit = '';
+  try {
+    gitCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
+  } catch {
+    // ignore if built outside git
+  }
+  let electronVersion = '';
+  try {
+    electronVersion = JSON.parse(
+      fs.readFileSync(path.join(ROOT, 'node_modules', 'electron', 'package.json'), 'utf8')
+    ).version || '';
+  } catch {
+    // ignore
+  }
+  const buildInfo = {
+    version: pkg.version || '1.0.0',
+    commit: gitCommit,
+    shortCommit: gitCommit.slice(0, 7),
+    builtAt: new Date().toISOString(),
+    electronVersion,
+    channel: 'rolling',
+  };
+  fs.writeFileSync(path.join(appDir, 'build-info.json'), JSON.stringify(buildInfo, null, 2), 'utf8');
   syncDistPreservingRecentAssets(path.join(ROOT, 'dist'), path.join(appDir, 'dist'));
   fs.rmSync(path.join(appDir, 'dist-electron'), { recursive: true, force: true });
   fs.rmSync(path.join(appDir, 'dist-mobile'), { recursive: true, force: true });

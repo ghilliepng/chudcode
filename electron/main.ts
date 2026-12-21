@@ -26,6 +26,7 @@ import { sanitizeIdleCompactTest } from '../shared/idleCompact';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LocalStore } from './store';
 import { acquireDataDirLock } from './instanceLock';
+import { AutoUpdaterService } from './autoUpdater';
 import { CliRunner, killProcessTree, resolveProviderBinary } from './cliRunner';
 import { CodexService } from './codexService';
 import { ModelCatalogService } from './modelCatalog';
@@ -129,6 +130,25 @@ if (!dataDirLock.ok) {
   );
   process.exit(0);
 }
+// If a verified update bundle was already staged in resources/app.pending from a prior launch,
+// swap it in before opening windows or constructing store/services.
+{
+  const preLaunchUpdater = new AutoUpdaterService({
+    isPackaged: app.isPackaged,
+    appDir: app.getAppPath(),
+    exePath: process.execPath,
+    dataDir: LocalStore.defaultDataDir(),
+    electronVersion: process.versions.electron,
+    getSettingEnabled: () => true,
+    onStatus: () => {},
+    log: (msg) => logEvent('auto-update', msg),
+  });
+  if (preLaunchUpdater.applyPendingOnLaunchIfNeeded(process.argv)) {
+    dataDirLock.release();
+    app.releaseSingleInstanceLock();
+    process.exit(0);
+  }
+}
 process.on('exit', () => {
   if (dataDirLock.ok) dataDirLock.release();
 });
@@ -140,6 +160,16 @@ app.on('second-instance', () => {
 });
 
 const store = new LocalStore();
+const autoUpdater = new AutoUpdaterService({
+  isPackaged: app.isPackaged,
+  appDir: app.getAppPath(),
+  exePath: process.execPath,
+  dataDir: store.getDataDir(),
+  electronVersion: process.versions.electron,
+  getSettingEnabled: () => store.getSettings().autoUpdate !== false,
+  onStatus: (autoUpdateStatus) => broadcast({ type: 'auto-update-status', autoUpdateStatus }),
+  log: (msg) => logEvent('auto-update', msg),
+});
 const voiceModelsDir = path.join(store.getDataDir(), 'voice-models');
 
 // Voice dictation's model + WASM runtime come through chudvoice:// (electron/voiceModels.ts).
@@ -1937,6 +1967,24 @@ function registerIpcHandlers(): void {
     if (updated) broadcast({ type: 'session-updated', session: updated });
     return updated;
   });
+  handle('update:status', () => autoUpdater.getStatus());
+  handle('update:check', () => autoUpdater.checkAndStage(true));
+  handle('update:restart', () => {
+    if (!autoUpdater.launchSwapAndRelaunch()) return false;
+    logEvent('auto-update', 'restarting app to apply staged update');
+    void remoteServer?.stop();
+    browserBridge.stop();
+    discordRpc.disconnect(true);
+    autoResume?.stop();
+    roadmap?.stop();
+    runner.stopAll();
+    contextInspector.dispose();
+    store.saveNow();
+    if (dataDirLock.ok) dataDirLock.release();
+    app.releaseSingleInstanceLock();
+    app.exit(0);
+    return true;
+  });
   handle('app:relaunch', () => {
     logEvent('app:relaunch', 'requested from the app (Relaunch button / Ctrl+Shift+R / command palette)');
     void remoteServer?.stop();
@@ -2096,6 +2144,7 @@ app.whenReady().then(() => {
     analytics.prewarm();
     runner.prewarmStatuses();
     void codexService.getStatus(false).catch(() => {});
+    void autoUpdater.checkAndStage(false);
     // No /context prewarm: the renderer asks when the Inspector overview is shown (and the disk
     // cache already serves the last result), so no `claude` child starts at launch.
   };
@@ -2125,6 +2174,7 @@ app.on('before-quit', () => {
   runner.stopAll();
   contextInspector.dispose();
   store.saveNow();
+  autoUpdater.applyPendingOnQuit();
 });
 
 app.on('will-quit', () => {
