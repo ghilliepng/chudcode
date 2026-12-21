@@ -362,7 +362,7 @@ function BurndownCalendarChart({
 
         <div
           ref={plotRef}
-          className="relative h-72 flex-1 sm:h-80"
+          className="relative h-72 flex-1 rounded-lg border border-border/60 bg-background/60 sm:h-80"
           onMouseMove={handleMove}
           onMouseLeave={() => {
             hoverPositionRef.current = null;
