@@ -1,0 +1,2295 @@
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  net,
+  Notification,
+  powerMonitor,
+  protocol,
+  screen,
+  session as electronSession,
+  shell,
+} from 'electron';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createProjectFolder, defaultProjectParent } from './projectCreate';
+import { sanitizeProjectGroups } from '../shared/projectGroups';
+import { sanitizeIdleCompactTest } from '../shared/idleCompact';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { LocalStore } from './store';
+import { acquireDataDirLock } from './instanceLock';
+import { CliRunner, killProcessTree, resolveProviderBinary } from './cliRunner';
+import { CodexService } from './codexService';
+import { ModelCatalogService } from './modelCatalog';
+import { codexLimitsForAutoResume } from '../shared/codex';
+import { BrowserBridgeService } from './browserBridge';
+import { DiscordRpcService } from './discordRpc';
+import { RemoteControlService } from './remoteServer';
+import { SessionMgmtService } from './sessionMgmt';
+import { ProjectManagerService } from './projectManager';
+import { AutoResumeService } from './autoResume';
+import {
+  buildHandoffPrompt,
+  getGitDiff,
+  getGitInfo,
+  gitCommit,
+  listGitWorktreePaths,
+  listProjectCommands,
+  listProjectFiles,
+  listProjectSkills,
+} from './gitService';
+import { resolveLocalPaths } from './localPathResolver';
+import { ThumbnailService } from './imageThumbs';
+import { listClaudeMcpServers, sanitizeGeminiMcpShare } from './claudeMcpServers';
+import {
+  discoverLocalConnectors,
+  importClaudeChats,
+  importClaudeLocalHistory,
+  previewClaudeChats,
+} from './claudeImporter';
+import {
+  AGY_USAGE_AFTER_TURN_MIN_INTERVAL_MS,
+  AGY_USAGE_WHILE_RUNNING_MIN_INTERVAL_MS,
+  UsageAnalyticsService,
+} from './usageAnalytics';
+import { ContextInspectorService } from './contextInspector';
+import { getClaudeUsage, setLiveClaudeUsageProvider } from '../src/services/claudeUsage';
+import { LimitLog } from './limitLog';
+import { initCrashLogger, logEvent, watchWindow } from './crashLogger';
+import { createSessionCoalescer, sessionUpdateIntervalMs } from './sessionCoalescer';
+import { createHousekeeping, HOUSEKEEPING_TICK_MS } from './housekeeping';
+import {
+  DANGEROUS_OPEN_EXTS,
+  SAFE_OPEN_EXTS,
+  appPermissionAllowed,
+  isAppPageUrl as isAppPageUrlFor,
+  isSensitiveFile as isSensitiveFileIn,
+  isUserPreviewablePath,
+  isTrustedSender as isTrustedSenderFor,
+  isUncPath,
+  isUnsafeFileUrl,
+  isWithinRoot,
+  normFsPath,
+  safeExternalUrl,
+} from './mainSecurity';
+import { THEME_PRESETS } from '../shared/pricing';
+import { sanitizeVoiceSettings } from '../shared/voice';
+import {
+  VOICE_SCHEME,
+  createVoiceRequestHandler,
+  deleteVoiceModels,
+  getVoiceModelStatus,
+} from './voiceModels';
+import type {
+  AppSettings,
+  ChatFileAttachment,
+  ChudConnectAuthRequest,
+  ConfirmationDecision,
+  GeminiManualUsageInput,
+  CreateSessionRequest,
+  FilePreviewResult,
+  HandoffRequest,
+  PmWindowState,
+  ProjectDirEntry,
+  ProviderId,
+  SendMessageRequest,
+  Session,
+  SessionTriagePatch,
+  StreamEventPayload,
+  UsageAnalyticsRequest,
+} from '../shared/types';
+
+let mainWindow: BrowserWindow | null = null;
+let pmWindow: BrowserWindow | null = null;
+let pmSelectedProjectId: string | null = null;
+let pmBoundsTimer: NodeJS.Timeout | null = null;
+
+// One instance per data folder (AUDIT-PLAN 0.3). Checked before the store is created: a second
+// instance must not even load (it would clean up the first one's temp files and later overwrite its
+// state). process.exit stops this module right here, so nothing below runs.
+if (!app.requestSingleInstanceLock()) process.exit(0);
+const dataDirLock = acquireDataDirLock(LocalStore.defaultDataDir());
+if (!dataDirLock.ok) {
+  dialog.showErrorBox(
+    'Chud Code is already running',
+    `Another Chud Code (${dataDirLock.owner.exe || 'unknown build'}, pid ${dataDirLock.owner.pid || '?'}) is using ` +
+      `${LocalStore.defaultDataDir()}.\n\nClose it first: two copies sharing one data folder lose sessions.`
+  );
+  process.exit(0);
+}
+process.on('exit', () => {
+  if (dataDirLock.ok) dataDirLock.release();
+});
+app.on('second-instance', () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+});
+
+const store = new LocalStore();
+const voiceModelsDir = path.join(store.getDataDir(), 'voice-models');
+
+// Voice dictation's model + WASM runtime come through chudvoice:// (electron/voiceModels.ts).
+// Privileged schemes must be registered before the app is ready.
+protocol.registerSchemesAsPrivileged([
+  { scheme: VOICE_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
+]);
+const thumbnails = new ThumbnailService({ dir: path.join(store.getDataDir(), 'thumbs') });
+const discordRpc = new DiscordRpcService(store);
+let remoteServer: RemoteControlService | null = null;
+let sessionMgmt: SessionMgmtService | null = null;
+let projectManager: ProjectManagerService | null = null;
+let autoResume: AutoResumeService | null = null;
+
+let ipcEventsSent = 0;
+/** See isSessionAttachmentPath (declared up here: broadcast can run while services are constructed). */
+let attachmentPaths: Set<string> | null = null;
+let attachmentPathsBuiltAt = 0;
+let streamEventsReceived = 0;
+
+function sendToRenderer(event: StreamEventPayload): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    ipcEventsSent++;
+    mainWindow.webContents.send('stream:event', event);
+  }
+  if (pmWindow && !pmWindow.isDestroyed()) {
+    ipcEventsSent++;
+    pmWindow.webContents.send('stream:event', event);
+  }
+}
+
+// 'session-updated' events are batched per session before crossing IPC (see sessionCoalescer.ts).
+// Very long sessions (several MB each update) refresh less often so the window can keep up.
+const rendererEvents = createSessionCoalescer(sendToRenderer, (ev) => sessionUpdateIntervalMs(ev.session));
+/** True while every app window is minimised or hidden (see syncWindowVisibility). */
+let windowHidden = false;
+
+function syncWindowVisibility(): void {
+  const mainVisible =
+    !!mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized();
+  const pmVisible =
+    !!pmWindow && !pmWindow.isDestroyed() && pmWindow.isVisible() && !pmWindow.isMinimized();
+  const hidden = !mainVisible && !pmVisible;
+  windowHidden = hidden;
+  rendererEvents.setThrottled(hidden);
+}
+
+/** Last broadcast (status, message count) per session so turn-start/send updates flush immediately. */
+const lastBroadcastTurnSig = new Map<string, string>();
+
+/**
+ * A provider's "you've hit your limit" warning is stale once a turn on it succeeds again, or once
+ * the reset time it named has passed. Clear it then (stored settings + the window).
+ */
+function clearStaleRateLimit(provider: ProviderId, why: string): void {
+  const settings = store.getSettings();
+  const budget = settings.budgets[provider];
+  if (!budget?.rateLimitMessage && !budget?.rateLimitUntil) return;
+  budget.rateLimitMessage = undefined;
+  budget.rateLimitUntil = undefined;
+  store.updateSettings({ budgets: settings.budgets });
+  logEvent('limit:cleared', `${provider} (${why})`);
+  broadcast({ type: 'provider-rate-limit-cleared', provider });
+}
+
+function clearRateLimitAfterGoodTurn(sessionId: string | undefined): void {
+  const s = sessionId ? store.getSession(sessionId) : undefined;
+  if (!s || s.status === 'rate_limited' || s.status === 'error') return;
+  const lastAssistant = [...s.messages].reverse().find((m) => m.role === 'assistant');
+  if (!lastAssistant || lastAssistant.isError) return;
+  clearStaleRateLimit(s.provider, 'a turn succeeded');
+}
+
+function clearExpiredRateLimits(): void {
+  const budgets = store.getSettings().budgets;
+  for (const [prov, b] of Object.entries(budgets)) {
+    if (b?.rateLimitUntil && b.rateLimitUntil <= Date.now()) clearStaleRateLimit(prov as ProviderId, 'reset time passed');
+  }
+}
+
+let idleCompactNoticeAt = 0;
+/** A desktop notification when idle compaction turns itself off after a cache miss (also shown in the Inspector). */
+function notifyIdleCompactOff(event: StreamEventPayload): void {
+  const at = event.idleCompactStatus?.disabledAt;
+  if (event.type !== 'idle-compact-status' || !at || at === idleCompactNoticeAt) return;
+  idleCompactNoticeAt = at;
+  try {
+    if (typeof Notification?.isSupported === 'function' && Notification.isSupported()) {
+      new Notification({
+        title: 'Chud Code: idle compaction turned off',
+        body: event.idleCompactStatus?.disabledReason || 'An idle compaction missed the prompt cache.',
+      }).show();
+    }
+  } catch {
+    // the Inspector shows it too
+  }
+}
+
+/** Gemini quota moves when a Gemini turn ends: read `agy usage` a few seconds later (Google's count lags a little). */
+const GEMINI_AFTER_TURN_DELAY_MS = 5_000;
+function refreshGeminiUsageAfterTurn(sessionId: string | undefined): void {
+  if (!sessionId || store.getSession(sessionId)?.provider !== 'antigravity') return;
+  setTimeout(() => {
+    void analytics.refreshGeminiLive(AGY_USAGE_AFTER_TURN_MIN_INTERVAL_MS).catch(() => {});
+  }, GEMINI_AFTER_TURN_DELAY_MS).unref?.();
+}
+
+/** While a Gemini session is working, its usage is read every minute so long turns show up as they go. */
+function refreshGeminiUsageWhileRunning(): void {
+  const busy = store.getSnapshot().sessions.some((s) => s.provider === 'antigravity' && s.status === 'running');
+  if (busy) void analytics.refreshGeminiLive(AGY_USAGE_WHILE_RUNNING_MIN_INTERVAL_MS).catch(() => {});
+}
+
+function broadcast(event: StreamEventPayload): void {
+  notifyIdleCompactOff(event);
+  if (event.type === 'run-finished') {
+    clearRateLimitAfterGoodTurn(event.sessionId);
+    refreshGeminiUsageAfterTurn(event.sessionId);
+  }
+  if ((event.type === 'session-updated' || event.type === 'session-created') && event.session) {
+    if (event.session.messagesLoaded !== false && store.isSessionLoaded(event.session.id)) {
+      store.markSessionDirty(event.session.id);
+    }
+    noteSessionAttachments(event.session, event.type === 'session-created');
+  }
+  streamEventsReceived++;
+  rendererEvents.push(event);
+  if (event.type === 'session-updated' && event.session) {
+    const sig = `${event.session.status}:${event.session.messages?.length ?? 0}`;
+    if (lastBroadcastTurnSig.get(event.session.id) !== sig) {
+      lastBroadcastTurnSig.set(event.session.id, sig);
+      rendererEvents.flushSession(event.session.id);
+    }
+  }
+  discordRpc.notifyStateChanged();
+  remoteServer?.forwardStreamEvent(event);
+  sessionMgmt?.observe(event);
+  projectManager?.observe(event);
+  autoResume?.observe(event);
+}
+
+initCrashLogger(() => ({
+  windows: BrowserWindow.getAllWindows().length,
+  streamEventsReceived,
+  ipcEventsSent,
+  pendingSessionUpdates: rendererEvents.pendingCount(),
+}));
+
+const analytics = new UsageAnalyticsService(store, broadcast);
+const contextInspector = new ContextInspectorService(store, broadcast);
+const browserBridge = new BrowserBridgeService(store.getDataDir(), broadcast);
+const runner = new CliRunner(store, broadcast, browserBridge);
+// GPT sessions: Codex CLI status, models and ChatGPT-plan rate limits (codexService.ts).
+const codexService = new CodexService({
+  resolveBinary: (force) => resolveProviderBinary('codex', store.getSettings().customCliPaths.codex, force),
+  killTree: (child) => killProcessTree(child),
+  dataDir: store.getDataDir(),
+  onRateLimits: () => analytics.refreshCodexBars(),
+  onStatus: (codexStatus) => broadcast({ type: 'codex-status', codexStatus }),
+});
+runner.setCodexService(codexService);
+// Claude and Gemini model lists, read from their CLIs so new releases show up without a rebuild.
+const modelCatalog = new ModelCatalogService(() => store.getSettings().customCliPaths?.antigravity);
+analytics.setCodexBarsProvider(() => codexService.getRateLimitBars());
+/** GPT usage: every minute while a GPT session works, every 10 minutes otherwise (only once Codex is signed in). */
+function refreshCodexUsage(): void {
+  if (codexService.getCachedStatus().state !== 'ok') return;
+  const busy = store.getSnapshot().sessions.some((s) => s.provider === 'codex' && s.status === 'running');
+  void codexService.refreshRateLimits(busy ? 60_000 : 10 * 60_000).catch(() => {});
+}
+// Imports leave sessions alone while a turn runs in them.
+store.setSessionBusyCheck((sessionId) => runner.isSessionBusy(sessionId));
+// Claude limits come from an idle live Claude process when one exists (OAuth endpoint otherwise)
+setLiveClaudeUsageProvider(() => runner.requestLiveClaudeUsage());
+const limitLog = new LimitLog(() => store.getDataDir());
+/** Also catches what other apps spend while Chud Code is open, for `npm run limit:report`. */
+const logClaudeLimits = (): void => {
+  getClaudeUsage().then(
+    (snapshot) => limitLog.poll(snapshot),
+    () => {} // signed out or offline: nothing to record
+  );
+};
+// Claude-desktop-compatible session tools (ccd_session / ccd_session_mgmt), served in-process.
+const getClaudeLimitsForTools = async () => (await getClaudeUsage()).limits;
+const getLocalGeminiBarsForTools = async () =>
+  (await analytics.getAnalytics({ timeframe: '90d', providerFilter: 'all', projectFilter: 'all' })).limits.filter(
+    (b) => b.provider === 'antigravity' || b.provider === 'gemini'
+  );
+sessionMgmt = new SessionMgmtService(store, runner, broadcast, {
+  getClaudeLimits: getClaudeLimitsForTools,
+  // Local tracking plus the latest `agy usage` reading (getAnalytics may run `agy usage`, never `agy -p`).
+  getLocalGeminiBars: getLocalGeminiBarsForTools,
+  getCodexModels: () => codexService.getModels().map((m) => m.id),
+  getCatalogModels: () => [...modelCatalog.get().claude, ...modelCatalog.get().gemini].map((m) => m.id),
+  getCodexModelInfo: (id) => codexService.getModelInfo(id),
+  getCodexBars: () => codexService.getRateLimitBars(),
+});
+runner.setSdkMcpHost(sessionMgmt);
+projectManager = new ProjectManagerService(store, broadcast, {
+  getPendingConfirmations: () => runner.getPendingConfirmations(),
+  getPendingApprovals: () => sessionMgmt?.getPendingApprovals() || [],
+  isSessionBusy: (sid) => runner.isSessionBusy(sid),
+  getBackgroundTaskCount: (sid) => runner.getBackgroundTaskCount(sid),
+  getClaudeLimits: getClaudeLimitsForTools,
+  getLocalGeminiBars: getLocalGeminiBarsForTools,
+});
+runner.setPmContextProvider((session) => projectManager!.buildPromptContext(session));
+// Continues Claude and GPT sessions after a usage-limit reset, through the same send path as the composer.
+autoResume = new AutoResumeService({
+  store,
+  send: (sessionId, prompt, origin) => runner.sendMessage({ sessionId, prompt }, { origin, autoResume: true }),
+  isBusy: (sessionId) => runner.isSessionBusy(sessionId),
+  getLimits: async (session) =>
+    session.provider === 'codex'
+      ? // account/rateLimits/read runs no model turn.
+        codexLimitsForAutoResume(await codexService.refreshRateLimits(0))
+      : (await getClaudeUsage()).limits,
+  emit: broadcast,
+});
+runner.setAutoResumeHooks(autoResume);
+remoteServer = new RemoteControlService(store, runner, broadcast, undefined, analytics);
+
+const userAuthorizedFiles = new Set<string>();
+const isSensitiveFile = (absPath: string): boolean => isSensitiveFileIn(absPath, store.getDataDir());
+
+function authorizeUserFile(filePath?: string): void {
+  if (!filePath || isUncPath(filePath)) return;
+  try {
+    userAuthorizedFiles.add(normFsPath(filePath));
+  } catch {
+    // ignore
+  }
+}
+
+/** Allowed local read path, or an ordinary file the user is opening themselves (see isUserPreviewablePath). */
+function canUserOpenPath(abs: string): boolean {
+  if (isAllowedLocalReadPath(abs)) return true;
+  if (isSensitiveFile(abs)) return false;
+  return isUserPreviewablePath(abs, os.homedir(), process.env.LOCALAPPDATA);
+}
+
+const HTML_PREVIEW_PARTITION = 'chudhtmlpreview';
+
+function fileUrlToPathSafe(url: string | undefined): string | null {
+  if (!url) return null;
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'file:' || u.host) return null; // no UNC / remote hosts
+    return fileURLToPath(u);
+  } catch {
+    return null;
+  }
+}
+
+/** A file:// URL to an existing .html/.htm file the app may read (inside a project, not sensitive). */
+function htmlPreviewPathOk(url: string | undefined): boolean {
+  const fp = fileUrlToPathSafe(url);
+  if (!fp || !/\.html?$/i.test(fp)) return false;
+  try {
+    const real = fs.realpathSync.native(fp);
+    return fs.statSync(real).isFile() && isAllowedLocalReadPath(real);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Normalised paths of every attachment referenced by a session message, so the read check below
+ * doesn't scan every message of every session. New attachments arrive at the end of a session (and
+ * are added from its updates); a path that isn't found triggers a rebuild (at most every 2 s), and the
+ * set is rebuilt at least once a minute so removed sessions drop out.
+ */
+function addAttachmentPath(set: Set<string>, p: string | undefined): void {
+  if (!p) return;
+  try {
+    set.add(normFsPath(p));
+  } catch {
+    // ignore unusable paths
+  }
+}
+
+function rebuildAttachmentPaths(): Set<string> {
+  const set = new Set<string>();
+  for (const sess of store.getSnapshot().sessions) {
+    if (sess.messagesLoaded === false) {
+      for (const p of sess.attachmentPaths || []) addAttachmentPath(set, p);
+      continue;
+    }
+    for (const msg of sess.messages) {
+      if (!msg.attachments) continue;
+      for (const att of msg.attachments) addAttachmentPath(set, att.path);
+    }
+  }
+  attachmentPaths = set;
+  attachmentPathsBuiltAt = Date.now();
+  return set;
+}
+
+function noteSessionAttachments(session: Session, wholeSession: boolean): void {
+  const set = attachmentPaths;
+  if (!set) return; // built on first use
+  if (session.messagesLoaded === false) {
+    for (const p of session.attachmentPaths || []) addAttachmentPath(set, p);
+    return;
+  }
+  const msgs = session.messages || [];
+  for (let i = wholeSession ? 0 : Math.max(0, msgs.length - 3); i < msgs.length; i++) {
+    for (const att of msgs[i].attachments || []) addAttachmentPath(set, att.path);
+  }
+}
+
+function isSessionAttachmentPath(norm: string): boolean {
+  const now = Date.now();
+  let set = attachmentPaths && now - attachmentPathsBuiltAt < 60_000 ? attachmentPaths : rebuildAttachmentPaths();
+  if (set.has(norm)) return true;
+  if (now - attachmentPathsBuiltAt < 2000) return false;
+  set = rebuildAttachmentPaths();
+  return set.has(norm);
+}
+
+/** Git worktree roots discovered for known workspace projects/sessions (e.g. sibling worktrees). */
+const discoveredWorktreeRoots = new Set<string>();
+
+async function listAllowedWorktrees(root: string): Promise<string[]> {
+  if (!root || isUncPath(root) || !isAllowedLocalReadPath(root)) return [];
+  const wts = await listGitWorktreePaths(root);
+  for (const wt of wts) {
+    if (!isUncPath(wt)) discoveredWorktreeRoots.add(wt);
+  }
+  return wts;
+}
+
+function isAllowedLocalReadPath(rawPath: string): boolean {
+  if (!rawPath || isUncPath(rawPath)) return false;
+  let abs: string;
+  try {
+    abs = path.resolve(rawPath);
+  } catch {
+    return false;
+  }
+  if (isSensitiveFile(abs)) return false;
+  const norm = normFsPath(abs);
+  if (userAuthorizedFiles.has(norm)) return true;
+
+  const snap = store.getSnapshot();
+  if (snap.settings.wallpaperPath && norm === normFsPath(snap.settings.wallpaperPath)) {
+    return true;
+  }
+  for (const proj of snap.projects) {
+    if (proj.path && isWithinRoot(abs, proj.path)) return true;
+  }
+  for (const sess of snap.sessions) {
+    if (sess.cwd && isWithinRoot(abs, sess.cwd)) return true;
+    if (sess.worktree?.path && isWithinRoot(abs, sess.worktree.path)) return true;
+  }
+  for (const wt of discoveredWorktreeRoots) {
+    if (isWithinRoot(abs, wt)) return true;
+  }
+  const dataDir = store.getDataDir();
+  if (
+    isWithinRoot(abs, path.join(dataDir, 'attachments')) ||
+    isWithinRoot(abs, path.join(dataDir, 'model-cache')) ||
+    isWithinRoot(abs, path.join(dataDir, 'scratch'))
+  ) {
+    return true;
+  }
+  const home = os.homedir();
+  if (isWithinRoot(abs, path.join(home, '.gemini'))) return true;
+  if (
+    isWithinRoot(abs, path.join(home, '.claude', 'projects')) ||
+    isWithinRoot(abs, path.join(home, '.claude', 'skills')) ||
+    isWithinRoot(abs, path.join(home, '.claude', 'agents')) ||
+    isWithinRoot(abs, path.join(home, '.claude', 'commands')) ||
+    norm === normFsPath(path.join(home, '.claude', 'CLAUDE.md'))
+  ) {
+    return true;
+  }
+  // Allow attachments already referenced in existing sessions
+  return isSessionAttachmentPath(norm);
+}
+
+function sanitizeSettingsForRenderer(settings: AppSettings): AppSettings {
+  if (!settings.remoteControl) return settings;
+  const { pairedDevices: _omitDevices, token: _omitToken, connect, ...safeRemote } = settings.remoteControl;
+  const safeConnect = connect
+    ? (() => {
+        const { authToken: _omitAuth, ...restConnect } = connect;
+        return restConnect;
+      })()
+    : undefined;
+  return {
+    ...settings,
+    remoteControl: {
+      ...safeRemote,
+      token: '',
+      connect: safeConnect,
+    },
+  };
+}
+
+function readImageAsDataUrl(filePath?: string): string | null {
+  if (!filePath) return null;
+  try {
+    const cleanPath = filePath.replace(/^file:\/\//i, '').replace(/^\/([a-zA-Z]:)/, '$1').trim();
+    if (!canUserOpenPath(cleanPath)) return null;
+    const ext = path.extname(cleanPath).toLowerCase();
+    const allowed: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+      '.bmp': 'image/bmp',
+      '.svg': 'image/svg+xml',
+    };
+    const mime = allowed[ext];
+    if (!mime) return null;
+    if (!fs.existsSync(cleanPath)) return null;
+    const stat = fs.statSync(cleanPath);
+    // Cap inline image reads at 25MB for safety
+    if (!stat.isFile() || stat.size > 25 * 1024 * 1024) return null;
+    const data = fs.readFileSync(cleanPath);
+    return `data:${mime};base64,${data.toString('base64')}`;
+  } catch {
+    return null;
+  }
+}
+
+function resolveWallpaperUrl(filePath?: string): string | null {
+  if (!filePath) return null;
+  // In packaged builds (file:// renderer origin), Chromium loads local file:// images natively in <5ms
+  // without base64-encoding megabytes across IPC. Keep data URLs in dev mode (http:// origin).
+  if (!process.env.VITE_DEV_SERVER_URL) {
+    try {
+      const cleanPath = filePath.replace(/^file:\/\//i, '').replace(/^\/([a-zA-Z]:)/, '$1').trim();
+      if (!isAllowedLocalReadPath(cleanPath)) return null;
+      const ext = path.extname(cleanPath).toLowerCase();
+      if (!['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg'].includes(ext)) return null;
+      if (!fs.existsSync(cleanPath)) return null;
+      const stat = fs.statSync(cleanPath);
+      if (!stat.isFile()) return null;
+      return `${pathToFileURL(cleanPath).toString()}?t=${Math.floor(stat.mtimeMs)}`;
+    } catch {
+      return null;
+    }
+  }
+  return readImageAsDataUrl(filePath);
+}
+
+function getActiveSidebarBg(): string {
+  const s = store.getSettings();
+  if (s.themePreset === 'custom') {
+    return s.customTheme?.sidebarBg || '#0f131c';
+  }
+  return THEME_PRESETS[s.themePreset]?.colors.sidebarBg || '#0f131c';
+}
+
+function getActiveBgBase(): string {
+  const s = store.getSettings();
+  if (s.themePreset === 'custom') {
+    return s.customTheme?.bgBase || '#0b0e14';
+  }
+  return THEME_PRESETS[s.themePreset]?.colors.bgBase || '#0b0e14';
+}
+
+function syncTitleBarOverlay(): void {
+  const overlay = {
+    color: getActiveSidebarBg(),
+    symbolColor: '#cbd5e1',
+    height: 35,
+  };
+  for (const win of [mainWindow, pmWindow]) {
+    if (!win || win.isDestroyed()) continue;
+    try {
+      win.setTitleBarOverlay(overlay);
+    } catch {
+      // ignore on platforms without titleBarOverlay
+    }
+  }
+}
+
+const execFileAsync = promisify(execFile);
+
+function parseBlenderVersionScore(exePath: string): number {
+  const m = /(\d+)\.(\d+)(?:\.(\d+))?/.exec(exePath);
+  if (!m) return 0;
+  return Number(m[1]) * 10000 + Number(m[2]) * 100 + Number(m[3] || 0);
+}
+
+function findLocalBlenderExe(): string | null {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const addIfExists = (p: string) => {
+    const key = p.toLowerCase();
+    if (seen.has(key)) return;
+    if (fs.existsSync(p)) {
+      seen.add(key);
+      found.push(p);
+    }
+  };
+
+  const scanParentDir = (parentDir: string) => {
+    if (!fs.existsSync(parentDir)) return;
+    addIfExists(path.join(parentDir, 'blender.exe'));
+    try {
+      for (const entry of fs.readdirSync(parentDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        addIfExists(path.join(parentDir, entry.name, 'blender.exe'));
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const drives = ['C:', 'D:', 'E:', 'F:'].filter((d) => fs.existsSync(`${d}\\`));
+  for (const drv of drives) {
+    scanParentDir(path.join(`${drv}\\`, 'Program Files', 'Blender Foundation'));
+    scanParentDir(path.join(`${drv}\\`, 'AI', 'Blender'));
+    scanParentDir(path.join(`${drv}\\`, 'Blender'));
+    addIfExists(path.join(`${drv}\\`, 'Program Files (x86)', 'Steam', 'steamapps', 'common', 'Blender', 'blender.exe'));
+    addIfExists(path.join(`${drv}\\`, 'SteamLibrary', 'steamapps', 'common', 'Blender', 'blender.exe'));
+    addIfExists(path.join(`${drv}\\`, 'Games', 'Steam', 'steamapps', 'common', 'Blender', 'blender.exe'));
+  }
+
+  if (found.length > 0) {
+    found.sort((a, b) => parseBlenderVersionScore(b) - parseBlenderVersionScore(a));
+    return found[0];
+  }
+  return 'blender';
+}
+
+async function convertBlendToCachedGlb(blendPath: string, mtimeMs: number): Promise<string> {
+  const cacheDir = path.join(store.getDataDir(), 'model-cache');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const hash = crypto
+    .createHash('sha1')
+    .update(`${blendPath.toLowerCase()}::${mtimeMs}`)
+    .digest('hex')
+    .slice(0, 16);
+  const outGlb = path.join(cacheDir, `${hash}.glb`);
+  if (fs.existsSync(outGlb) && fs.statSync(outGlb).size > 0) {
+    return outGlb;
+  }
+
+  const blenderExe = findLocalBlenderExe();
+  if (!blenderExe) {
+    throw new Error('Blender was not found on this PC to convert .blend previews.');
+  }
+
+  if (isUncPath(blendPath)) {
+    throw new Error('Remote network (.blend) paths are blocked for security.');
+  }
+  const pyExpr = `import bpy; bpy.ops.export_scene.gltf(filepath=${JSON.stringify(outGlb)}, export_format='GLB', export_apply=True)`;
+  await execFileAsync(
+    blenderExe,
+    ['--background', '--factory-startup', '--disable-autoexec', blendPath, '--python-expr', pyExpr],
+    {
+      windowsHide: true,
+      timeout: 45_000,
+      maxBuffer: 16 * 1024 * 1024,
+    }
+  );
+
+  if (!fs.existsSync(outGlb) || fs.statSync(outGlb).size === 0) {
+    throw new Error('Blender finished without producing a .glb preview.');
+  }
+  return outGlb;
+}
+
+/** True only for the app's own page: dist/index.html (packaged) or the Vite dev server origin. */
+const isAppPageUrl = (rawUrl: string): boolean =>
+  isAppPageUrlFor(rawUrl, path.join(__dirname, '..', 'dist', 'index.html'), process.env.VITE_DEV_SERVER_URL);
+
+const isTrustedSender = (event: Electron.IpcMainInvokeEvent): boolean =>
+  isTrustedSenderFor(event, [mainWindow, pmWindow], isAppPageUrl);
+
+function getPmWindowState(): PmWindowState {
+  const saved = store.getSettings().pmWindow;
+  const open = Boolean(pmWindow && !pmWindow.isDestroyed());
+  return {
+    open,
+    alwaysOnTop: open ? pmWindow!.isAlwaysOnTop() : Boolean(saved?.alwaysOnTop),
+    projectId: pmSelectedProjectId || saved?.lastProjectId || store.getSnapshot().projects[0]?.id || null,
+  };
+}
+
+function clampPmBounds(
+  saved?: { x: number; y: number; width: number; height: number }
+): { x?: number; y?: number; width: number; height: number } {
+  const fallback = { width: 780, height: 860 };
+  if (!saved || !Number.isFinite(saved.width) || !Number.isFinite(saved.height)) return fallback;
+  const width = Math.max(460, Math.min(2400, Math.round(saved.width)));
+  const height = Math.max(520, Math.min(1800, Math.round(saved.height)));
+  if (!Number.isFinite(saved.x) || !Number.isFinite(saved.y)) return { width, height };
+  const x = Math.round(saved.x);
+  const y = Math.round(saved.y);
+  // Ensure at least part of the titlebar lands on an active display (handles unplugged second monitors)
+  const displays = screen.getAllDisplays();
+  const visible = displays.some((d) => {
+    const wa = d.workArea;
+    return x + width > wa.x + 80 && x < wa.x + wa.width - 80 && y >= wa.y - 20 && y < wa.y + wa.height - 60;
+  });
+  return visible ? { x, y, width, height } : { width, height };
+}
+
+function savePmWindowSettings(patch: Partial<NonNullable<AppSettings['pmWindow']>>): void {
+  const cur = store.getSettings().pmWindow || {};
+  store.updateSettings({ pmWindow: { ...cur, ...patch } });
+}
+
+function openProjectManagerWindow(requestedProjectId?: string): PmWindowState {
+  const projects = store.getSnapshot().projects;
+  const saved = store.getSettings().pmWindow;
+  const resolvedProjectId =
+    (requestedProjectId && projects.some((p) => p.id === requestedProjectId) ? requestedProjectId : null) ||
+    (pmSelectedProjectId && projects.some((p) => p.id === pmSelectedProjectId) ? pmSelectedProjectId : null) ||
+    (saved?.lastProjectId && projects.some((p) => p.id === saved.lastProjectId) ? saved.lastProjectId : null) ||
+    projects[0]?.id ||
+    null;
+
+  if (resolvedProjectId) {
+    pmSelectedProjectId = resolvedProjectId;
+    savePmWindowSettings({ lastProjectId: resolvedProjectId });
+  }
+
+  if (pmWindow && !pmWindow.isDestroyed()) {
+    if (pmWindow.isMinimized()) pmWindow.restore();
+    pmWindow.show();
+    pmWindow.focus();
+    if (requestedProjectId && resolvedProjectId) {
+      pmWindow.webContents.send('stream:event', {
+        type: 'pm-select-project',
+        projectId: resolvedProjectId,
+      } satisfies StreamEventPayload);
+    }
+    const state = getPmWindowState();
+    broadcast({ type: 'pm-window-state', pmWindowState: state });
+    return state;
+  }
+
+  const iconCandidates = [
+    path.join(__dirname, '..', 'dist', 'logo.png'),
+    path.join(__dirname, '..', 'public', 'logo.png'),
+  ];
+  const iconPath = iconCandidates.find((p) => fs.existsSync(p));
+  const windowIcon = iconPath ? nativeImage.createFromPath(iconPath) : undefined;
+  const sidebarBg = getActiveSidebarBg();
+  const bgBase = getActiveBgBase();
+  const bounds = clampPmBounds(saved?.bounds);
+  const alwaysOnTop = Boolean(saved?.alwaysOnTop);
+
+  pmWindow = new BrowserWindow({
+    ...bounds,
+    minWidth: 460,
+    minHeight: 520,
+    backgroundColor: bgBase,
+    title: 'Project Manager — Chud Code',
+    icon: windowIcon,
+    alwaysOnTop,
+    titleBarStyle: 'hidden',
+    titleBarOverlay: {
+      color: sidebarBg,
+      symbolColor: '#cbd5e1',
+      height: 35,
+    },
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webviewTag: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+    },
+  });
+
+  if (alwaysOnTop) {
+    pmWindow.setAlwaysOnTop(true, 'floating');
+  }
+
+  pmWindow.webContents.setWindowOpenHandler(({ url }) => {
+    const ext = safeExternalUrl(url);
+    if (ext) void shell.openExternal(ext);
+    return { action: 'deny' };
+  });
+  const guardPmNav = (e: { preventDefault: () => void }, url: string) => {
+    if (isAppPageUrl(url)) return;
+    e.preventDefault();
+    const ext = safeExternalUrl(url);
+    if (ext) void shell.openExternal(ext);
+  };
+  pmWindow.webContents.on('will-navigate', (e, url) => guardPmNav(e, url));
+  pmWindow.webContents.on('will-redirect', (e, url) => guardPmNav(e, url));
+
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  const query: Record<string, string> = { mode: 'pm' };
+  if (resolvedProjectId) query.projectId = resolvedProjectId;
+  if (devUrl) {
+    const u = new URL(devUrl);
+    u.searchParams.set('mode', 'pm');
+    if (resolvedProjectId) u.searchParams.set('projectId', resolvedProjectId);
+    void pmWindow.loadURL(u.toString());
+  } else {
+    void pmWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), { query });
+  }
+
+  watchWindow(pmWindow);
+
+  const scheduleSaveBounds = () => {
+    if (!pmWindow || pmWindow.isDestroyed() || pmWindow.isMinimized() || pmWindow.isMaximized()) return;
+    if (pmBoundsTimer) clearTimeout(pmBoundsTimer);
+    pmBoundsTimer = setTimeout(() => {
+      pmBoundsTimer = null;
+      if (!pmWindow || pmWindow.isDestroyed() || pmWindow.isMinimized() || pmWindow.isMaximized()) return;
+      const b = pmWindow.getBounds();
+      savePmWindowSettings({ bounds: { x: b.x, y: b.y, width: b.width, height: b.height } });
+    }, 300);
+  };
+  pmWindow.on('move', scheduleSaveBounds);
+  pmWindow.on('resize', scheduleSaveBounds);
+  pmWindow.on('minimize', syncWindowVisibility);
+  pmWindow.on('hide', syncWindowVisibility);
+  pmWindow.on('restore', syncWindowVisibility);
+  pmWindow.on('show', syncWindowVisibility);
+  pmWindow.on('focus', syncWindowVisibility);
+
+  pmWindow.on('closed', () => {
+    if (pmBoundsTimer) {
+      clearTimeout(pmBoundsTimer);
+      pmBoundsTimer = null;
+    }
+    pmWindow = null;
+    syncWindowVisibility();
+    broadcast({ type: 'pm-window-state', pmWindowState: getPmWindowState() });
+  });
+
+  syncWindowVisibility();
+  const state = getPmWindowState();
+  broadcast({ type: 'pm-window-state', pmWindowState: state });
+  return state;
+}
+
+function createWindow(): void {
+  const iconCandidates = [
+    path.join(__dirname, '..', 'dist', 'logo.png'),
+    path.join(__dirname, '..', 'public', 'logo.png'),
+  ];
+  const iconPath = iconCandidates.find((p) => fs.existsSync(p));
+  const windowIcon = iconPath ? nativeImage.createFromPath(iconPath) : undefined;
+  const sidebarBg = getActiveSidebarBg();
+  const bgBase = getActiveBgBase();
+
+  mainWindow = new BrowserWindow({
+    width: 1480,
+    height: 940,
+    minWidth: 1080,
+    minHeight: 680,
+    backgroundColor: bgBase,
+    title: 'Chud Code',
+    icon: windowIcon,
+    titleBarStyle: 'hidden',
+    titleBarOverlay: {
+      color: sidebarBg,
+      symbolColor: '#cbd5e1',
+      height: 35,
+    },
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webviewTag: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+    },
+  });
+
+  // Harden any attached <webview> guest: strip preload, force sandbox/isolation, restrict to http(s)
+  mainWindow.webContents.on('will-attach-webview', (event, webPreferences, params) => {
+    delete webPreferences.preload;
+    webPreferences.nodeIntegration = false;
+    webPreferences.nodeIntegrationInSubFrames = false;
+    webPreferences.contextIsolation = true;
+    webPreferences.sandbox = true;
+    webPreferences.webSecurity = true;
+    webPreferences.allowRunningInsecureContent = false;
+    if (params.partition === HTML_PREVIEW_PARTITION) {
+      // File-viewer HTML preview: only .html files inside a project (no app internals, own session).
+      if (!htmlPreviewPathOk(params.src)) event.preventDefault();
+    } else {
+      if (params.src && !/^https?:\/\//i.test(params.src)) {
+        event.preventDefault();
+      }
+      // The in-app browser always uses its own isolated partition.
+      if (params.partition !== 'persist:chudbrowser') {
+        event.preventDefault();
+      }
+    }
+    delete (webPreferences as Record<string, unknown>).preloadURL;
+    (params as Record<string, unknown>).allowpopups = 'false';
+  });
+
+  // Strict privacy & security: never spawn Electron popups, open http(s) links in default browser
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    const ext = safeExternalUrl(url);
+    if (ext) void shell.openExternal(ext);
+    return { action: 'deny' };
+  });
+  const guardAppNavigation = (e: { preventDefault: () => void }, url: string) => {
+    if (isAppPageUrl(url)) return;
+    e.preventDefault();
+    const ext = safeExternalUrl(url);
+    if (ext) void shell.openExternal(ext);
+  };
+  mainWindow.webContents.on('will-navigate', (e, url) => guardAppNavigation(e, url));
+  mainWindow.webContents.on('will-redirect', (e, url) => guardAppNavigation(e, url));
+
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  if (devUrl) {
+    mainWindow.loadURL(devUrl);
+  } else {
+    mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+  }
+
+  watchWindow(mainWindow);
+
+  // Minimised or hidden: nobody sees the stream, so slow the session updates and pause UI-only chores.
+  // Only throttle when BOTH mainWindow and pmWindow are hidden/minimized (e.g. PM pop-out on a second monitor stays fast).
+  mainWindow.on('minimize', syncWindowVisibility);
+  mainWindow.on('hide', syncWindowVisibility);
+  mainWindow.on('restore', syncWindowVisibility);
+  mainWindow.on('show', syncWindowVisibility);
+  mainWindow.on('focus', syncWindowVisibility);
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+    if (pmWindow && !pmWindow.isDestroyed()) {
+      pmWindow.close();
+    }
+  });
+}
+
+function registerIpcHandlers(): void {
+  // Every handler is gated on the sender being the app's own window (main frame, own page), so a
+  // <webview> guest, an iframe or any navigated-away page can never reach the privileged API.
+  const handle: typeof ipcMain.handle = (channel, listener) =>
+    ipcMain.handle(channel, (event, ...args) => {
+      if (!isTrustedSender(event)) {
+        throw new Error(`Blocked IPC from untrusted sender (${channel})`);
+      }
+      return listener(event, ...args);
+    });
+  const isKnownProjectPath = (p: unknown): p is string => {
+    if (typeof p !== 'string' || !p.trim() || isUncPath(p)) return false;
+    if (isWithinRoot(p, path.join(store.getDataDir(), 'scratch'))) return true;
+    return store.getSnapshot().projects.some((pr) => pr.path && isWithinRoot(p, pr.path));
+  };
+  handle('state:get', () => {
+    const snap = store.getRendererStateSnapshot();
+    return {
+      ...snap,
+      settings: sanitizeSettingsForRenderer(snap.settings),
+    };
+  });
+  handle('providers:status', () => runner.getProviderStatuses());
+  handle('providers:ollama-models', () => runner.getOllamaModels());
+  handle('connectors:list', (_e, projectPath?: string) =>
+    discoverLocalConnectors(isKnownProjectPath(projectPath) ? projectPath : undefined)
+  );
+  handle('git:info', (_e, projectPath: string) =>
+    isKnownProjectPath(projectPath)
+      ? getGitInfo(projectPath)
+      : { isRepo: false, branch: '', headShort: '', worktrees: [], changedFiles: [], recentCommits: [] }
+  );
+  handle('git:diff', (_e, projectPath: string, filePath?: string) =>
+    isKnownProjectPath(projectPath) && (filePath === undefined || typeof filePath === 'string')
+      ? getGitDiff(projectPath, filePath)
+      : ''
+  );
+  handle('git:commit', (_e, projectPath: string, message: string) =>
+    isKnownProjectPath(projectPath) && typeof message === 'string'
+      ? gitCommit(projectPath, message)
+      : { ok: false, output: 'Not a known project folder.' }
+  );
+
+  handle('dialog:pick-folder', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+    if (!win) return null;
+    const res = await dialog.showOpenDialog(win, {
+      title: 'Select Project Folder',
+      properties: ['openDirectory'],
+    });
+    return res.canceled || res.filePaths.length === 0 ? null : res.filePaths[0];
+  });
+
+  const describeAttachedFile = (filePath: string): ChatFileAttachment | null => {
+    try {
+      const clean = filePath.trim();
+      if (!clean || !fs.existsSync(clean)) return null;
+      const stat = fs.statSync(clean);
+      if (!stat.isFile()) return null;
+      const ext = path.extname(clean).toLowerCase();
+      const isImage = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg'].includes(ext);
+      return {
+        path: clean,
+        name: path.basename(clean),
+        size: stat.size,
+        isImage,
+        previewDataUrl: isImage ? readImageAsDataUrl(clean) || undefined : undefined,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  handle('dialog:pick-files', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+    if (!win) return [];
+    const res = await dialog.showOpenDialog(win, {
+      title: 'Attach Files to Chat',
+      properties: ['openFile', 'multiSelections'],
+    });
+    if (res.canceled || res.filePaths.length === 0) return [];
+    for (const p of res.filePaths) authorizeUserFile(p);
+    return res.filePaths
+      .map(describeAttachedFile)
+      .filter((x): x is ChatFileAttachment => x !== null);
+  });
+
+  handle('files:inspect', (_e, filePaths: string[]) => {
+    if (!Array.isArray(filePaths)) return [];
+    // Drag-and-drop passes local file paths via webUtils.getPathForFile; reject UNC and sensitive files
+    const safePaths = filePaths.filter((p) => typeof p === 'string' && p.trim() && !isUncPath(p) && !isSensitiveFile(p));
+    for (const p of safePaths) authorizeUserFile(p);
+    return safePaths
+      .map(describeAttachedFile)
+      .filter((x): x is ChatFileAttachment => x !== null);
+  });
+
+  handle('files:save-pasted', (_e, name: string, base64Data: string) => {
+    try {
+      const dir = path.join(store.getDataDir(), 'attachments');
+      fs.mkdirSync(dir, { recursive: true });
+      const safeName = (name || 'attachment.png').replace(/[^a-zA-Z0-9._-]/g, '_');
+      const finalPath = path.join(dir, `${Date.now()}-${crypto.randomUUID().slice(0, 6)}-${safeName}`);
+      const buf = Buffer.from(base64Data, 'base64');
+      // Cap saved clipboard attachments at 30MB
+      if (buf.length > 30 * 1024 * 1024) return null;
+      fs.writeFileSync(finalPath, buf);
+      authorizeUserFile(finalPath);
+      return describeAttachedFile(finalPath);
+    } catch {
+      return null;
+    }
+  });
+
+  handle('dialog:pick-wallpaper', async () => {
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Choose Background Wallpaper',
+      properties: ['openFile'],
+      filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    const chosen = res.filePaths[0];
+    authorizeUserFile(chosen);
+    const dataUrl = resolveWallpaperUrl(chosen);
+    if (!dataUrl) return null;
+    store.updateSettings({ wallpaperPath: chosen, backdropStyle: 'image' });
+    return { path: chosen, dataUrl };
+  });
+
+  handle('wallpaper:load', (_e, filePath?: string) => resolveWallpaperUrl(filePath));
+  handle('image:load-local', (_e, filePath: string) => readImageAsDataUrl(filePath));
+  // Right-click > Copy image in the image viewer: a data URL, or a local image path the user opened.
+  handle('image:copy', (_e, rawSrc: unknown): boolean => {
+    if (typeof rawSrc !== 'string' || !rawSrc || rawSrc.length > 80 * 1024 * 1024) return false;
+    try {
+      let img: Electron.NativeImage;
+      if (/^data:image\//i.test(rawSrc)) {
+        img = nativeImage.createFromDataURL(rawSrc);
+      } else {
+        const p = rawSrc.replace(/^file:\/\/\/?/i, '').replace(/\?.*$/, '');
+        const abs = decodeURIComponent(p);
+        if (!/^[a-zA-Z]:[\\/]/.test(abs) || isUncPath(abs) || !canUserOpenPath(abs)) return false;
+        img = nativeImage.createFromPath(abs);
+      }
+      if (img.isEmpty()) return false;
+      clipboard.writeImage(img);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  // Smaller copy of a big local image for drawing in the chat (the original when it's small or not a still PNG).
+  // Only files the app may read are opened; anything else gets null and the chat shows the original.
+  handle('image:thumbnail', async (_e, rawPath: unknown, rawKind: unknown, rawDpr: unknown) => {
+    if (typeof rawPath !== 'string' || rawPath.length > 1024) return null;
+    const clean = rawPath.replace(/^file:\/\//i, '').replace(/^\/([a-zA-Z]:)/, '$1').trim();
+    if (!clean || isUncPath(clean) || !/^[a-zA-Z]:[\\/]/.test(clean) || !canUserOpenPath(clean)) return null;
+    return thumbnails.getThumbnail(path.resolve(clean), rawKind === 'tile' ? 'tile' : 'inline', rawDpr as number);
+  });
+
+  handle('project:add', (_e, folderPath: string) => {
+    const p = store.addProject(folderPath);
+    projectManager?.scheduleAttentionRefresh(200);
+    return p;
+  });
+  handle('project:new-defaults', () => ({
+    parentDir: defaultProjectParent(
+      store.getSettings().lastNewProjectParent,
+      store.getSnapshot().projects.map((p) => p.path),
+      os.homedir()
+    ),
+  }));
+  handle('project:create', async (_e, req: unknown) => {
+    const r = (req && typeof req === 'object' ? req : {}) as Record<string, unknown>;
+    const res = await createProjectFolder(r.parentDir, r.name, r.gitInit === true);
+    if (!res.ok || !res.path) return { ok: false, error: res.error || 'Could not create the project.' };
+    store.updateSettings({ lastNewProjectParent: path.dirname(res.path) });
+    return { ok: true, project: store.addProject(res.path), gitWarning: res.gitWarning };
+  });
+  handle('project:remove', (_e, projectId: string) => {
+    store.removeProject(projectId);
+    projectManager?.scheduleAttentionRefresh(200);
+  });
+  handle('project:collapse', (_e, projectId: string, collapsed: boolean) =>
+    store.toggleProjectCollapsed(projectId, collapsed)
+  );
+  handle('project:reorder', (_e, orderedProjectIds: string[]) =>
+    store.reorderProjects(orderedProjectIds)
+  );
+
+  handle('session:create', (_e, req: CreateSessionRequest) => {
+    const s = store.createSession(req);
+    broadcast({ type: 'session-created', session: s });
+    return s;
+  });
+  handle('session:load', (_e, sessionId: unknown) => {
+    if (typeof sessionId !== 'string' || !sessionId) return [];
+    return store.getSessionWithDescendants(sessionId);
+  });
+  handle('session:delete', (_e, sessionId: string) => {
+    if (typeof sessionId !== 'string' || !sessionId) return;
+    if (store.getSessionSummary(sessionId)?.isProjectManager) return;
+    // The delete cascades to child sessions: stop every one of them, not just the root, or their
+    // CLIs keep running (spending tokens, editing worktrees) with no session left to stop them.
+    for (const id of store.getDeleteCascade(sessionId)) runner.stopSession(id);
+    store.deleteSession(sessionId);
+  });
+  handle('session:rename', (_e, sessionId: unknown, title: unknown) => {
+    if (typeof sessionId !== 'string' || typeof title !== 'string') return null;
+    const updated = store.renameSession(sessionId, title);
+    // Tell every window and the phone (the renderer only learns of changes through events)
+    if (updated) broadcast({ type: 'session-updated', session: updated });
+    return updated;
+  });
+  handle(
+    'session:update-config',
+    (
+      _e,
+      sessionId: string,
+      patch: Partial<Pick<Session, 'provider' | 'model' | 'effort' | 'permissionMode' | 'collapsed'>>
+    ) => {
+      const updated = store.updateSessionConfig(sessionId, patch);
+      if (patch?.provider) runner.releaseCodexIfOff(sessionId); // moved off GPT: revoke its session-tools tokens
+      return updated;
+    }
+  );
+  handle(
+    'session:update-triage',
+    (_e, updates: Array<{ sessionId: string; patch: SessionTriagePatch }>) => {
+      const changed = store.updateSessionTriage(updates);
+      for (const s of changed) broadcast({ type: 'session-updated', session: s });
+      for (const s of changed) if (s.archived) runner.releaseCodexIfOff(s.id); // archived GPT session: revoke its tokens
+      return changed;
+    }
+  );
+
+  handle('session:send', (_e, req: SendMessageRequest) => runner.sendMessage(req));
+  handle('session:stop', (_e, sessionId: string) => {
+    sessionMgmt?.noteUserStop(String(sessionId || ''));
+    return runner.interruptSession(sessionId);
+  });
+  handle('session:resume-now', (_e, sessionId: string) =>
+    autoResume ? autoResume.resumeNow(String(sessionId || '')) : { ok: false }
+  );
+  handle('session:cancel-auto-resume', (_e, sessionId: string) =>
+    autoResume ? autoResume.cancel(String(sessionId || '')) : { ok: false }
+  );
+  handle('session-approval:list', () => sessionMgmt?.getPendingApprovals() || []);
+  handle('session-approval:respond', (_e, approvalId: string, approve: boolean) =>
+    sessionMgmt ? sessionMgmt.respondApproval(String(approvalId || ''), approve === true) : { ok: false }
+  );
+  handle('pm:open', (_e, projectId?: unknown) =>
+    openProjectManagerWindow(typeof projectId === 'string' && projectId ? projectId : undefined)
+  );
+  handle('pm:set-always-on-top', (_e, alwaysOnTop: unknown) => {
+    const pinned = alwaysOnTop === true;
+    savePmWindowSettings({ alwaysOnTop: pinned });
+    if (pmWindow && !pmWindow.isDestroyed()) {
+      pmWindow.setAlwaysOnTop(pinned, pinned ? 'floating' : 'normal');
+    }
+    const state = getPmWindowState();
+    broadcast({ type: 'pm-window-state', pmWindowState: state });
+    return state;
+  });
+  handle('pm:window-state', () => getPmWindowState());
+  handle('pm:get-session', (_e, projectId: unknown) => {
+    if (typeof projectId !== 'string' || !projectId) return null;
+    const res = store.getOrCreateProjectManagerSession(projectId);
+    if (!res) return null;
+    pmSelectedProjectId = projectId;
+    savePmWindowSettings({ lastProjectId: projectId });
+    if (res.created) broadcast({ type: 'session-created', session: res.session });
+    return res.session;
+  });
+  handle('pm:refresh-context', (_e, projectId: unknown) => {
+    if (typeof projectId !== 'string' || !projectId || !projectManager) return null;
+    return projectManager.refreshContext(projectId);
+  });
+  handle('pm:attention', () => projectManager?.getAttentionSummary() || { total: 0, byProject: {}, updatedAt: 0 });
+  handle('main:focus-session', (_e, sessionId: unknown) => {
+    if (typeof sessionId !== 'string' || !sessionId) return;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+      mainWindow.webContents.send('stream:event', {
+        type: 'main-focus-session',
+        sessionId,
+      } satisfies StreamEventPayload);
+    }
+  });
+  handle('session:respond-confirmation', (_e, decision: ConfirmationDecision) =>
+    runner.respondConfirmation(decision)
+  );
+  handle('session:compact', (_e, sessionId: string) => {
+    const sess = store.getSession(sessionId);
+    if (!sess) return { ok: false, error: 'Session not found.' };
+    const compactCmd = sess.provider === 'ollama' ? '/compress' : '/compact';
+    return runner.sendMessage({ sessionId, prompt: compactCmd });
+  });
+  handle(
+    'context:inspect',
+    (_e, sessionId: string | null, projectPath?: string, forceRefresh?: boolean) =>
+      contextInspector.inspect(sessionId, projectPath, Boolean(forceRefresh))
+  );
+
+  handle('session:handoff', async (_e, req: HandoffRequest) => {
+    const from = store.getSession(req.fromSessionId);
+    if (!from) throw new Error('Source session not found');
+    autoResume?.onHandoff(from.id);
+    const project = store.getProject(from.projectId);
+    const handoffCwd = project ? project.path : path.join(store.getDataDir(), 'scratch');
+    fs.mkdirSync(handoffCwd, { recursive: true });
+
+    const prompt = await buildHandoffPrompt(handoffCwd, from, req.extraNotes);
+    const parentId = req.asSubsession ? from.parentId || from.id : undefined;
+    const providerTag =
+      req.targetProvider === 'antigravity'
+        ? 'Gemini'
+        : req.targetProvider === 'ollama'
+          ? 'Qwen'
+          : req.targetProvider === 'gemini'
+            ? 'Gemini'
+            : 'Claude';
+
+    const next = store.createSession({
+      projectId: from.projectId,
+      parentId,
+      subagentRole: `${providerTag} Handoff`,
+      title: `${providerTag}: ${from.title}`.slice(0, 56),
+      provider: req.targetProvider,
+      model: req.targetModel,
+      effort: from.effort,
+      permissionMode: from.permissionMode,
+    });
+    broadcast({ type: 'session-created', session: next });
+    // Queue the handoff prompt immediately if target CLI is available; otherwise pre-populate as system note
+    const sendRes = await runner.sendMessage({
+      sessionId: next.id,
+      prompt,
+    });
+    if (!sendRes.ok) {
+      next.messages.push({
+        id: `handoff-draft-${Date.now()}`,
+        role: 'system',
+        content: `Handoff prepared, but CLI could not run yet:\n${sendRes.error}\n\n---\n${prompt}`,
+        timestamp: Date.now(),
+        isError: true,
+      });
+      store.scheduleSave();
+      broadcast({ type: 'session-updated', session: next });
+    }
+    return next;
+  });
+
+  handle('usage:import-claude', () => importClaudeLocalHistory(store));
+  handle('usage:analytics', (_e, req: UsageAnalyticsRequest) => analytics.getAnalytics(req));
+  handle('claude:usage', () => getClaudeUsage());
+  handle('antigravity:open-usage', () => analytics.openAntigravityUsage());
+  handle('antigravity:save-usage', (_e, input: GeminiManualUsageInput) =>
+    analytics.saveGeminiManualUsage(input)
+  );
+  handle('claude:preview-chats', () => previewClaudeChats());
+  handle('claude:import-chats', (_e, projectDirKeys?: string[]) =>
+    importClaudeChats(store, projectDirKeys)
+  );
+  handle('mcp:claude-servers', () => listClaudeMcpServers(store.getSettings().geminiMcpShare));
+  handle('models:catalog', (_e, force?: boolean) => (force === true || modelCatalog.get().updatedAt === 0 ? modelCatalog.refresh() : modelCatalog.get()));
+  handle('codex:status', (_e, force?: boolean) => codexService.getStatus(force === true));
+  handle('codex:list-skills', (_e, sessionId: string) => runner.listCodexSkills(String(sessionId || '')));
+  handle('voice:model-status', () => getVoiceModelStatus(voiceModelsDir));
+  handle('voice:delete-models', () => deleteVoiceModels(voiceModelsDir));
+  handle('settings:update', (_e, patch: Partial<AppSettings>) => {
+    const safePatch: Partial<AppSettings> = { ...patch };
+    delete safePatch.pmWindow;
+    if ('projectGroups' in safePatch) safePatch.projectGroups = sanitizeProjectGroups(safePatch.projectGroups);
+    if ('idleCompactTest' in safePatch) safePatch.idleCompactTest = sanitizeIdleCompactTest(safePatch.idleCompactTest);
+    if ('claudeAppLabel' in safePatch && typeof safePatch.claudeAppLabel !== 'boolean') delete safePatch.claudeAppLabel;
+    if ('leanSubSessions' in safePatch && typeof safePatch.leanSubSessions !== 'boolean') delete safePatch.leanSubSessions;
+    if ('finishedToasts' in safePatch && typeof safePatch.finishedToasts !== 'boolean') delete safePatch.finishedToasts;
+    if ('sidebarMode' in safePatch && safePatch.sidebarMode !== 'threads' && safePatch.sidebarMode !== 'projects') {
+      delete safePatch.sidebarMode;
+    }
+    if ('workingShelfEnabled' in safePatch && typeof safePatch.workingShelfEnabled !== 'boolean') {
+      delete safePatch.workingShelfEnabled;
+    }
+    if ('autoSettleAfterDays' in safePatch) {
+      const d = safePatch.autoSettleAfterDays;
+      if (d !== null && (typeof d !== 'number' || !Number.isFinite(d) || d <= 0 || d > 365)) {
+        delete safePatch.autoSettleAfterDays;
+      }
+    }
+    if ('sidebarProjectScopeIds' in safePatch) {
+      if (Array.isArray(safePatch.sidebarProjectScopeIds)) {
+        safePatch.sidebarProjectScopeIds = safePatch.sidebarProjectScopeIds.filter(
+          (id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 128
+        );
+      } else {
+        delete safePatch.sidebarProjectScopeIds;
+      }
+    }
+    if ('voiceDictation' in safePatch) {
+      const voice = sanitizeVoiceSettings(safePatch.voiceDictation);
+      if (voice) safePatch.voiceDictation = { ...store.getSettings().voiceDictation, ...voice };
+      else delete safePatch.voiceDictation;
+    }
+    if ('geminiMcpShare' in safePatch) {
+      const share = sanitizeGeminiMcpShare(safePatch.geminiMcpShare);
+      if (share) safePatch.geminiMcpShare = share;
+      else delete safePatch.geminiMcpShare;
+    }
+    if ('idleCompactStatus' in safePatch) {
+      // Main owns this; the renderer may only turn idle compaction back on after a cache miss.
+      const current = store.getSettings().idleCompactStatus;
+      if (safePatch.idleCompactStatus?.reenable === true) {
+        safePatch.idleCompactStatus = { last: current?.last };
+      } else {
+        delete safePatch.idleCompactStatus;
+      }
+    }
+    if (safePatch.customCliPaths) {
+      const cleanedPaths: Partial<Record<keyof AppSettings['customCliPaths'], string>> = {};
+      for (const [k, v] of Object.entries(safePatch.customCliPaths)) {
+        const s = typeof v === 'string' ? v.trim() : '';
+        if (!s) {
+          cleanedPaths[k as keyof AppSettings['customCliPaths']] = '';
+        } else if (!isUncPath(s) && !/[;&|<>`$\r\n]/.test(s)) {
+          cleanedPaths[k as keyof AppSettings['customCliPaths']] = s;
+        }
+      }
+      safePatch.customCliPaths = cleanedPaths;
+    }
+    if (typeof safePatch.ollamaBaseUrl === 'string' && safePatch.ollamaBaseUrl.trim()) {
+      try {
+        const u = new URL(safePatch.ollamaBaseUrl.trim());
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+          delete safePatch.ollamaBaseUrl;
+        }
+      } catch {
+        delete safePatch.ollamaBaseUrl;
+      }
+    }
+    if (typeof safePatch.openaiBaseUrl === 'string' && safePatch.openaiBaseUrl.trim()) {
+      try {
+        const u = new URL(safePatch.openaiBaseUrl.trim());
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') delete safePatch.openaiBaseUrl;
+      } catch {
+        delete safePatch.openaiBaseUrl;
+      }
+    }
+    if (typeof safePatch.openaiKeyFile === 'string' && /[\r\n\0]|^\\\\/.test(safePatch.openaiKeyFile)) {
+      delete safePatch.openaiKeyFile;
+    }
+    if (typeof safePatch.openaiKeyEnv === 'string' && !/^([A-Za-z_][A-Za-z0-9_]*)?$/.test(safePatch.openaiKeyEnv.trim())) {
+      delete safePatch.openaiKeyEnv;
+    }
+    if (safePatch.localQwenBackend !== undefined && safePatch.localQwenBackend !== 'ollama' && safePatch.localQwenBackend !== 'openai') {
+      delete safePatch.localQwenBackend;
+    }
+    if (safePatch.remoteControl) {
+      // Main process owns token, connect, pcId, and pairedDevices; never let stale renderer state clobber them.
+      const curRemote = store.getSettings().remoteControl;
+      safePatch.remoteControl = {
+        ...safePatch.remoteControl,
+        token: curRemote?.token ?? safePatch.remoteControl.token,
+        connect: curRemote?.connect,
+        pcId: curRemote?.pcId,
+        pairedDevices: curRemote?.pairedDevices,
+      };
+    }
+    const updated = store.updateSettings(safePatch);
+    if (patch.autoResumeAfterLimit !== undefined || patch.autoResumeWeeklyLimit !== undefined) {
+      autoResume?.settingsChanged();
+    }
+    if (patch.themePreset !== undefined || patch.customTheme !== undefined) {
+      syncTitleBarOverlay();
+    }
+    if (patch.discordRpc !== undefined) {
+      discordRpc.syncConfig();
+    }
+    if (patch.remoteControl !== undefined) {
+      void remoteServer?.syncConfig();
+    }
+    if ('autoSettleAfterDays' in safePatch) {
+      for (const s of store.runAutoSettle()) broadcast({ type: 'session-updated', session: s });
+    }
+    return sanitizeSettingsForRenderer(updated);
+  });
+  handle('rpc:status', () => discordRpc.getStatus());
+  handle('rpc:refresh', () => {
+    discordRpc.forceRefresh();
+    return discordRpc.getStatus();
+  });
+  handle('rpc:set-active-session', (_e, sessionId: string | null) => {
+    discordRpc.setActiveSession(sessionId);
+  });
+  handle('remote:status', () => remoteServer!.getStatus());
+  handle('remote:rotate-token', () => remoteServer!.rotateToken());
+  handle('remote:disconnect-client', (_e, clientId: string) =>
+    remoteServer!.disconnectClient(clientId)
+  );
+  handle('remote:disconnect-all', () => remoteServer!.disconnectAllClients());
+  handle('remote:connect-register', (_e, req: ChudConnectAuthRequest) =>
+    remoteServer!.connectRegister(req)
+  );
+  handle('remote:connect-login', (_e, req: ChudConnectAuthRequest) =>
+    remoteServer!.connectLogin(req)
+  );
+  handle(
+    'remote:connect-verify-2fa',
+    (
+      _e,
+      req: { serverUrl: string; challengeToken: string; code: string; machineName?: string }
+    ) => remoteServer!.connectVerify2fa(req)
+  );
+  handle('remote:connect-setup-2fa', (_e, password: string, code?: string) =>
+    remoteServer!.connectSetup2fa(password, code)
+  );
+  handle('remote:connect-revoke-others', () => remoteServer!.connectRevokeOtherSessions());
+  handle('remote:pair-respond', (_e, pairId: string, approve: boolean) =>
+    remoteServer!.respondPairing(pairId, approve)
+  );
+  handle('remote:remove-device', (_e, deviceId: string) =>
+    remoteServer!.removePairedDevice(deviceId)
+  );
+  handle('remote:connect-enable-2fa', (_e, code: string) =>
+    remoteServer!.connectEnable2fa(code)
+  );
+  handle('remote:connect-disable-2fa', (_e, password: string, code: string) =>
+    remoteServer!.connectDisable2fa(password, code)
+  );
+  handle('remote:connect-logout', () => remoteServer!.connectLogout());
+  handle('remote:connect-sync', () => remoteServer!.connectSyncNow());
+  handle('shell:open-path', async (_e, targetPath: string) => {
+    const cleaned = (targetPath || '')
+      .replace(/^file:\/\//i, '')
+      .replace(/^\/([a-zA-Z]:)/, '$1')
+      .replace(/#L\d+(?:-L\d+)?$/i, '')
+      .replace(/:\d+(?::\d+)?$/, '')
+      .trim();
+    if (!cleaned || isUncPath(cleaned)) return;
+    const resolved = path.resolve(cleaned);
+    if (!fs.existsSync(resolved)) return;
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(resolved);
+    } catch {
+      return;
+    }
+    if (stat.isDirectory()) {
+      await shell.openPath(resolved);
+      return;
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    // Never directly execute executables, scripts, or shortcuts via shell.openPath; reveal in Explorer instead.
+    // Allowlist (not just a blocklist): anything not a known inert document/media type is revealed only.
+    // Also reject alternate data streams and trailing dot/space tricks that Windows normalises away.
+    const trickyName = /[:]/.test(path.basename(resolved)) || /[. ]$/.test(resolved);
+    if (
+      trickyName ||
+      DANGEROUS_OPEN_EXTS.has(ext) ||
+      !SAFE_OPEN_EXTS.has(ext) ||
+      !isAllowedLocalReadPath(resolved)
+    ) {
+      shell.showItemInFolder(resolved);
+      return;
+    }
+    await shell.openPath(resolved);
+  });
+  handle('shell:reveal-in-explorer', (_e, absPath: string) => {
+    const cleaned = (absPath || '')
+      .replace(/^file:\/\//i, '')
+      .replace(/^\/([a-zA-Z]:)/, '$1')
+      .replace(/#L\d+(?:-L\d+)?$/i, '')
+      .replace(/:\d+(?::\d+)?$/, '')
+      .trim();
+    if (!cleaned || isUncPath(cleaned)) return;
+    shell.showItemInFolder(path.resolve(cleaned));
+  });
+  handle('shell:open-external', async (_e, rawUrl: string) => {
+    const clean = safeExternalUrl(typeof rawUrl === 'string' ? rawUrl : '');
+    if (clean) {
+      await shell.openExternal(clean);
+    }
+  });
+  // Chat links to relative paths / bare file names → existing absolute paths (or null), using
+  // folders the same message mentions as hints. Only workspace folders are searched or returned.
+  handle('files:resolve-local', async (_e, rawPaths: unknown, rawRoots: unknown, rawHints: unknown) => {
+    const strings = (v: unknown, max: number) =>
+      Array.isArray(v)
+        ? v.filter((x): x is string => typeof x === 'string' && x.length > 0 && x.length <= 1024).slice(0, max)
+        : [];
+    const paths = Array.isArray(rawPaths) ? rawPaths.slice(0, 48) : [];
+    const roots = strings(rawRoots, 4).filter((r) => !isUncPath(r) && isAllowedLocalReadPath(r));
+    const hintDirs = strings(rawHints, 16).filter((h) => !isUncPath(h));
+    if (paths.length === 0 || roots.length === 0) return paths.map(() => null);
+    const clean = paths.map((p) => (typeof p === 'string' && p.length <= 1024 && !isUncPath(p) ? p : ''));
+    return resolveLocalPaths(clean, {
+      roots,
+      hintDirs,
+      listTracked: (root) => listProjectFiles(root),
+      listWorktrees: listAllowedWorktrees,
+      isAllowed: isAllowedLocalReadPath,
+    }).catch(() => paths.map(() => null));
+  });
+  handle('files:read-preview', async (_e, rawPath: string, projectPath?: string): Promise<FilePreviewResult> => {
+    let highlightLine: number | undefined;
+    let cleaned = (rawPath || '')
+      .replace(/^file:\/\//i, '')
+      .replace(/^\/([a-zA-Z]:)/, '$1')
+      .trim();
+
+    const hashMatch = /#L(\d+)(?:-L\d+)?$/i.exec(cleaned);
+    if (hashMatch) {
+      highlightLine = parseInt(hashMatch[1], 10);
+      cleaned = cleaned.slice(0, hashMatch.index);
+    } else {
+      const colonMatch = /:(\d+)(?::\d+)?$/.exec(cleaned);
+      if (colonMatch && !(cleaned.length <= 3 && /^[a-zA-Z]:/.test(cleaned))) {
+        highlightLine = parseInt(colonMatch[1], 10);
+        cleaned = cleaned.slice(0, colonMatch.index);
+      }
+    }
+
+    const isAbs = path.isAbsolute(cleaned) || /^[a-zA-Z]:[\\/]/.test(cleaned);
+    let resolved = isAbs
+      ? path.resolve(cleaned)
+      : projectPath
+        ? path.resolve(projectPath, cleaned)
+        : path.resolve(path.join(store.getDataDir(), 'scratch'), cleaned); // no-folder sessions run in scratch/
+
+    // Before any fs call: even an existsSync on a UNC path sends the user's NTLM hash to that host.
+    if (isUncPath(cleaned) || isUncPath(resolved) || (projectPath && isUncPath(projectPath))) {
+      return {
+        ok: false,
+        path: resolved,
+        name: path.basename(resolved) || cleaned,
+        ext: path.extname(resolved).toLowerCase(),
+        kind: 'binary',
+        size: 0,
+        error: 'Access denied: network paths are not previewed.',
+      };
+    }
+
+    // Smart fallback for bare filenames or partial paths (e.g. `Scene.blend`, `Sidebar.tsx`):
+    // search the active project (and its git worktrees) first, including git-ignored folders
+    // like Saved/, then the git file lists of other known workspace projects
+    // Absolute paths that are gone (a merged-and-removed worktree) get the same search for
+    // their project-relative part
+    if (!fs.existsSync(resolved)) {
+      const allowedProjectPath =
+        projectPath && !isUncPath(projectPath) && isAllowedLocalReadPath(projectPath) ? projectPath : undefined;
+      const searchRoots: string[] = [];
+      if (allowedProjectPath) searchRoots.push(allowedProjectPath);
+      for (const proj of store.getSnapshot().projects) {
+        if (!searchRoots.some((r) => r.toLowerCase() === proj.path.toLowerCase())) {
+          searchRoots.push(proj.path);
+        }
+      }
+      const [found] = await resolveLocalPaths([cleaned], {
+        roots: searchRoots,
+        walkRoots: allowedProjectPath ? [allowedProjectPath] : [],
+        listTracked: (root) => listProjectFiles(root),
+        listWorktrees: listAllowedWorktrees,
+        isAllowed: isAllowedLocalReadPath,
+      }).catch(() => [null]);
+      if (found) resolved = found;
+    }
+
+    const name = path.basename(resolved) || cleaned;
+    const ext = path.extname(resolved).toLowerCase();
+
+    // The user clicked this file (a chat link, a thumbnail): any ordinary file may be shown, wherever it
+    // is. Credentials, UNC paths and the app's own data never are. It is remembered as user-authorised so
+    // the image / video readers that follow open it too.
+    if (isUncPath(cleaned) || isUncPath(resolved) || !canUserOpenPath(resolved)) {
+      return {
+        ok: false,
+        path: resolved,
+        name,
+        ext,
+        kind: 'binary',
+        size: 0,
+        error: 'Access denied: this file looks like a credential or app data, so it is not previewed.',
+      };
+    }
+    authorizeUserFile(resolved);
+
+    if (!fs.existsSync(resolved)) {
+      return {
+        ok: false,
+        path: resolved,
+        name,
+        ext,
+        kind: 'binary',
+        size: 0,
+        error: isAbs
+          ? `File not found: ${resolved}`
+          : `File not found in workspace: ${cleaned} (searched ${projectPath || 'workspace'})`,
+      };
+    }
+
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile()) {
+      return {
+        ok: false,
+        path: resolved,
+        name,
+        ext,
+        kind: 'binary',
+        size: 0,
+        error: 'Target is a directory, not a file.',
+      };
+    }
+
+    const imageExts = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg']);
+    const videoExts = new Set(['.mp4', '.webm', '.mov', '.mkv']);
+    const modelExts: Record<string, 'glb' | 'gltf' | 'fbx' | 'obj' | 'stl'> = {
+      '.glb': 'glb',
+      '.vrm': 'glb',
+      '.gltf': 'gltf',
+      '.fbx': 'fbx',
+      '.obj': 'obj',
+      '.stl': 'stl',
+    };
+    const mdExts = new Set(['.md', '.mdx', '.markdown']);
+
+    if (ext === '.blend') {
+      try {
+        const glbPath = await convertBlendToCachedGlb(resolved, stat.mtimeMs);
+        const glbStat = fs.statSync(glbPath);
+        if (glbStat.size > 64 * 1024 * 1024) {
+          return {
+            ok: false,
+            path: resolved,
+            name,
+            ext,
+            kind: 'binary',
+            size: stat.size,
+            error: 'Converted .blend preview exceeds 64 MB.',
+          };
+        }
+        const buf = fs.readFileSync(glbPath);
+        return {
+          ok: true,
+          path: resolved,
+          name,
+          ext,
+          kind: 'model3d',
+          modelFormat: 'glb',
+          modelBase64: buf.toString('base64'),
+          convertedFromBlend: true,
+          size: stat.size,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          path: resolved,
+          name,
+          ext,
+          kind: 'binary',
+          size: stat.size,
+          error: `Blender preview failed: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+
+    if (modelExts[ext]) {
+      if (stat.size > 64 * 1024 * 1024) {
+        return {
+          ok: false,
+          path: resolved,
+          name,
+          ext,
+          kind: 'binary',
+          size: stat.size,
+          error: '3D model exceeds 64 MB in-app preview limit.',
+        };
+      }
+      try {
+        const buf = fs.readFileSync(resolved);
+        return {
+          ok: true,
+          path: resolved,
+          name,
+          ext,
+          kind: 'model3d',
+          modelFormat: modelExts[ext],
+          modelBase64: buf.toString('base64'),
+          size: stat.size,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          path: resolved,
+          name,
+          ext,
+          kind: 'binary',
+          size: stat.size,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
+    if (imageExts.has(ext)) {
+      const dataUrl = readImageAsDataUrl(resolved) || undefined;
+      return { ok: Boolean(dataUrl), path: resolved, name, ext, kind: 'image', dataUrl, size: stat.size };
+    }
+    if (videoExts.has(ext)) {
+      const videoMime: Record<string, string> = {
+        '.mp4': 'video/mp4',
+        '.webm': 'video/webm',
+        '.mov': 'video/quicktime',
+        '.mkv': 'video/x-matroska',
+      };
+      // Inline small/medium clips (<= 15MB) as data URLs so canvas frame-grabbing never hits CORS tainting
+      let mediaUrl = pathToFileURL(resolved).toString();
+      if (stat.size <= 15 * 1024 * 1024) {
+        try {
+          const buf = fs.readFileSync(resolved);
+          mediaUrl = `data:${videoMime[ext] || 'video/mp4'};base64,${buf.toString('base64')}`;
+        } catch {
+          // keep fileUrl fallback
+        }
+      }
+      return {
+        ok: true,
+        path: resolved,
+        name,
+        ext,
+        kind: 'video',
+        fileUrl: mediaUrl,
+        size: stat.size,
+      };
+    }
+
+    // Check if binary by peeking first 4KB for NUL bytes
+    try {
+      const maxRead = Math.min(stat.size, 512 * 1024);
+      const fd = fs.openSync(resolved, 'r');
+      const buf = Buffer.alloc(maxRead);
+      fs.readSync(fd, buf, 0, maxRead, 0);
+      fs.closeSync(fd);
+      const sampleLen = Math.min(buf.length, 4096);
+      let isBinary = false;
+      for (let i = 0; i < sampleLen; i++) {
+        if (buf[i] === 0) {
+          isBinary = true;
+          break;
+        }
+      }
+      if (isBinary) {
+        return { ok: true, path: resolved, name, ext, kind: 'binary', size: stat.size };
+      }
+      const content = buf.toString('utf8');
+      const truncatedNote =
+        stat.size > maxRead ? `\n\n// ... truncated at 512 KB (total ${Math.round(stat.size / 1024)} KB) ...` : '';
+      const fullContent = content + truncatedNote;
+      const lineCount = fullContent.split(/\r?\n/).length;
+      return {
+        ok: true,
+        path: resolved,
+        name,
+        ext,
+        kind: mdExts.has(ext) ? 'markdown' : 'code',
+        content: fullContent,
+        size: stat.size,
+        lineCount,
+        highlightLine,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        path: resolved,
+        name,
+        ext,
+        kind: 'binary',
+        size: stat.size,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
+  handle('browser:register-guest', (_e, webContentsId: number | null) => {
+    browserBridge.registerGuest(webContentsId);
+  });
+  handle('browser:capture-attachment', () => browserBridge.captureToAttachment());
+  handle('browser:extract-text', async () => {
+    try {
+      const page = await browserBridge.readPage(12_000);
+      return { url: page.url, title: page.title, text: page.text };
+    } catch {
+      return null;
+    }
+  });
+  handle('project:list-files', (_e, projectPath: string) =>
+    isKnownProjectPath(projectPath) ? listProjectFiles(projectPath) : []
+  );
+  handle(
+    'project:list-dir',
+    async (_e, projectPath: string, relDir?: string, includeIgnored?: boolean): Promise<ProjectDirEntry[]> => {
+      if (!isKnownProjectPath(projectPath)) return [];
+      const root = path.resolve(projectPath);
+      const cleanedRel = typeof relDir === 'string' ? relDir.replace(/\\/g, '/').replace(/^\/+/, '') : '';
+      const target = cleanedRel ? path.resolve(root, cleanedRel) : root;
+      const relCheck = path.relative(root, target);
+      if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) return [];
+
+      const IGNORED_DIRS = new Set([
+        '.git',
+        'node_modules',
+        'dist',
+        'dist-electron',
+        'dist-mobile',
+        'release',
+        '.next',
+        'build',
+        'out',
+        'Library',
+        'Temp',
+        'Obj',
+        'obj',
+        '__pycache__',
+        '.venv',
+        'venv',
+        '.cache',
+      ]);
+      const IGNORED_FILES = new Set(['.DS_Store', 'Thumbs.db']);
+
+      try {
+        const rootStat = await fs.promises.stat(target);
+        if (!rootStat.isDirectory()) return [];
+        const dirents = await fs.promises.readdir(target, { withFileTypes: true });
+        const entries: ProjectDirEntry[] = [];
+
+        await Promise.all(
+          dirents.map(async (d) => {
+            const name = d.name;
+            let isDirectory = d.isDirectory();
+            const absPath = path.join(target, name);
+            let size = 0;
+            let modifiedAt = 0;
+            try {
+              const st = await fs.promises.stat(absPath);
+              isDirectory = st.isDirectory();
+              size = isDirectory ? 0 : st.size;
+              modifiedAt = st.mtimeMs;
+            } catch {
+              // ignore unreadable entries
+            }
+
+            if (!includeIgnored) {
+              if (isDirectory && IGNORED_DIRS.has(name)) return;
+              if (!isDirectory && IGNORED_FILES.has(name)) return;
+            }
+
+            const relPath = path.relative(root, absPath).replace(/\\/g, '/');
+            entries.push({
+              name,
+              relPath,
+              absPath,
+              isDirectory,
+              size,
+              modifiedAt,
+            });
+          })
+        );
+
+        entries.sort((a, b) => {
+          if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+          return a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
+        });
+        return entries;
+      } catch {
+        return [];
+      }
+    }
+  );
+  handle(
+    'project:search-files',
+    async (_e, projectPath: string, query: string, includeIgnored?: boolean): Promise<ProjectDirEntry[]> => {
+      if (!isKnownProjectPath(projectPath)) return [];
+      const needle = (query || '').trim().toLowerCase();
+      if (!needle) return [];
+      const root = path.resolve(projectPath);
+      try {
+        const st = await fs.promises.stat(root);
+        if (!st.isDirectory()) return [];
+      } catch {
+        return [];
+      }
+
+      const IGNORED_DIRS = new Set([
+        '.git',
+        'node_modules',
+        'dist',
+        'dist-electron',
+        'dist-mobile',
+        'release',
+        '.next',
+        'build',
+        'out',
+        'Library',
+        'Temp',
+        'Obj',
+        'obj',
+        '__pycache__',
+        '.venv',
+        'venv',
+        '.cache',
+      ]);
+      const IGNORED_FILES = new Set(['.DS_Store', 'Thumbs.db']);
+
+      const MAX_DIRS = 2000;
+      const MAX_RAW_MATCHES = 160;
+      const MAX_RETURN = 80;
+      const MAX_DEPTH = 12;
+
+      const queue: { dir: string; relBase: string; depth: number }[] = [
+        { dir: root, relBase: '', depth: 0 },
+      ];
+      let visitedDirs = 0;
+      const scored: { entry: ProjectDirEntry; rank: number }[] = [];
+
+      while (queue.length > 0 && visitedDirs < MAX_DIRS && scored.length < MAX_RAW_MATCHES) {
+        const current = queue.shift()!;
+        visitedDirs++;
+
+        let dirents: fs.Dirent[];
+        try {
+          dirents = await fs.promises.readdir(current.dir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+
+        for (const d of dirents) {
+          const name = d.name;
+          const isDir = d.isDirectory();
+          if (!includeIgnored) {
+            if (isDir && IGNORED_DIRS.has(name)) continue;
+            if (!isDir && IGNORED_FILES.has(name)) continue;
+          }
+
+          const relPath = current.relBase ? `${current.relBase}/${name}` : name;
+          const absPath = path.join(current.dir, name);
+
+          if (isDir) {
+            if (current.depth < MAX_DEPTH) {
+              queue.push({ dir: absPath, relBase: relPath, depth: current.depth + 1 });
+            }
+            continue;
+          }
+
+          const lowerName = name.toLowerCase();
+          const lowerRel = relPath.toLowerCase();
+          let rank = 0;
+          if (lowerName === needle) rank = 4;
+          else if (lowerName.startsWith(needle)) rank = 3;
+          else if (lowerName.includes(needle)) rank = 2;
+          else if (lowerRel.includes(needle)) rank = 1;
+
+          if (rank > 0) {
+            let size = 0;
+            let modifiedAt = 0;
+            try {
+              const st = await fs.promises.stat(absPath);
+              size = st.size;
+              modifiedAt = st.mtimeMs;
+            } catch {
+              // ignore
+            }
+            scored.push({
+              rank,
+              entry: {
+                name,
+                relPath,
+                absPath,
+                isDirectory: false,
+                size,
+                modifiedAt,
+              },
+            });
+            if (scored.length >= MAX_RAW_MATCHES) break;
+          }
+        }
+      }
+
+      scored.sort((a, b) => {
+        if (b.rank !== a.rank) return b.rank - a.rank;
+        if (a.entry.relPath.length !== b.entry.relPath.length) {
+          return a.entry.relPath.length - b.entry.relPath.length;
+        }
+        return a.entry.relPath.localeCompare(b.entry.relPath, undefined, { sensitivity: 'base' });
+      });
+
+      return scored.slice(0, MAX_RETURN).map((s) => s.entry);
+    }
+  );
+  handle('project:list-commands', (_e, projectPath?: string) =>
+    listProjectCommands(isKnownProjectPath(projectPath) ? projectPath : undefined)
+  );
+  handle('project:list-skills', (_e, projectPath?: string) =>
+    listProjectSkills(isKnownProjectPath(projectPath) ? projectPath : undefined)
+  );
+  handle('session:clear', (_e, sessionId: string) => {
+    runner.stopSession(sessionId);
+    const updated = store.clearSessionMessages(sessionId);
+    if (updated) broadcast({ type: 'session-updated', session: updated });
+    return updated;
+  });
+  handle('app:relaunch', () => {
+    logEvent('app:relaunch', 'requested from the app (Relaunch button / Ctrl+Shift+R / command palette)');
+    void remoteServer?.stop();
+    browserBridge.stop();
+    discordRpc.disconnect(true);
+    autoResume?.stop();
+    projectManager?.dispose();
+    runner.stopAll();
+    contextInspector.dispose();
+    store.saveNow();
+    // app.exit skips will-quit: free both instance locks first, or the new instance sees them held.
+    if (dataDirLock.ok) dataDirLock.release();
+    app.releaseSingleInstanceLock();
+    app.relaunch();
+    app.exit(0);
+  });
+}
+
+app.on('web-contents-created', (_event, contents) => {
+  if (contents.getType() === 'webview' && contents.session === electronSession.fromPartition(HTML_PREVIEW_PARTITION)) {
+    // HTML preview: other local project pages may open in place; web links go to the system browser.
+    const openOutside = (url: string) => {
+      const ext = safeExternalUrl(url);
+      if (ext) void shell.openExternal(ext);
+    };
+    contents.setWindowOpenHandler(({ url }) => {
+      openOutside(url);
+      return { action: 'deny' };
+    });
+    contents.on('will-navigate', (e, url) => {
+      if (htmlPreviewPathOk(url)) return;
+      e.preventDefault();
+      openOutside(url);
+    });
+    contents.on('will-redirect', (e, url) => {
+      if (!htmlPreviewPathOk(url)) e.preventDefault();
+    });
+    return;
+  }
+  if (contents.getType() === 'webview') {
+    contents.setWindowOpenHandler(({ url }) => {
+      if (/^https?:\/\//i.test(url)) {
+        void contents.loadURL(url);
+      }
+      return { action: 'deny' };
+    });
+    contents.on('will-navigate', (e, url) => {
+      if (!/^https?:\/\//i.test(url)) {
+        e.preventDefault();
+      }
+    });
+    contents.on('will-redirect', (e, url) => {
+      if (!/^https?:\/\//i.test(url)) {
+        e.preventDefault();
+      }
+    });
+  }
+});
+
+app.whenReady().then(() => {
+  modelCatalog.start();
+  const runAutoSettleTick = () => {
+    for (const s of store.runAutoSettle()) broadcast({ type: 'session-updated', session: s });
+  };
+  runAutoSettleTick();
+  clearExpiredRateLimits();
+  logClaudeLimits();
+  // One housekeeping timer instead of four. Idle compaction must keep running while hidden (it is timed to
+  // the prompt cache); the Gemini usage readout only feeds the UI, so it pauses with the window.
+  createHousekeeping(
+    [
+      { name: 'rate-limits', everyTicks: Math.round(60_000 / HOUSEKEEPING_TICK_MS), run: clearExpiredRateLimits },
+      { name: 'auto-settle', everyTicks: Math.round(900_000 / HOUSEKEEPING_TICK_MS), run: runAutoSettleTick },
+      // refreshGeminiUsageWhileRunning has its own minimum interval, so ticking it every 15 s is cheap
+      { name: 'gemini-usage', everyTicks: 1, run: refreshGeminiUsageWhileRunning, pauseWhenHidden: true },
+      // Same for GPT: refreshCodexUsage keeps its own minimum interval.
+      { name: 'codex-usage', everyTicks: 1, run: refreshCodexUsage, pauseWhenHidden: true },
+      { name: 'claude-limits', everyTicks: Math.round(120_000 / HOUSEKEEPING_TICK_MS), run: logClaudeLimits },
+      // Idle compaction: compacts a fork of big idle Claude chats just before their cache expires.
+      { name: 'idle-compact', everyTicks: 1, run: () => runner.idleCompactTick() },
+      // Project Manager attention badges: catches git merges and HANDOFF.md edits made outside the app.
+      {
+        name: 'pm-attention',
+        everyTicks: Math.round(60_000 / HOUSEKEEPING_TICK_MS),
+        run: () => void projectManager?.recomputeAllAttention().catch(() => {}),
+        pauseWhenHidden: true,
+      },
+    ],
+    () => windowHidden,
+    (name, err) => logEvent('housekeeping', `${name} failed: ${err instanceof Error ? err.message : String(err)}`)
+  ).start();
+  // Own menu instead of Electron's default, whose Ctrl+W closes the window (and so quits the app),
+  // and whose Ctrl+R / Ctrl+Shift+R reload the page. Keeps edit, zoom, full screen and DevTools keys.
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate([
+      { role: 'editMenu' },
+      {
+        label: 'View',
+        submenu: [
+          { role: 'resetZoom' },
+          { role: 'zoomIn' },
+          { role: 'zoomOut' },
+          { type: 'separator' },
+          { role: 'togglefullscreen' },
+          { role: 'toggleDevTools' },
+        ],
+      },
+    ])
+  );
+  // HTML preview session: no permissions, and local files only from allowed places (projects etc.).
+  const previewSess = electronSession.fromPartition(HTML_PREVIEW_PARTITION);
+  previewSess.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  previewSess.setPermissionCheckHandler(() => false);
+  previewSess.webRequest.onBeforeRequest((details, callback) => {
+    if (!/^file:/i.test(details.url)) return callback({});
+    const fp = fileUrlToPathSafe(details.url);
+    callback({ cancel: !fp || !isAllowedLocalReadPath(fp) });
+  });
+  // Deny web permissions (camera, mic, geolocation, notifications, etc.) by default in the embedded browser webview
+  const browserSess = electronSession.fromPartition('persist:chudbrowser');
+  browserSess.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  browserSess.setPermissionCheckHandler(() => false);
+  // App window: chat HTML can hold <img src="file://host/..."> (or //host, /\host, which a file://
+  // page resolves the same way): never let such a request reach SMB, which sends the NTLM hash.
+  // 'file://*/*' matches every file URL, with or without a host (Chromium normalises them).
+  electronSession.defaultSession.webRequest.onBeforeRequest({ urls: ['file://*/*'] }, (details, callback) => {
+    const cancel = isUnsafeFileUrl(details.url);
+    if (cancel) logEvent('security', `blocked network file URL ${details.url.slice(0, 200)}`);
+    callback({ cancel });
+  });
+  electronSession.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {
+    const isAppWin =
+      (!!mainWindow && !mainWindow.isDestroyed() && wc === mainWindow.webContents) ||
+      (!!pmWindow && !pmWindow.isDestroyed() && wc === pmWindow.webContents);
+    const fromAppPage = isAppWin && isAppPageUrl(wc.getURL());
+    callback(appPermissionAllowed(permission, (details as { mediaTypes?: string[] }).mediaTypes, fromAppPage));
+  });
+  // Voice dictation: model files (downloaded once from Hugging Face at a pinned commit) and the
+  // onnxruntime-web WASM runtime (copied to dist/ort by the Vite build; node_modules in dev).
+  protocol.handle(
+    VOICE_SCHEME,
+    createVoiceRequestHandler({
+      modelsDir: voiceModelsDir,
+      ortDirs: [
+        path.join(__dirname, '..', 'dist', 'ort'),
+        path.join(__dirname, '..', 'node_modules', 'onnxruntime-web', 'dist'),
+      ],
+      fetchUpstream: (url, init) => net.fetch(url, { headers: init?.headers }),
+      log: (msg) => logEvent('voice', msg),
+    })
+  );
+
+  registerIpcHandlers();
+  createWindow();
+
+  // Background services & cache warm-up start once the window has loaded (+1.5 s), so they don't
+  // compete with the first paint. Anything the window asks for earlier is simply computed on
+  // demand; a send before then starts the browser bridge itself (see CliRunner.ensureBrowserBridge).
+  let backgroundStarted = false;
+  const startBackgroundServices = () => {
+    if (backgroundStarted) return;
+    backgroundStarted = true;
+    void runner.ensureBrowserBridge();
+    discordRpc.start();
+    analytics.prewarm();
+    runner.prewarmStatuses();
+    void codexService.getStatus(false).catch(() => {});
+    void projectManager?.recomputeAllAttention().catch(() => {});
+    // No /context prewarm: the renderer asks when the Inspector overview is shown (and the disk
+    // cache already serves the last result), so no `claude` child starts at launch.
+  };
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.once('did-finish-load', () => setTimeout(startBackgroundServices, 1500));
+  }
+  setTimeout(startBackgroundServices, 10_000); // in case the page never reports finishing
+  // Only start Remote Control server if explicitly enabled by the user
+  if (store.getSettings().remoteControl?.enabled) {
+    void remoteServer?.syncConfig();
+  }
+  autoResume?.start();
+  powerMonitor.on('resume', () => autoResume?.rearm());
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on('before-quit', () => {
+  void remoteServer?.stop();
+  browserBridge.stop();
+  discordRpc.disconnect(true);
+  autoResume?.stop();
+  projectManager?.dispose();
+  runner.stopAll();
+  contextInspector.dispose();
+  store.saveNow();
+});
+
+app.on('will-quit', () => {
+  if (dataDirLock.ok) dataDirLock.release();
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});

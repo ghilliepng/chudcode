@@ -1,0 +1,526 @@
+import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Box,
+  Camera,
+  Check,
+  Code2,
+  RotateCw,
+  Copy,
+  ExternalLink,
+  Eye,
+  FileCode2,
+  FileText,
+  Film,
+  GitCompare,
+  Image as ImageIcon,
+  Loader2,
+  MoveHorizontal,
+  Paperclip,
+  Pencil,
+  SkipBack,
+  SkipForward,
+  X,
+} from 'lucide-react';
+import type { FilePreviewResult } from '../../shared/types';
+import { MarkdownView } from './MarkdownView';
+import { ZoomableImage } from './ZoomableImage';
+import { highlightCode } from '../utils/highlight';
+
+/** file:/// URL for a Windows path (spaces, '#', '?' escaped). */
+function localFileUrl(p: string): string {
+  return encodeURI(`file:///${p.replace(/\\/g, '/')}`).replace(/#/g, '%23').replace(/\?/g, '%3F');
+}
+
+const Model3DViewer = React.lazy(() =>
+  import('./Model3DViewer').then((m) => ({ default: m.Model3DViewer }))
+);
+
+interface Props {
+  filePath: string;
+  projectPath?: string;
+  hasGitDiff?: boolean;
+  onClose: () => void;
+  onOpenFilePath: (nextPath: string) => void;
+  onViewGitDiff?: () => void;
+  onAttachFile?: (filePath: string) => void;
+  onAnnotateImage?: (src: string, name?: string) => void;
+  onCompareImage?: (src: string, name?: string) => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+/** Code lines rendered at first (one DOM row each); more on request. */
+const CODE_ROWS_CHUNK = 1500;
+
+export const FileViewerPane: React.FC<Props> = ({
+  filePath,
+  projectPath,
+  hasGitDiff,
+  onClose,
+  onOpenFilePath,
+  onViewGitDiff,
+  onAttachFile,
+  onAnnotateImage,
+  onCompareImage,
+}) => {
+  const [data, setData] = useState<FilePreviewResult | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [mdRawMode, setMdRawMode] = useState(false);
+  const [htmlSourceMode, setHtmlSourceMode] = useState(false);
+  const isHtmlFile = Boolean(data && data.kind === 'code' && /^\.?html?$/i.test(data.ext || ''));
+  const htmlPreviewRef = useRef<{ reload?: () => void } | null>(null);
+  const [copiedPath, setCopiedPath] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const highlightRowRef = useRef<HTMLDivElement | null>(null);
+  // A big file is one DOM row per line; show the first chunk and grow on request (a line to jump to is always included).
+  const [rowLimit, setRowLimit] = useState(CODE_ROWS_CHUNK);
+  useEffect(() => setRowLimit(CODE_ROWS_CHUNK), [filePath]);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setMdRawMode(false);
+    window.commandDeck
+      .readFilePreview(filePath, projectPath)
+      .then((res) => {
+        if (active) setData(res);
+      })
+      .catch((err) => {
+        if (active) {
+          setData({
+            ok: false,
+            path: filePath,
+            name: filePath.split(/[\\/]/).pop() || filePath,
+            ext: '',
+            kind: 'binary',
+            size: 0,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [filePath, projectPath]);
+
+  useEffect(() => {
+    if (!loading && data?.highlightLine && highlightRowRef.current) {
+      highlightRowRef.current.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }, [loading, data?.highlightLine, mdRawMode]);
+
+  const codeLines = useMemo(() => {
+    if (!data?.content) return [];
+    const ext = data.ext.replace(/^\./, '').toLowerCase();
+    const highlighted = highlightCode(data.content, ext);
+    return highlighted.split('\n');
+  }, [data?.content, data?.ext]);
+
+  // Code rows are rebuilt only when the file or highlighted line changes, not on every re-render
+  const highlightLine = data?.highlightLine;
+  const shownRows = Math.max(rowLimit, highlightLine ? highlightLine + 200 : 0);
+  const codeRows = useMemo(
+    () =>
+      codeLines.slice(0, shownRows).map((lineHtml, idx) => {
+        const lineNo = idx + 1;
+        const isHighlighted = highlightLine === lineNo;
+        return (
+          <div
+            key={lineNo}
+            ref={isHighlighted ? highlightRowRef : undefined}
+            className={`flex px-3 hover:bg-white/[0.03] ${
+              isHighlighted ? 'bg-sky-500/20 border-l-2 border-sky-400' : ''
+            }`}
+          >
+            <span className="w-11 shrink-0 pr-3 text-right select-none text-slate-600">
+              {lineNo}
+            </span>
+            <span
+              className="whitespace-pre text-slate-200"
+              dangerouslySetInnerHTML={{ __html: lineHtml || ' ' }}
+            />
+          </div>
+        );
+      }),
+    [codeLines, highlightLine, shownRows]
+  );
+
+  const stepVideoFrame = (deltaFrames: number) => {
+    const v = videoRef.current;
+    if (!v) return;
+    v.pause();
+    v.currentTime = Math.max(0, Math.min(v.duration || 0, v.currentTime + deltaFrames / 30));
+  };
+
+  const grabVideoFrameToAnnotate = () => {
+    const v = videoRef.current;
+    if (!v || !onAnnotateImage || !v.videoWidth || !v.videoHeight) return;
+    v.pause();
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = v.videoWidth;
+      canvas.height = v.videoHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL('image/png');
+      onAnnotateImage(dataUrl, `${displayName}-frame.png`);
+    } catch {
+      // ignore if browser blocks cross-origin video frame export
+    }
+  };
+
+  const displayName = data?.name || filePath.split(/[\\/]/).pop() || filePath;
+  const Icon =
+    data?.kind === 'image'
+      ? ImageIcon
+      : data?.kind === 'video'
+        ? Film
+        : data?.kind === 'model3d'
+          ? Box
+          : data?.kind === 'markdown'
+            ? FileText
+            : FileCode2;
+
+  return (
+    <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+      {/* Header */}
+      <div className="px-3.5 py-2 border-b border-white/[0.08] bg-black/35 flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <Icon className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
+          <div className="min-w-0">
+            <div className="text-[13.5px] font-medium text-white truncate">{displayName}</div>
+            <div className="text-[11px] font-mono text-slate-400 truncate" title={data?.path || filePath}>
+              {data?.path || filePath}
+              {data?.size ? ` · ${formatBytes(data.size)}` : ''}
+              {data?.lineCount ? ` · ${data.lineCount} lines` : ''}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          {isHtmlFile && (
+            <>
+              {!htmlSourceMode && (
+                <button
+                  type="button"
+                  onClick={() => htmlPreviewRef.current?.reload?.()}
+                  className="p-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 transition-colors"
+                  title="Reload the page (after the file changes)"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setHtmlSourceMode((v) => !v)}
+                className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-[11.5px] text-slate-200 transition-colors"
+                title={htmlSourceMode ? 'Show the page' : 'Show the HTML source'}
+              >
+                {htmlSourceMode ? <Eye className="w-3.5 h-3.5" /> : <Code2 className="w-3.5 h-3.5" />}
+                <span>{htmlSourceMode ? 'Preview' : 'Source'}</span>
+              </button>
+            </>
+          )}
+
+          {data?.kind === 'markdown' && (
+            <button
+              type="button"
+              onClick={() => setMdRawMode((v) => !v)}
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-[11.5px] text-slate-200 transition-colors"
+              title={mdRawMode ? 'Show rendered Markdown' : 'Show raw Markdown source'}
+            >
+              {mdRawMode ? <Eye className="w-3.5 h-3.5" /> : <Code2 className="w-3.5 h-3.5" />}
+              <span>{mdRawMode ? 'Rendered' : 'Raw'}</span>
+            </button>
+          )}
+
+          {data?.kind === 'image' && data.dataUrl && onAnnotateImage && (
+            <button
+              type="button"
+              onClick={() => onAnnotateImage(data.dataUrl!, data.name)}
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/30 text-[11.5px] text-rose-100 transition-colors"
+              title="Draw circles, arrows, or labels on this image and send to chat"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              <span>Annotate</span>
+            </button>
+          )}
+
+          {data?.kind === 'image' && data.dataUrl && onCompareImage && (
+            <button
+              type="button"
+              onClick={() => onCompareImage(data.dataUrl!, data.name)}
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.07] hover:bg-white/[0.14] text-[11.5px] text-slate-200 transition-colors"
+              title="Open Before/After compare slider"
+            >
+              <MoveHorizontal className="w-3.5 h-3.5" />
+              <span>Compare</span>
+            </button>
+          )}
+
+          {hasGitDiff && onViewGitDiff && (
+            <button
+              type="button"
+              onClick={onViewGitDiff}
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/25 text-[11.5px] text-amber-200 transition-colors"
+              title="Inspect uncommitted git diff"
+            >
+              <GitCompare className="w-3.5 h-3.5" />
+              <span>Diff</span>
+            </button>
+          )}
+
+          {data?.ok && onAttachFile && (
+            <button
+              type="button"
+              onClick={() => onAttachFile(data.path)}
+              className="p-1.5 rounded-md hover:bg-white/[0.1] text-slate-300 hover:text-white transition-colors"
+              title="Attach file to chat"
+            >
+              <Paperclip className="w-3.5 h-3.5" />
+            </button>
+          )}
+
+          {data?.content && (
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard.writeText(data.content || '');
+                setCopiedCode(true);
+                setTimeout(() => setCopiedCode(false), 1400);
+              }}
+              className="p-1.5 rounded-md hover:bg-white/[0.1] text-slate-300 hover:text-white transition-colors"
+              title="Copy file contents"
+            >
+              {copiedCode ? (
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              void navigator.clipboard.writeText(data?.path || filePath);
+              setCopiedPath(true);
+              setTimeout(() => setCopiedPath(false), 1400);
+            }}
+            className="px-2 py-1 rounded-md hover:bg-white/[0.1] text-[11.5px] text-slate-300 hover:text-white transition-colors"
+            title="Copy full path"
+          >
+            {copiedPath ? 'Copied' : 'Path'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void window.commandDeck.openPathInExplorer(data?.path || filePath)}
+            className="p-1.5 rounded-md hover:bg-white/[0.1] text-slate-300 hover:text-white transition-colors"
+            title="Open in default external app"
+          >
+            <ExternalLink className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-md hover:bg-white/[0.12] text-slate-400 hover:text-white transition-colors"
+            title="Close preview"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Body */}
+      <div
+        className={`flex-1 min-h-0 flex flex-col ${
+          data?.kind === 'model3d' || data?.kind === 'image' ? 'overflow-hidden' : 'overflow-auto'
+        }`}
+      >
+        {loading ? (
+          <div className="h-full flex flex-col items-center justify-center gap-2 text-[13.5px] text-slate-400">
+            <Loader2 className="w-4 h-4 animate-spin" style={{ color: 'var(--accent)' }} />
+            <span>
+              {filePath.toLowerCase().endsWith('.blend')
+                ? 'Exporting .blend preview via local Blender...'
+                : 'Loading preview...'}
+            </span>
+          </div>
+        ) : !data?.ok ? (
+          <div className="p-6 text-center space-y-3">
+            <div className="text-[14px] text-rose-300 font-medium">Couldn&apos;t preview file</div>
+            <div className="text-[12.5px] text-slate-400 font-mono break-all">
+              {data?.error || filePath}
+            </div>
+            <button
+              type="button"
+              onClick={() => void window.commandDeck.openPathInExplorer(data?.path || filePath)}
+              className="px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[12.5px] text-white"
+            >
+              Open externally
+            </button>
+          </div>
+        ) : data.kind === 'model3d' && data.modelFormat && data.modelBase64 ? (
+          <Suspense
+            fallback={
+              <div className="h-full flex items-center justify-center gap-2 text-[13px] text-slate-400">
+                <Loader2 className="w-4 h-4 animate-spin" style={{ color: 'var(--accent)' }} />
+                <span>Initializing 3D viewport...</span>
+              </div>
+            }
+          >
+            <Model3DViewer
+              name={data.name}
+              format={data.modelFormat}
+              base64={data.modelBase64}
+              convertedFromBlend={data.convertedFromBlend}
+              onAnnotateSnapshot={onAnnotateImage}
+              onCompareSnapshot={onCompareImage}
+            />
+          </Suspense>
+        ) : isHtmlFile && !htmlSourceMode ? (
+          <div className="h-full w-full bg-white">
+            <webview
+              ref={(el) => {
+                htmlPreviewRef.current = el as unknown as { reload?: () => void } | null;
+              }}
+              src={localFileUrl(data.path)}
+              partition="chudhtmlpreview"
+              className="w-full h-full"
+            />
+          </div>
+        ) : data.kind === 'markdown' && !mdRawMode ? (
+          <div className="p-6 max-w-[740px] mx-auto">
+            <MarkdownView
+              content={data.content || ''}
+              onOpenFilePath={onOpenFilePath}
+              breaks={false}
+              baseDir={
+                (() => {
+                  const cut = Math.max(data.path.lastIndexOf('/'), data.path.lastIndexOf('\\'));
+                  return cut > 2 ? data.path.slice(0, cut) : projectPath;
+                })()
+              }
+              projectRoot={projectPath}
+            />
+          </div>
+        ) : data.kind === 'image' && data.dataUrl ? (
+          <ZoomableImage
+            src={data.dataUrl}
+            filePath={data.path}
+            alt={data.name}
+            className="bg-black/25 p-4"
+          />
+        ) : data.kind === 'video' && data.fileUrl ? (
+          <div className="p-4 flex flex-col items-center gap-3 min-h-full bg-black/25">
+            <video
+              ref={videoRef}
+              src={data.fileUrl}
+              controls
+              className="w-full max-h-[68vh] rounded-xl border border-white/15 bg-black shadow-2xl"
+            />
+            <div className="flex items-center flex-wrap gap-2 text-[12px]">
+              <button
+                type="button"
+                onClick={() => stepVideoFrame(-1)}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.15] text-slate-200"
+              >
+                <SkipBack className="w-3.5 h-3.5" />
+                <span>-1 frame</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => stepVideoFrame(1)}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.15] text-slate-200"
+              >
+                <span>+1 frame</span>
+                <SkipForward className="w-3.5 h-3.5" />
+              </button>
+              {onAnnotateImage && (
+                <button
+                  type="button"
+                  onClick={grabVideoFrameToAnnotate}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/30 text-rose-100"
+                  title="Capture current paused frame to annotate and send to chat"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>Grab Frame → Annotate</span>
+                </button>
+              )}
+              <div className="flex items-center gap-1 pl-2">
+                {[0.25, 0.5, 1, 2].map((rate) => (
+                  <button
+                    key={rate}
+                    type="button"
+                    onClick={() => {
+                      setPlaybackRate(rate);
+                      if (videoRef.current) videoRef.current.playbackRate = rate;
+                    }}
+                    className={`px-2 py-1 rounded-md font-mono text-[11.5px] ${
+                      playbackRate === rate
+                        ? 'bg-white/[0.18] text-white font-semibold'
+                        : 'bg-white/[0.05] text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {rate}x
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        ) : data.kind === 'binary' ? (
+          <div className="p-8 text-center space-y-3">
+            <FileCode2 className="w-8 h-8 mx-auto text-slate-500" />
+            <div className="text-[14px] text-slate-200 font-medium">{data.name}</div>
+            <div className="text-[12.5px] text-slate-400">
+              Binary file ({formatBytes(data.size)}) — cannot preview as text.
+            </div>
+            <button
+              type="button"
+              onClick={() => void window.commandDeck.openPathInExplorer(data.path)}
+              style={{ backgroundColor: 'var(--accent)' }}
+              className="px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-slate-950 hover:opacity-90"
+            >
+              Open in Default App
+            </button>
+          </div>
+        ) : (
+          <div className="font-mono text-[12.5px] leading-[1.6] py-3">
+            {codeRows}
+            {codeLines.length > shownRows && (
+              <div className="flex justify-center gap-2 py-3 font-sans">
+                <button
+                  type="button"
+                  onClick={() => setRowLimit(shownRows + CODE_ROWS_CHUNK)}
+                  className="px-3 py-1 rounded-full bg-white/[0.07] hover:bg-white/[0.13] border border-white/[0.1] text-[12px] text-slate-300"
+                >
+                  Show {Math.min(CODE_ROWS_CHUNK, codeLines.length - shownRows)} more lines ({codeLines.length - shownRows} left)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRowLimit(codeLines.length)}
+                  className="px-3 py-1 rounded-full bg-white/[0.07] hover:bg-white/[0.13] border border-white/[0.1] text-[12px] text-slate-300"
+                >
+                  Show all
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

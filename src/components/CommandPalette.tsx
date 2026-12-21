@@ -1,0 +1,458 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowRightLeft,
+  BarChart3,
+  Briefcase,
+  Columns2,
+  Download,
+  FileText,
+  Folder,
+  FolderTree,
+  Globe,
+  MessageSquare,
+  MoveHorizontal,
+  Plus,
+  RotateCw,
+  Search,
+  Settings,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import type { Project, ProviderId, Session } from '../../shared/types';
+
+export interface PaletteItem {
+  id: string;
+  group: 'Actions' | 'Sessions' | 'Projects' | 'Models';
+  label: string;
+  subtitle?: string;
+  shortcut?: string;
+  icon: React.ReactNode;
+  onSelect: (opts: { split?: boolean }) => void;
+}
+
+interface Props {
+  open: boolean;
+  onClose: () => void;
+  projects: Project[];
+  sessions: Session[];
+  activeSession: Session | null;
+  isSplitActive: boolean;
+  isBrowserOpen: boolean;
+  isFileBrowserOpen?: boolean;
+  ollamaModels: string[];
+  onSelectSession: (sessionId: string, split?: boolean) => void;
+  onNewSessionInProject: (projectId: string | null) => void;
+  onToggleSplit: () => void;
+  onToggleBrowser: () => void;
+  onToggleFileBrowser?: () => void;
+  onOpenProjectManager?: () => void;
+  onOpenImageCompare?: () => void;
+  onPreviewFile?: (filePath: string) => void;
+  projectFiles?: string[];
+  onOpenHandoff: () => void;
+  onCompactSession: () => void;
+  onClearSession: () => void;
+  onOpenSettings: (tab?: 'themes' | 'clis' | 'discord') => void;
+  onOpenUsageDashboard: () => void;
+  onOpenImportClaude: () => void;
+  onRelaunchApp: () => void;
+  onSwitchModel: (provider: ProviderId, model: string) => void;
+}
+
+const CommandPaletteInner: React.FC<Props> = ({
+  open,
+  onClose,
+  projects,
+  sessions,
+  activeSession,
+  isSplitActive,
+  isBrowserOpen,
+  isFileBrowserOpen,
+  ollamaModels,
+  onSelectSession,
+  onNewSessionInProject,
+  onToggleSplit,
+  onToggleBrowser,
+  onToggleFileBrowser,
+  onOpenProjectManager,
+  onOpenImageCompare,
+  onPreviewFile,
+  projectFiles = [],
+  onOpenHandoff,
+  onCompactSession,
+  onClearSession,
+  onOpenSettings,
+  onOpenUsageDashboard,
+  onOpenImportClaude,
+  onRelaunchApp,
+  onSwitchModel,
+}) => {
+  const [query, setQuery] = useState('');
+  const [selectedIdx, setSelectedIdx] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setQuery('');
+      setSelectedIdx(0);
+      setTimeout(() => inputRef.current?.focus(), 10);
+    }
+  }, [open]);
+
+  const projectMap = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
+
+  const items = useMemo<PaletteItem[]>(() => {
+    const out: PaletteItem[] = [
+      {
+        id: 'act:new',
+        group: 'Actions',
+        label: 'New session',
+        subtitle: 'Start a fresh thread',
+        icon: <Plus className="w-4 h-4 text-sky-400" />,
+        onSelect: () => onNewSessionInProject(null),
+      },
+      {
+        id: 'act:split',
+        group: 'Actions',
+        label: isSplitActive ? 'Close split view' : 'Open side-by-side split view',
+        subtitle: 'Work in two sessions simultaneously',
+        shortcut: '/split',
+        icon: <Columns2 className="w-4 h-4 text-cyan-300" />,
+        onSelect: () => onToggleSplit(),
+      },
+      ...(onToggleFileBrowser
+        ? [
+            {
+              id: 'act:file-browser',
+              group: 'Actions' as const,
+              label: isFileBrowserOpen ? 'Hide project file browser' : 'Open project file browser',
+              subtitle: 'Browse folders and open files in the built-in viewer',
+              shortcut: 'Ctrl+Shift+E',
+              icon: <FolderTree className="w-4 h-4 text-amber-300" />,
+              onSelect: () => onToggleFileBrowser(),
+            },
+          ]
+        : []),
+      ...(onOpenProjectManager
+        ? [
+            {
+              id: 'act:project-manager',
+              group: 'Actions' as const,
+              label: 'Open Project Manager',
+              subtitle: 'Pop-out window tracking every module, session, branch, and usage limit',
+              shortcut: 'Ctrl+Shift+M',
+              icon: <Briefcase className="w-4 h-4 text-emerald-300" />,
+              onSelect: () => onOpenProjectManager(),
+            },
+          ]
+        : []),
+      {
+        id: 'act:browser',
+        group: 'Actions',
+        label: isBrowserOpen ? 'Close in-app browser' : 'Open in-app browser',
+        subtitle: 'Browse docs or let models research the web visibly',
+        shortcut: 'Ctrl+B',
+        icon: <Globe className="w-4 h-4 text-sky-300" />,
+        onSelect: () => onToggleBrowser(),
+      },
+      ...(onOpenImageCompare
+        ? [
+            {
+              id: 'act:compare-images',
+              group: 'Actions' as const,
+              label: 'Compare two images (Before/After slider)',
+              subtitle: 'Drag a split slider across two screenshots or renders',
+              icon: <MoveHorizontal className="w-4 h-4 text-rose-300" />,
+              onSelect: () => onOpenImageCompare(),
+            },
+          ]
+        : []),
+      {
+        id: 'act:relaunch',
+        group: 'Actions',
+        label: 'Relaunch Chud Code',
+        subtitle: 'Cleanly restart the app to pick up new builds',
+        shortcut: 'Ctrl+Shift+R',
+        icon: <RotateCw className="w-4 h-4 text-emerald-300" />,
+        onSelect: () => onRelaunchApp(),
+      },
+      {
+        id: 'act:usage',
+        group: 'Actions',
+        label: 'Open Usage & Limits Dashboard',
+        subtitle: 'Tokens, spend, and provider quotas',
+        icon: <BarChart3 className="w-4 h-4 text-amber-300" />,
+        onSelect: () => onOpenUsageDashboard(),
+      },
+      {
+        id: 'act:settings',
+        group: 'Actions',
+        label: 'Open Settings & Themes',
+        subtitle: 'Themes, wallpapers, CLIs, Discord RPC',
+        icon: <Settings className="w-4 h-4 text-slate-300" />,
+        onSelect: () => onOpenSettings('themes'),
+      },
+      {
+        id: 'act:import',
+        group: 'Actions',
+        label: 'Import Claude Code Chats',
+        subtitle: 'Scan ~/.claude/projects transcripts',
+        icon: <Download className="w-4 h-4 text-amber-300" />,
+        onSelect: () => onOpenImportClaude(),
+      },
+    ];
+
+    if (activeSession) {
+      out.splice(
+        1,
+        0,
+        {
+          id: 'act:handoff',
+          group: 'Actions',
+          label: 'Hand off active session to another CLI',
+          subtitle: `Package git state + context from "${activeSession.title}"`,
+          shortcut: '/handoff',
+          icon: <ArrowRightLeft className="w-4 h-4 text-violet-300" />,
+          onSelect: () => onOpenHandoff(),
+        },
+        {
+          id: 'act:compact',
+          group: 'Actions',
+          label: 'Compact active session context',
+          subtitle: 'Summarize conversation history to free context window',
+          shortcut: '/compact',
+          icon: <Sparkles className="w-4 h-4 text-sky-300" />,
+          onSelect: () => onCompactSession(),
+        },
+        {
+          id: 'act:clear',
+          group: 'Actions',
+          label: 'Clear active session messages',
+          subtitle: 'Reset thread messages and CLI resume state',
+          shortcut: '/clear',
+          icon: <Trash2 className="w-4 h-4 text-rose-300" />,
+          onSelect: () => onClearSession(),
+        }
+      );
+    }
+
+    const sortedSessions = [...sessions]
+      .filter((s) => !s.isProjectManager && !s.archived && !s.originToolUseId)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    for (const s of sortedSessions) {
+      const proj = projectMap.get(s.projectId);
+      out.push({
+        id: `sess:${s.id}`,
+        group: 'Sessions',
+        label: s.title,
+        subtitle: `${proj?.name || 'General'} · ${s.provider === 'antigravity' ? 'Gemini' : s.provider === 'codex' ? 'GPT' : s.provider === 'ollama' ? 'Qwen' : s.provider}`,
+        shortcut: 'Shift+Enter split',
+        icon: <MessageSquare className="w-4 h-4 text-slate-400" />,
+        onSelect: ({ split }) => onSelectSession(s.id, split),
+      });
+    }
+
+    for (const p of projects) {
+      out.push({
+        id: `proj:${p.id}`,
+        group: 'Projects',
+        label: `New session in ${p.name}`,
+        subtitle: p.name,
+        icon: <Folder className="w-4 h-4 text-amber-300/80" />,
+        onSelect: () => onNewSessionInProject(p.id),
+      });
+    }
+
+    const modelChoices: { provider: ProviderId; model: string; label: string }[] = [
+      { provider: 'claude', model: 'claude-opus-5-5', label: 'Switch model → Opus 5.5 (Claude)' },
+      { provider: 'claude', model: 'claude-sonnet-5-5', label: 'Switch model → Sonnet 5.5 (Claude)' },
+      { provider: 'claude', model: 'claude-haiku-5-5', label: 'Switch model → Haiku 5.5 (Claude)' },
+      { provider: 'antigravity', model: 'gemini-4-neon', label: 'Switch model → Gemini 4 Neon' },
+      ...ollamaModels.slice(0, 4).map((m) => ({
+        provider: 'ollama' as const,
+        model: m,
+        label: `Switch model → ${m} (Local Qwen)`,
+      })),
+    ];
+    for (const mc of modelChoices) {
+      out.push({
+        id: `model:${mc.provider}:${mc.model}`,
+        group: 'Models',
+        label: mc.label,
+        icon: <Sparkles className="w-4 h-4 text-cyan-400/80" />,
+        onSelect: () => onSwitchModel(mc.provider, mc.model),
+      });
+    }
+
+    if (onPreviewFile && projectFiles.length > 0) {
+      const priorityRe = /\.(?:md|fbx|glb|gltf|obj|stl|vrm|blend)$/i;
+      const ordered = [
+        ...projectFiles.filter((f) => priorityRe.test(f)),
+        ...projectFiles.filter((f) => !priorityRe.test(f)),
+      ].slice(0, 220);
+      for (const f of ordered) {
+        out.push({
+          id: `file:${f}`,
+          group: 'Projects',
+          label: `Preview ${f.split('/').pop() || f}`,
+          subtitle: f,
+          icon: <FileText className="w-4 h-4 text-sky-300/80" />,
+          onSelect: () => onPreviewFile(f),
+        });
+      }
+    }
+
+    return out;
+  }, [
+    activeSession,
+    isBrowserOpen,
+    isFileBrowserOpen,
+    isSplitActive,
+    ollamaModels,
+    onClearSession,
+    onCompactSession,
+    onNewSessionInProject,
+    onOpenHandoff,
+    onOpenImageCompare,
+    onOpenImportClaude,
+    onOpenProjectManager,
+    onOpenSettings,
+    onOpenUsageDashboard,
+    onPreviewFile,
+    onRelaunchApp,
+    onSelectSession,
+    onSwitchModel,
+    onToggleBrowser,
+    onToggleFileBrowser,
+    onToggleSplit,
+    projectFiles,
+    projectMap,
+    projects,
+    sessions,
+  ]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return items.slice(0, 30);
+    const terms = q.split(/\s+/);
+    return items
+      .filter((it) => {
+        const hay = `${it.label} ${it.subtitle || ''} ${it.group} ${it.shortcut || ''}`.toLowerCase();
+        return terms.every((t) => hay.includes(t));
+      })
+      .slice(0, 40);
+  }, [items, query]);
+
+  useEffect(() => {
+    setSelectedIdx(0);
+  }, [query]);
+
+  if (!open) return null;
+
+  const runItem = (item: PaletteItem | undefined, split = false) => {
+    if (!item) return;
+    onClose();
+    item.onSelect({ split });
+  };
+
+  return (
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-[70] bg-black/65 backdrop-blur-sm flex items-start justify-center pt-[12vh] px-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        style={{ backgroundColor: 'color-mix(in srgb, var(--sidebar-bg) 96%, #000)' }}
+        className="w-full max-w-[600px] rounded-2xl border border-white/15 shadow-2xl overflow-hidden flex flex-col max-h-[68vh]"
+      >
+        <div className="flex items-center gap-3 px-4 py-3 border-b border-white/[0.08]">
+          <Search className="w-4 h-4 text-slate-400 shrink-0" />
+          <input
+            ref={inputRef}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                onClose();
+              } else if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setSelectedIdx((i) => (filtered.length > 0 ? (i + 1) % filtered.length : 0));
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setSelectedIdx((i) =>
+                  filtered.length > 0 ? (i - 1 + filtered.length) % filtered.length : 0
+                );
+              } else if (e.key === 'Enter') {
+                e.preventDefault();
+                runItem(filtered[selectedIdx], e.shiftKey);
+              }
+            }}
+            placeholder="Jump to session, project, model, or action..."
+            className="flex-1 bg-transparent text-[14.5px] text-white placeholder:text-slate-500 focus:outline-none"
+          />
+          <kbd className="px-1.5 py-0.5 rounded bg-white/[0.08] text-[11px] font-mono text-slate-400">
+            Esc
+          </kbd>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-2 space-y-1">
+          {filtered.length === 0 ? (
+            <div className="py-10 text-center text-[13.5px] text-slate-500">
+              No matching commands or sessions.
+            </div>
+          ) : (
+            filtered.map((item, idx) => {
+              const prevGroup = idx > 0 ? filtered[idx - 1].group : null;
+              const isSelected = idx === selectedIdx;
+              return (
+                <React.Fragment key={item.id}>
+                  {item.group !== prevGroup && (
+                    <div className="px-2.5 pt-2 pb-1 text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
+                      {item.group}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onMouseEnter={() => setSelectedIdx(idx)}
+                    onClick={(e) => runItem(item, e.shiftKey)}
+                    className={`w-full flex items-center justify-between gap-3 px-3 py-2 rounded-lg text-left transition-colors ${
+                      isSelected
+                        ? 'bg-white/[0.12] text-white'
+                        : 'text-slate-300 hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <span className="shrink-0">{item.icon}</span>
+                      <span className="min-w-0">
+                        <span className="block text-[13.5px] font-medium truncate">{item.label}</span>
+                        {item.subtitle && (
+                          <span className="block text-[11.5px] text-slate-400 truncate">
+                            {item.subtitle}
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                    {item.shortcut && (
+                      <span className="text-[11px] font-mono text-slate-500 shrink-0 px-1.5 py-0.5 rounded bg-white/[0.05]">
+                        {item.shortcut}
+                      </span>
+                    )}
+                  </button>
+                </React.Fragment>
+              );
+            })
+          )}
+        </div>
+
+        <div className="px-4 py-2 border-t border-white/[0.07] bg-black/25 flex items-center justify-between text-[11.5px] text-slate-500">
+          <span>↑↓ Navigate · Enter Select · Shift+Enter Split session</span>
+          <span>Ctrl+K</span>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/** Mounts the palette only while open, so its item lists aren't rebuilt on every app update while closed. */
+export const CommandPalette: React.FC<Props> = (props) => (props.open ? <CommandPaletteInner {...props} /> : null);

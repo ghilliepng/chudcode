@@ -1,0 +1,149 @@
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
+import type {
+  AppSettings,
+  ChudConnectAuthRequest,
+  CommandDeckAPI,
+  ConfirmationDecision,
+  CreateSessionRequest,
+  HandoffRequest,
+  SendMessageRequest,
+  SessionConfigPatch,
+  SessionTriagePatch,
+  StreamEventPayload,
+} from '../shared/types';
+
+const api: CommandDeckAPI = {
+  getInitialState: () => ipcRenderer.invoke('state:get'),
+  getProviderStatuses: () => ipcRenderer.invoke('providers:status'),
+  getOllamaModels: () => ipcRenderer.invoke('providers:ollama-models'),
+  getConnectors: (projectPath?: string) => ipcRenderer.invoke('connectors:list', projectPath),
+  getGitInfo: (projectPath: string) => ipcRenderer.invoke('git:info', projectPath),
+  getGitDiff: (projectPath: string, filePath?: string) => ipcRenderer.invoke('git:diff', projectPath, filePath),
+  gitCommit: (projectPath: string, message: string) => ipcRenderer.invoke('git:commit', projectPath, message),
+  pickFolder: () => ipcRenderer.invoke('dialog:pick-folder'),
+  pickFiles: () => ipcRenderer.invoke('dialog:pick-files'),
+  inspectFiles: (filePaths: string[]) => ipcRenderer.invoke('files:inspect', filePaths),
+  savePastedFile: (name: string, base64Data: string) =>
+    ipcRenderer.invoke('files:save-pasted', name, base64Data),
+  getPathForFile: (file: File) => {
+    try {
+      if (webUtils && typeof webUtils.getPathForFile === 'function') {
+        return webUtils.getPathForFile(file) || '';
+      }
+    } catch {
+      // ignore
+    }
+    return (file as File & { path?: string }).path || '';
+  },
+  pickWallpaper: () => ipcRenderer.invoke('dialog:pick-wallpaper'),
+  loadWallpaperDataUrl: (filePath?: string) => ipcRenderer.invoke('wallpaper:load', filePath),
+  loadLocalImage: (filePath: string) => ipcRenderer.invoke('image:load-local', filePath),
+  copyImage: (src: string) => ipcRenderer.invoke('image:copy', src),
+  getImageThumbnail: (filePath: string, kind: 'inline' | 'tile', dpr: number) =>
+    ipcRenderer.invoke('image:thumbnail', filePath, kind, dpr),
+  addProject: (folderPath: string) => ipcRenderer.invoke('project:add', folderPath),
+  getNewProjectDefaults: () => ipcRenderer.invoke('project:new-defaults'),
+  createProject: (req: { name: string; parentDir: string; gitInit: boolean }) =>
+    ipcRenderer.invoke('project:create', req),
+  removeProject: (projectId: string) => ipcRenderer.invoke('project:remove', projectId),
+  toggleProjectCollapsed: (projectId: string, collapsed: boolean) =>
+    ipcRenderer.invoke('project:collapse', projectId, collapsed),
+  reorderProjects: (orderedProjectIds: string[]) =>
+    ipcRenderer.invoke('project:reorder', orderedProjectIds),
+  createSession: (req: CreateSessionRequest) => ipcRenderer.invoke('session:create', req),
+  loadSession: (sessionId: string) => ipcRenderer.invoke('session:load', sessionId),
+  deleteSession: (sessionId: string) => ipcRenderer.invoke('session:delete', sessionId),
+  renameSession: (sessionId: string, title: string) => ipcRenderer.invoke('session:rename', sessionId, title),
+  updateSessionConfig: (sessionId: string, patch: SessionConfigPatch) =>
+    ipcRenderer.invoke('session:update-config', sessionId, patch),
+  updateSessionTriage: (updates: Array<{ sessionId: string; patch: SessionTriagePatch }>) =>
+    ipcRenderer.invoke('session:update-triage', updates),
+  sendMessage: (req: SendMessageRequest) => ipcRenderer.invoke('session:send', req),
+  stopSession: (sessionId: string) => ipcRenderer.invoke('session:stop', sessionId),
+  resumeSessionNow: (sessionId: string) => ipcRenderer.invoke('session:resume-now', sessionId),
+  cancelAutoResume: (sessionId: string) => ipcRenderer.invoke('session:cancel-auto-resume', sessionId),
+  respondConfirmation: (decision: ConfirmationDecision) =>
+    ipcRenderer.invoke('session:respond-confirmation', decision),
+  compactSession: (sessionId: string) => ipcRenderer.invoke('session:compact', sessionId),
+  inspectSessionContext: (
+    sessionId: string | null,
+    projectPath?: string,
+    forceRefresh?: boolean
+  ) => ipcRenderer.invoke('context:inspect', sessionId, projectPath, forceRefresh),
+  createHandoff: (req: HandoffRequest) => ipcRenderer.invoke('session:handoff', req),
+  importClaudeHistory: () => ipcRenderer.invoke('usage:import-claude'),
+  getUsageAnalytics: (req) => ipcRenderer.invoke('usage:analytics', req),
+  getClaudeUsage: () => ipcRenderer.invoke('claude:usage'),
+  openAntigravityUsage: () => ipcRenderer.invoke('antigravity:open-usage'),
+  saveGeminiUsage: (input) => ipcRenderer.invoke('antigravity:save-usage', input),
+  previewClaudeChats: () => ipcRenderer.invoke('claude:preview-chats'),
+  importClaudeChats: (projectDirKeys?: string[]) => ipcRenderer.invoke('claude:import-chats', projectDirKeys),
+  updateSettings: (patch: Partial<AppSettings>) => ipcRenderer.invoke('settings:update', patch),
+  listClaudeMcpServers: () => ipcRenderer.invoke('mcp:claude-servers'),
+  getModelCatalog: (force?: boolean) => ipcRenderer.invoke('models:catalog', force === true),
+  getCodexStatus: (force?: boolean) => ipcRenderer.invoke('codex:status', force === true),
+  listCodexSkills: (sessionId: string) => ipcRenderer.invoke('codex:list-skills', sessionId),
+  getVoiceModelStatus: () => ipcRenderer.invoke('voice:model-status'),
+  deleteVoiceModels: () => ipcRenderer.invoke('voice:delete-models'),
+  getDiscordRpcStatus: () => ipcRenderer.invoke('rpc:status'),
+  refreshDiscordRpc: () => ipcRenderer.invoke('rpc:refresh'),
+  setActiveSessionForRpc: (sessionId: string | null) =>
+    ipcRenderer.invoke('rpc:set-active-session', sessionId),
+  getRemoteControlStatus: () => ipcRenderer.invoke('remote:status'),
+  rotateRemoteToken: () => ipcRenderer.invoke('remote:rotate-token'),
+  disconnectRemoteClient: (clientId: string) =>
+    ipcRenderer.invoke('remote:disconnect-client', clientId),
+  disconnectAllRemoteClients: () => ipcRenderer.invoke('remote:disconnect-all'),
+  connectRegister: (req: ChudConnectAuthRequest) =>
+    ipcRenderer.invoke('remote:connect-register', req),
+  connectLogin: (req: ChudConnectAuthRequest) => ipcRenderer.invoke('remote:connect-login', req),
+  connectVerify2fa: (req) => ipcRenderer.invoke('remote:connect-verify-2fa', req),
+  connectSetup2fa: (password: string, code?: string) =>
+    ipcRenderer.invoke('remote:connect-setup-2fa', password, code),
+  connectRevokeOtherSessions: () => ipcRenderer.invoke('remote:connect-revoke-others'),
+  respondRemotePairing: (pairId: string, approve: boolean) =>
+    ipcRenderer.invoke('remote:pair-respond', pairId, approve),
+  removeRemoteDevice: (deviceId: string) => ipcRenderer.invoke('remote:remove-device', deviceId),
+  connectEnable2fa: (code: string) => ipcRenderer.invoke('remote:connect-enable-2fa', code),
+  connectDisable2fa: (password: string, code: string) =>
+    ipcRenderer.invoke('remote:connect-disable-2fa', password, code),
+  connectLogout: () => ipcRenderer.invoke('remote:connect-logout'),
+  connectSyncNow: () => ipcRenderer.invoke('remote:connect-sync'),
+  openPathInExplorer: (targetPath: string) => ipcRenderer.invoke('shell:open-path', targetPath),
+  revealInExplorer: (absPath: string) => ipcRenderer.invoke('shell:reveal-in-explorer', absPath),
+  openExternalUrl: (url: string) => ipcRenderer.invoke('shell:open-external', url),
+  readFilePreview: (filePath: string, projectPath?: string) =>
+    ipcRenderer.invoke('files:read-preview', filePath, projectPath),
+  registerBrowserGuest: (webContentsId: number | null) =>
+    ipcRenderer.invoke('browser:register-guest', webContentsId),
+  captureBrowserToAttachment: () => ipcRenderer.invoke('browser:capture-attachment'),
+  extractBrowserPageText: () => ipcRenderer.invoke('browser:extract-text'),
+  listProjectFiles: (projectPath: string) => ipcRenderer.invoke('project:list-files', projectPath),
+  resolveLocalPaths: (paths: string[], roots: string[], hintDirs?: string[]) =>
+    ipcRenderer.invoke('files:resolve-local', paths, roots, hintDirs || []),
+  listProjectDir: (projectPath: string, relDir?: string, includeIgnored?: boolean) =>
+    ipcRenderer.invoke('project:list-dir', projectPath, relDir, includeIgnored),
+  searchProjectFiles: (projectPath: string, query: string, includeIgnored?: boolean) =>
+    ipcRenderer.invoke('project:search-files', projectPath, query, includeIgnored),
+  listProjectCommands: (projectPath?: string) => ipcRenderer.invoke('project:list-commands', projectPath),
+  listProjectSkills: (projectPath?: string) => ipcRenderer.invoke('project:list-skills', projectPath),
+  clearSessionMessages: (sessionId: string) => ipcRenderer.invoke('session:clear', sessionId),
+  getSessionApprovals: () => ipcRenderer.invoke('session-approval:list'),
+  respondSessionApproval: (approvalId: string, approve: boolean) =>
+    ipcRenderer.invoke('session-approval:respond', approvalId, approve),
+  openProjectManager: (projectId?: string) => ipcRenderer.invoke('pm:open', projectId),
+  setPmAlwaysOnTop: (alwaysOnTop: boolean) => ipcRenderer.invoke('pm:set-always-on-top', alwaysOnTop),
+  getPmWindowState: () => ipcRenderer.invoke('pm:window-state'),
+  getOrCreatePmSession: (projectId: string) => ipcRenderer.invoke('pm:get-session', projectId),
+  refreshPmContext: (projectId: string) => ipcRenderer.invoke('pm:refresh-context', projectId),
+  getPmAttention: () => ipcRenderer.invoke('pm:attention'),
+  focusMainSession: (sessionId: string) => ipcRenderer.invoke('main:focus-session', sessionId),
+  relaunchApp: () => ipcRenderer.invoke('app:relaunch'),
+  onStreamEvent: (cb: (event: StreamEventPayload) => void) => {
+    const listener = (_evt: Electron.IpcRendererEvent, payload: StreamEventPayload) => cb(payload);
+    ipcRenderer.on('stream:event', listener);
+    return () => ipcRenderer.removeListener('stream:event', listener);
+  },
+};
+
+contextBridge.exposeInMainWorld('commandDeck', api);

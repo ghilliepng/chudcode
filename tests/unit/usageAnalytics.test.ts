@@ -1,0 +1,270 @@
+// Gemini usage: read only with agy's own `agy usage --json` (never `agy -p`), manual readings
+// validated and persisted, and "open usage" only ever starts the user's interactive agy in a
+// terminal. spawn and execFile are replaced, so nothing launches.
+import { describe, test, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import { UsageAnalyticsService } from '../../electron/usageAnalytics';
+import { LocalStore } from '../../electron/store';
+import type { GeminiManualUsageInput, UsageAnalyticsResponse, UsageLimitBar } from '../../shared/types';
+import { tempDir, waitFor } from '../helpers/tmp';
+
+// A fake token keeps the Claude lookup away from credential files; fetch is blocked by the runner.
+process.env.CLAUDE_OAUTH_ACCESS_TOKEN = 'test-token-not-real';
+// Even if the spawn stand-in below failed, nothing on PATH or ComSpec could open a window
+process.env.ComSpec = path.join(tempDir('nocmd'), 'missing', 'cmd.exe');
+
+const spawned: { cmd: string; args: string[]; options: Record<string, unknown> }[] = [];
+let failCommand: (cmd: string) => boolean = () => false;
+childProcess.spawn = ((cmd: string, args: string[], options: Record<string, unknown>) => {
+  spawned.push({ cmd, args, options });
+  const child = Object.assign(new EventEmitter(), { unref: () => {} });
+  queueMicrotask(() => child.emit(failCommand(cmd) ? 'error' : 'spawn', new Error('ENOENT')));
+  return child;
+}) as unknown as typeof childProcess.spawn;
+
+const execCalls: string[] = [];
+const agyRuns: { cmd: string; args: string[]; options: Record<string, unknown> }[] = [];
+let agyOutput = '';
+let agyError: Error | null = null;
+(childProcess as unknown as Record<string, unknown>).execFile = (
+  cmd: string,
+  args: string[],
+  options: Record<string, unknown>,
+  cb: (err: Error | null, stdout: string, stderr: string) => void
+) => {
+  agyRuns.push({ cmd, args, options });
+  queueMicrotask(() => cb(agyError, agyError ? '' : agyOutput, ''));
+  return new EventEmitter();
+};
+for (const fn of ['exec', 'execFileSync', 'execSync', 'spawnSync'] as const) {
+  (childProcess as unknown as Record<string, unknown>)[fn] = (cmd: string) => {
+    execCalls.push(cmd);
+    throw new Error('not allowed in this test');
+  };
+}
+
+type Inner = {
+  getOfficialGeminiUsage: (force: boolean) => Promise<boolean>;
+  agyUsageLastAttemptAt: number;
+  applyOfficialGeminiLimits: (res: UsageAnalyticsResponse) => void;
+  geminiHistory: {
+    at: number;
+    source?: 'agy';
+    fiveHour?: { pctLeft: number; resetAt: number };
+    weekly?: { pctLeft: number; resetAt: number };
+    thirdPartyWeekly?: { pctLeft: number };
+  }[];
+  backgroundRefreshInflight: Promise<void> | null;
+};
+const H = 3600_000;
+const good: GeminiManualUsageInput = { fiveHourPctLeft: 50, fiveHourResetMs: 2 * H, weeklyPctLeft: 70, weeklyResetMs: 48 * H };
+
+function service(dir = tempDir('usage')) {
+  const store = new LocalStore(dir);
+  const svc = new UsageAnalyticsService(store);
+  return { dir, store, svc, inner: svc as unknown as Inner, cache: path.join(dir, 'usage-summary-cache.json') };
+}
+beforeEach(() => {
+  spawned.length = 0;
+  execCalls.length = 0;
+  agyRuns.length = 0;
+  agyOutput = '';
+  agyError = null;
+  failCommand = () => false;
+});
+
+const agyJson = (fiveHourLeft: number, weeklyLeft: number) =>
+  JSON.stringify({
+    status: 'SUCCESS',
+    num_turns: 0,
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-weekly', remaining_fraction: weeklyLeft, reset_time: new Date(Date.now() + 5 * 24 * H).toISOString() },
+              { id: 'gemini-5h', remaining_fraction: fiveHourLeft, reset_time: new Date(Date.now() + 2 * H).toISOString() },
+            ],
+          },
+        ],
+      },
+    },
+  });
+
+describe('agy usage', () => {
+  test('runs only `agy usage --json`, hidden, and stores the reading tagged as from agy', async () => {
+    const { inner } = service();
+    agyOutput = agyJson(0.85, 0.92);
+    assert.equal(await inner.getOfficialGeminiUsage(false), true);
+    assert.equal(agyRuns.length, 1);
+    assert.deepEqual(agyRuns[0].args, ['usage', '--json']);
+    assert.equal(agyRuns[0].options.windowsHide, true);
+    // agy's own update check opens a visible console window; it must be off for our calls ('true', not '1').
+    assert.equal(agyRuns[0].options.env?.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
+    assert.ok(!agyRuns.some((r) => r.args.includes('-p') || r.args.includes('--print')), 'never print mode');
+    const e = inner.geminiHistory.at(-1)!;
+    assert.equal(e.source, 'agy');
+    assert.deepEqual([Math.round(e.fiveHour!.pctLeft), Math.round(e.weekly!.pctLeft)], [85, 92]);
+    assert.deepEqual([spawned, execCalls], [[], []]);
+  });
+
+  test('is throttled; a forced refresh may go sooner', async () => {
+    const { inner } = service();
+    agyOutput = agyJson(0.5, 0.5);
+    await inner.getOfficialGeminiUsage(false);
+    assert.equal(await inner.getOfficialGeminiUsage(false), false);
+    assert.equal(agyRuns.length, 1);
+    inner.agyUsageLastAttemptAt = Date.now() - 31_000;
+    assert.equal(await inner.getOfficialGeminiUsage(false), false, 'not yet for a normal refresh');
+    assert.equal(await inner.getOfficialGeminiUsage(true), true);
+    assert.equal(agyRuns.length, 2);
+  });
+
+  test('refreshGeminiLive reads again after the given gap and pushes the bars', async () => {
+    const dir = tempDir('usage-live');
+    const events: string[] = [];
+    const svc = new UsageAnalyticsService(new LocalStore(dir), (e) => events.push(e.type));
+    const inner = svc as unknown as Inner & { summaryCache: unknown };
+    inner.summaryCache = { cachedAt: Date.now(), data: { limits: [] } };
+    agyOutput = agyJson(0.6, 0.9);
+    await svc.refreshGeminiLive(15_000);
+    assert.equal(agyRuns.length, 1);
+    assert.deepEqual(events, ['usage-updated']);
+    await svc.refreshGeminiLive(15_000);
+    assert.equal(agyRuns.length, 1, 'too soon: no second run');
+    inner.agyUsageLastAttemptAt = Date.now() - 16_000;
+    await svc.refreshGeminiLive(15_000);
+    assert.equal(agyRuns.length, 2);
+  });
+
+  test('a failed or unreadable run stores nothing', async () => {
+    const { inner } = service();
+    agyError = new Error('agy failed');
+    assert.equal(await inner.getOfficialGeminiUsage(true), false);
+    agyError = null;
+    agyOutput = 'Gemini Models	Weekly Limit Remaining	92%';
+    inner.agyUsageLastAttemptAt = 0;
+    assert.equal(await inner.getOfficialGeminiUsage(true), false);
+    assert.equal(inner.geminiHistory.length, 0);
+  });
+});
+
+describe('manual readings', () => {
+  test('invalid input is refused and nothing is stored', async () => {
+    const { svc, inner, cache } = service();
+    for (const bad of [{ ...good, fiveHourPctLeft: 150 }, { ...good, weeklyResetMs: -1 }, {} as GeminiManualUsageInput]) {
+      const res = await svc.saveGeminiManualUsage(bad);
+      assert.equal(res.ok, false);
+      assert.ok(res.error);
+    }
+    assert.equal(inner.geminiHistory.length, 0);
+    assert.equal(fs.existsSync(cache), false);
+  });
+
+  test('a valid reading is stored with absolute reset times and survives a restart', async () => {
+    const { dir, svc, cache } = service();
+    const before = Date.now();
+    assert.equal((await svc.saveGeminiManualUsage({ ...good, thirdPartyWeeklyPctLeft: 20 })).ok, true);
+    assert.ok(await waitFor(() => fs.existsSync(cache)));
+    const entry = service(dir).inner.geminiHistory[0];
+    assert.ok(entry.at >= before && entry.at <= Date.now());
+    assert.deepEqual([entry.fiveHour!.pctLeft, entry.fiveHour!.resetAt - entry.at], [50, 2 * H]);
+    assert.equal(entry.thirdPartyWeekly!.pctLeft, 20);
+    assert.equal(fs.existsSync(`${cache}.tmp`), false);
+    assert.deepEqual([spawned, execCalls], [[], []], 'saving a reading starts no other process');
+    assert.ok(agyRuns.every((r) => r.args.join(' ') === 'usage --json'));
+  });
+
+  test('history keeps the newest 12', async () => {
+    const { dir, svc, inner, cache } = service();
+    for (let i = 0; i < 15; i++) {
+      await svc.saveGeminiManualUsage({ ...good, fiveHourPctLeft: i });
+    }
+    assert.equal(inner.geminiHistory.length, 12);
+    assert.equal(inner.geminiHistory[11].fiveHour!.pctLeft, 14);
+    await waitFor(() => fs.existsSync(cache) && JSON.parse(fs.readFileSync(cache, 'utf8')).geminiHistory?.at(-1)?.fiveHour.pctLeft === 14);
+    assert.ok(service(dir).inner.geminiHistory.length <= 12);
+  });
+
+  test('a corrupt cache file is ignored', () => {
+    const dir = tempDir('badcache');
+    fs.writeFileSync(path.join(dir, 'usage-summary-cache.json'), 'nope');
+    assert.deepEqual(service(dir).inner.geminiHistory, []);
+  });
+
+  test('readings overlay the Gemini bars, and shared buckets are added once', async () => {
+    const { svc, inner } = service();
+    await svc.saveGeminiManualUsage({ ...good, thirdPartyFiveHourPctLeft: 33 });
+    const at = inner.geminiHistory[0].at;
+    const bar = (id: string) => ({ id, provider: 'antigravity', label: id, pctLeft: 99, capUsd: 10, resetInMs: 0 }) as UsageLimitBar;
+    const res = {
+      limits: [bar('antigravity:session'), bar('antigravity:main')],
+      agyUsedSince: [{ at, usedUsd: 1 }],
+    } as unknown as UsageAnalyticsResponse;
+    inner.applyOfficialGeminiLimits(res);
+    inner.applyOfficialGeminiLimits(res);
+    assert.deepEqual(
+      res.limits.map((b) => [b.id, b.pctLeft]),
+      [['antigravity:session', 40], ['antigravity:main', 60], ['antigravity:3p-5h', 33]]
+    );
+    assert.ok(res.limits.every((b) => b.checkedAt === at));
+  });
+});
+
+describe('openAntigravityUsage', { skip: process.platform !== 'win32' ? 'Windows terminal launch' : false }, () => {
+  function setup() {
+    const s = service();
+    const exe = path.join(tempDir('agy bin'), 'agy.exe');
+    fs.writeFileSync(exe, '');
+    s.store.updateSettings({ customCliPaths: { antigravity: exe } });
+    return { ...s, exe };
+  }
+  const noExtraArgs = (exe: string) => {
+    for (const c of spawned) {
+      assert.equal(c.options.shell, false);
+      assert.equal(c.args.at(-1), exe, 'agy is started with no arguments of its own');
+      assert.ok(!c.args.includes('-p') && !c.args.some((a) => /prompt|\/usage/i.test(a)));
+      assert.equal(c.options.stdio, 'ignore', 'its output is never read');
+    }
+  };
+
+  test('opens it in Windows Terminal with fixed arguments', async () => {
+    const { svc, exe } = setup();
+    assert.deepEqual(await svc.openAntigravityUsage(), { ok: true });
+    assert.equal(spawned.length, 1);
+    assert.equal(path.basename(spawned[0].cmd), 'wt.exe');
+    assert.deepEqual(spawned[0].args, ['new-tab', '--title', 'Antigravity usage', exe]);
+    noExtraArgs(exe);
+  });
+
+  test('falls back to cmd /c start when Windows Terminal is unavailable', async () => {
+    const { svc, exe } = setup();
+    failCommand = (cmd) => cmd.endsWith('wt.exe');
+    assert.deepEqual(await svc.openAntigravityUsage(), { ok: true });
+    const last = spawned.at(-1)!;
+    assert.equal(last.cmd, process.env.ComSpec);
+    assert.deepEqual(last.args, ['/c', 'start', '', exe]);
+    noExtraArgs(exe);
+  });
+
+  test('reports failure when neither starts', async () => {
+    const { svc } = setup();
+    failCommand = () => true;
+    assert.equal((await svc.openAntigravityUsage()).ok, false);
+  });
+
+  test('without an agy.exe on disk nothing is started', async () => {
+    const { svc, store } = service();
+    store.updateSettings({ customCliPaths: { antigravity: path.join(tempDir('none'), 'agy.exe') } });
+    const res = await svc.openAntigravityUsage();
+    assert.equal(res.ok, false);
+    assert.match(res.error!, /Could not find/);
+    assert.equal(spawned.length, 0);
+  });
+});

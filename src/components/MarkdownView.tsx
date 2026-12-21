@@ -1,0 +1,821 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MoveHorizontal } from 'lucide-react';
+import { marked, Renderer } from 'marked';
+import { highlightCode, normalizeLang } from '../utils/highlight';
+import { sanitizeHtml } from '../utils/sanitizeHtml';
+import { useLocalImageThumb } from '../utils/localImageThumbs';
+import { createMarkdownBlockRenderer } from '../utils/markdownBlocks';
+
+const FILE_EXT_RE =
+  /\.(?:tsx?|jsx?|mjs|cjs|json|css|scss|html?|md|mdx|py|cs|rs|go|java|cpp|c|h|hpp|yaml|yml|toml|sh|ps1|bat|sql|xml|svg|png|jpe?g|webp|gif|bmp|mp4|webm|mov|mkv|mp3|wav|ogg|flac|glb|gltf|fbx|obj|stl|vrm|blend|txt|log|env|config|lock|shader|hlsl|unity|prefab|asset|mat|asmdef)(?::\d+(?::\d+)?|#L\d+(?:-L\d+)?)?$/i;
+
+function looksLikeFilePath(text: string): boolean {
+  const s = text.trim();
+  if (!s || s.length > 260 || /[\r\n]/.test(s)) return false;
+  if (/^https?:\/\//i.test(s)) return false;
+  if (/[|;&<>]/.test(s)) return false;
+  if (/^[a-zA-Z]:[\\/]/.test(s)) return FILE_EXT_RE.test(s);
+  if ((s.includes('/') || s.includes('\\')) && FILE_EXT_RE.test(s)) {
+    if (/^(?:git|npm|npx|node|python|cd|ls|dir|cp|mv|rm|cat|echo|code|claude|agy)\s/i.test(s)) {
+      return false;
+    }
+    return true;
+  }
+  if (/^[A-Za-z0-9._-]+$/.test(s) && FILE_EXT_RE.test(s)) return true;
+  return false;
+}
+
+function escapeAttr(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function normalizeLocalHref(raw: string): string {
+  const stripped = (raw || '')
+    .trim()
+    .replace(/^file:\/\//i, '')
+    .replace(/^\/([a-zA-Z]:)/, '$1');
+  try {
+    return decodeURIComponent(stripped);
+  } catch {
+    return stripped;
+  }
+}
+
+function isLocalFileHref(raw: string): boolean {
+  const s = (raw || '').trim();
+  if (!s) return false;
+  if (/^file:\/\//i.test(s)) return true;
+  if (/^[a-zA-Z]:[\\/]/.test(s)) return true;
+  if (/^(?:https?:|data:|mailto:|tel:|#)/i.test(s)) return false;
+  return looksLikeFilePath(s);
+}
+
+/** `Saved/shots`, `./shots/`, `assets\ui`: a relative path with no URL scheme and no file extension. */
+function looksLikeRelativeFolder(raw: string): boolean {
+  const s = (raw || '').trim();
+  if (!s || s.length > 260 || /[\r\n|;&<>"*?]/.test(s)) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s) || s.startsWith('#') || s.startsWith('//')) return false;
+  const last = s.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+  if (!last || last === '.' || last === '..') return false;
+  return !/\.[A-Za-z0-9]{1,8}$/.test(last);
+}
+
+function toLocalImgSrc(raw: string): string {
+  const s = (raw || '').trim();
+  if (/^file:\/\//i.test(s)) {
+    return s.replace(/ /g, '%20');
+  }
+  if (/^[a-zA-Z]:[\\/]/.test(s)) {
+    const forward = s.replace(/\\/g, '/').replace(/ /g, '%20');
+    return `file:///${forward}`;
+  }
+  return s;
+}
+
+const renderer = new Renderer();
+
+renderer.code = ({ text, lang }) => {
+  const displayLang = normalizeLang(lang) || (lang || '').trim() || 'text';
+  const highlighted = highlightCode(text || '', lang);
+  const encodedRaw = encodeURIComponent(text || '');
+  return `<div class="code-block-wrap">
+  <div class="code-block-header">
+    <span class="code-block-lang">${escapeAttr(displayLang)}</span>
+    <button type="button" class="code-copy-btn" data-copy-code="${encodedRaw}">Copy</button>
+  </div>
+  <pre><code>${highlighted}</code></pre>
+</div>`;
+};
+
+renderer.codespan = ({ text }) => {
+  const escaped = text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  if (looksLikeFilePath(text)) {
+    return `<code class="md-file-ref" data-file-path="${escapeAttr(text.trim())}" title="Open or view diff for ${escapeAttr(text.trim())}">${escaped}</code>`;
+  }
+  return `<code>${escaped}</code>`;
+};
+
+renderer.image = function ({ href, title, text }) {
+  const safeHref = (href || '').trim();
+  const altText = escapeAttr(text || '');
+  if (isLocalFileHref(safeHref)) {
+    const cleanPath = normalizeLocalHref(safeHref);
+    const imgSrc = toLocalImgSrc(safeHref);
+    const tip = escapeAttr(title || `Click to open ${cleanPath}`);
+    return `<img src="${escapeAttr(imgSrc)}" alt="${altText}" title="${tip}" class="md-inline-img md-clickable-img" data-file-path="${escapeAttr(cleanPath)}" />`;
+  }
+  const titleAttr = title ? ` title="${escapeAttr(title)}"` : '';
+  return `<img src="${escapeAttr(safeHref)}" alt="${altText}"${titleAttr} class="md-inline-img" />`;
+};
+
+renderer.link = function ({ href, title, text, tokens }) {
+  const safeHref = (href || '').trim();
+  const innerHtml =
+    tokens && tokens.length > 0 && this.parser
+      ? this.parser.parseInline(tokens)
+      : text;
+  if (isLocalFileHref(safeHref)) {
+    const cleanPath = normalizeLocalHref(safeHref);
+    return `<a href="#" class="md-file-link" data-file-path="${escapeAttr(cleanPath)}" title="${escapeAttr(title || cleanPath)}">${innerHtml}</a>`;
+  }
+  if (looksLikeRelativeFolder(safeHref)) {
+    const cleanPath = normalizeLocalHref(safeHref).replace(/[\\/]+$/, '');
+    return `<a href="#" class="md-dir-link" data-dir-path="${escapeAttr(cleanPath)}" title="${escapeAttr(title || cleanPath)}">${innerHtml}</a>`;
+  }
+  const titleAttr = title ? ` title="${escapeAttr(title)}"` : '';
+  return `<a href="${escapeAttr(safeHref)}" target="_blank" rel="noreferrer"${titleAttr}>${innerHtml}</a>`;
+};
+
+marked.setOptions({
+  breaks: true,
+  gfm: true,
+  renderer,
+});
+
+const IMAGE_LINK_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
+const MAX_GRID_IMAGES = 24;
+
+function unescapeAttr(s: string): string {
+  return s
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+/** Image files referenced as links or `code` paths (not already shown inline as <img>). */
+function collectLinkedImagePaths(html: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const re = /<(?:a|code)\b[^>]*\bclass="(?:md-file-link|md-file-ref)"[^>]*>/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) && out.length < MAX_GRID_IMAGES) {
+    const attr = /\bdata-file-path="([^"]+)"/.exec(m[0]);
+    const p = unescapeAttr(attr?.[1] || '').trim();
+    if (!p || !IMAGE_LINK_EXT_RE.test(p)) continue;
+    const key = p.replace(/\\/g, '/').toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(p);
+  }
+  return out;
+}
+
+const MAX_GRID_FOLDERS = 4;
+
+/** Folders a message links to: relative folder links, and absolute local links without an extension. */
+function collectLinkedFolders(html: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const re = /<a\b[^>]*\bclass="(?:md-dir-link|md-file-link)"[^>]*>/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) && out.length < MAX_GRID_FOLDERS) {
+    const attr = /\bdata-(?:dir|file)-path="([^"]+)"/.exec(m[0]);
+    const p = unescapeAttr(attr?.[1] || '').trim();
+    const last = p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+    if (!p || /\.[A-Za-z0-9]{1,8}$/.test(last) || /:\d+$/.test(p)) continue;
+    const key = p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(p);
+  }
+  return out;
+}
+
+/**
+ * Folders written as inline code with a trailing slash (`Docs/Reports/Pairs/`, `C:\Shots\`), as
+ * Claude does when it says where it saved images; added after the linked folders, deduped.
+ */
+export function collectFolderMentions(content: string, linked: string[] = []): string[] {
+  const out = [...linked].slice(0, MAX_GRID_FOLDERS);
+  const seen = new Set(out.map((p) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()));
+  for (const m of (content || '').matchAll(/`([^`\n]{2,260}[\\/])`/g)) {
+    if (out.length >= MAX_GRID_FOLDERS) break;
+    const s = m[1].trim();
+    if (/^https?:/i.test(s) || /\s{2,}|[*|;&<>"]/.test(s)) continue;
+    if (!/^[a-zA-Z]:[\\/]/.test(s) && !looksLikeRelativeFolder(s)) continue;
+    const last = s.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+    if (!last || /\.[A-Za-z0-9]{1,8}$/.test(last)) continue;
+    const key = s.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(s);
+  }
+  return out;
+}
+
+const MAX_HINT_DIRS = 12;
+
+/**
+ * Folders a message mentions (`Saved\renders\`, links to folders, the folder part of
+ * `Saved/shots/a.png`): a bare file name elsewhere in the same message is probably in one of them.
+ */
+export function collectHintDirs(content: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (dir: string) => {
+    const d = dir.trim().replace(/[\\/]+$/, '');
+    if (!d || d === '.' || out.length >= MAX_HINT_DIRS) return;
+    const key = d.replace(/\\/g, '/').toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(d);
+  };
+  const consider = (raw: string) => {
+    const s = normalizeLocalHref(raw);
+    if (!s || s.length > 260 || !/[\\/]/.test(s) || /^https?:/i.test(s)) return;
+    if (looksLikeFilePath(s)) {
+      const cut = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+      if (cut > 0) add(s.slice(0, cut));
+    } else if (/^[a-zA-Z]:[\\/]/.test(s) || looksLikeRelativeFolder(s)) {
+      const last = s.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+      if (!/\.[A-Za-z0-9]{1,8}$/.test(last) && !/\s{2,}|[`*]/.test(s)) add(s);
+    }
+  };
+  const src = content || '';
+  for (const m of src.matchAll(/`([^`\n]{2,260})`/g)) consider(m[1]);
+  for (const m of src.matchAll(/\]\(([^)\s]{2,260})\)/g)) consider(m[1]);
+  return out;
+}
+
+const isAbsLocal = (p: string) => /^[a-zA-Z]:[\\/]/.test(normalizeLocalHref(p));
+
+/** Absolute Windows path for a link: as-is when absolute, else relative to `baseDir`. */
+function resolveImagePath(p: string, baseDir?: string): string | null {
+  const s = normalizeLocalHref(p);
+  if (/^[a-zA-Z]:[\\/]/.test(s)) return s.replace(/\//g, '\\');
+  if (!baseDir) return null;
+  const rel = s.replace(/^\.[\\/]/, '').replace(/\//g, '\\');
+  if (rel.split('\\').some((seg) => seg === '..')) return null;
+  return `${baseDir.replace(/[\\/]+$/, '')}\\${rel}`;
+}
+
+/**
+ * Inline images with a relative path (`![shot](Docs/shot.png)`) are relative to the session's folder,
+ * not to the app: point their src there. `data-file-path` stays as written, for opening the file.
+ */
+export function resolveInlineImages(html: string, baseDir?: string): string {
+  if (!baseDir) return html;
+  return html.replace(
+    /<img src="[^"]*"([^>]*\bdata-file-path="([^"]*)")/g,
+    (tag, rest: string, attr: string) => {
+      const abs = resolveImagePath(unescapeAttr(attr), baseDir);
+      return abs ? `<img src="${escapeAttr(toLocalImgSrc(abs))}"${rest}` : tag;
+    }
+  );
+}
+
+/** Event the app listens for to open the before/after slider on two local image files. */
+export const COMPARE_IMAGES_EVENT = 'chud:compare-images';
+export interface CompareImagesDetail {
+  before: string;
+  after: string;
+  label: string;
+}
+
+export interface ComparePair {
+  before: string;
+  after: string;
+  /** Shared name without the suffix, e.g. `wing` for `wing_before.png` / `wing_after.png`. */
+  label: string;
+}
+
+const PAIR_NAME_RE = /^(.*?)[ ._-]?(before|after)\.[a-z0-9]+$/i;
+
+/**
+ * Images that come as a before/after pair: same folder, same name apart from a `_before` / `_after`
+ * suffix (also `-`, `.` or a space). Pairs keep the order of their first image.
+ */
+export function findComparePairs(paths: string[]): ComparePair[] {
+  const groups = new Map<string, { before?: string; after?: string; label: string; order: number }>();
+  paths.forEach((p, i) => {
+    const slash = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+    const m = PAIR_NAME_RE.exec(p.slice(slash + 1));
+    if (!m) return;
+    const key = `${p.slice(0, slash + 1).replace(/\\/g, '/').toLowerCase()}|${m[1].toLowerCase()}`;
+    const g = groups.get(key) || { label: m[1] || 'image', order: i };
+    const side = m[2].toLowerCase() as 'before' | 'after';
+    if (!g[side]) g[side] = p;
+    groups.set(key, g);
+  });
+  return [...groups.values()]
+    .filter((g) => g.before && g.after)
+    .sort((a, b) => a.order - b.order)
+    .map((g) => ({ before: g.before!, after: g.after!, label: g.label }));
+}
+
+/**
+ * For `x_before.png` named without its `x_after.png` (or the reverse): the path the other half would
+ * have, next to it with the same extension and letter case. Halves already paired are skipped.
+ */
+export function pairPartnerPaths(paths: string[]): string[] {
+  const paired = new Set(findComparePairs(paths).flatMap((p) => [p.before, p.after]));
+  const have = new Set(paths.map((p) => p.replace(/\\/g, '/').toLowerCase()));
+  const out: string[] = [];
+  for (const p of paths) {
+    if (paired.has(p)) continue;
+    const slash = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+    const base = p.slice(slash + 1);
+    const m = PAIR_NAME_RE.exec(base);
+    if (!m) continue;
+    const word = m[2];
+    const other = word.toLowerCase() === 'before' ? 'after' : 'before';
+    const swapped =
+      word === word.toUpperCase() ? other.toUpperCase() : word[0] === word[0].toUpperCase() ? other[0].toUpperCase() + other.slice(1) : other;
+    const at = base.lastIndexOf('.') - word.length; // the word sits right before the extension
+    const partner = p.slice(0, slash + 1) + base.slice(0, at) + swapped + base.slice(at + word.length);
+    const key = partner.replace(/\\/g, '/').toLowerCase();
+    if (have.has(key)) continue;
+    have.add(key);
+    out.push(partner);
+  }
+  return out;
+}
+
+/** Main process's data URL of the original, for when the browser can't load the file URL. */
+function useDataUrlFallback(absPath: string, onFailed: (absPath: string) => void) {
+  const [dataUrl, setDataUrl] = useState<string | null>(null);
+  const triedFallback = useRef(false);
+  const onError = () => {
+    if (triedFallback.current || !window.commandDeck?.loadLocalImage) {
+      onFailed(absPath);
+      return;
+    }
+    triedFallback.current = true;
+    void window.commandDeck
+      .loadLocalImage(absPath)
+      .then((url) => (url ? setDataUrl(url) : onFailed(absPath)))
+      .catch(() => onFailed(absPath));
+  };
+  return { dataUrl, onError };
+}
+
+/**
+ * Local image as a grid tile: a copy sized for the tile (see useLocalImageThumb), then the
+ * original's data URL from the main process. Nothing is drawn while the copy is looked up.
+ */
+const LocalImg: React.FC<{
+  absPath: string;
+  className?: string;
+  style?: React.CSSProperties;
+  onFailed: (absPath: string) => void;
+}> = ({ absPath, className, style, onFailed }) => {
+  const thumb = useLocalImageThumb(absPath, 'tile');
+  const { dataUrl, onError } = useDataUrlFallback(absPath, onFailed);
+  const src = dataUrl || (thumb === null ? toLocalImgSrc(absPath) : thumb);
+  if (!src) return null;
+  return (
+    <img
+      src={src}
+      alt={absPath.split(/[\\/]/).pop() || absPath}
+      loading="lazy"
+      decoding="async"
+      draggable={false}
+      className={className}
+      style={style}
+      onError={onError}
+    />
+  );
+};
+
+/** One tile for a before/after pair: left half before, right half after; click opens the slider. */
+const ComparePairTile: React.FC<{ pair: ComparePair; onFailed: (absPath: string) => void }> = ({ pair, onFailed }) => (
+  <button
+    type="button"
+    onClick={() =>
+      window.dispatchEvent(
+        new CustomEvent<CompareImagesDetail>(COMPARE_IMAGES_EVENT, {
+          detail: { before: pair.before, after: pair.after, label: pair.label },
+        })
+      )
+    }
+    title={`Compare before / after\n${pair.before}\n${pair.after}`}
+    className="group relative aspect-[4/3] rounded-lg overflow-hidden border border-white/[0.1] bg-black/30 hover:border-white/30 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
+  >
+    <LocalImg absPath={pair.before} onFailed={onFailed} className="absolute inset-0 w-full h-full object-cover" />
+    <LocalImg
+      absPath={pair.after}
+      onFailed={onFailed}
+      className="absolute inset-0 w-full h-full object-cover"
+      style={{ clipPath: 'inset(0 0 0 50%)' }}
+    />
+    <span className="absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 bg-white/80 shadow-[0_0_6px_rgba(0,0,0,0.6)]" />
+    <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-black/70 border border-white/40 p-1 text-white">
+      <MoveHorizontal className="w-3.5 h-3.5" />
+    </span>
+    <span className="absolute top-1 left-1 rounded bg-black/60 px-1 text-[10px] uppercase tracking-wide text-slate-200">Before</span>
+    <span className="absolute top-1 right-1 rounded bg-black/60 px-1 text-[10px] uppercase tracking-wide text-sky-200">After</span>
+    <span className="absolute inset-x-0 bottom-0 px-2 py-1 text-[11px] text-slate-100 bg-gradient-to-t from-black/80 to-transparent truncate text-left">
+      {pair.label} · click to compare
+    </span>
+  </button>
+);
+
+/** Thumbnails for a list of local images: before/after pairs become one compare tile each. */
+const ImageTiles: React.FC<{
+  paths: string[];
+  onZoomImage: (src: string, caption?: string, filePath?: string) => void;
+  onFailed: (absPath: string) => void;
+}> = ({ paths, onZoomImage, onFailed }) => {
+  const pairs = useMemo(() => findComparePairs(paths), [paths]);
+  const paired = new Set(pairs.flatMap((p) => [p.before, p.after]));
+  return (
+    <>
+      {pairs.map((pair) => (
+        <ComparePairTile key={`${pair.before}|${pair.after}`} pair={pair} onFailed={onFailed} />
+      ))}
+      {paths
+        .filter((p) => !paired.has(p))
+        .map((p) => (
+          <ImageLinkTile key={p} absPath={p} onZoomImage={onZoomImage} onFailed={onFailed} />
+        ))}
+    </>
+  );
+};
+
+/** Grid column classes for a set of tiles (a pair counts as one tile). */
+function gridCols(paths: string[]): string {
+  const n = paths.length - findComparePairs(paths).length;
+  return n === 1 ? 'grid-cols-1 max-w-[420px]' : n === 2 ? 'grid-cols-2 max-w-[640px]' : 'grid-cols-2 sm:grid-cols-3 max-w-[760px]';
+}
+
+const ImageLinkTile: React.FC<{
+  absPath: string;
+  onZoomImage: (src: string, caption?: string, filePath?: string) => void;
+  onFailed: (absPath: string) => void;
+}> = ({ absPath, onZoomImage, onFailed }) => {
+  const thumb = useLocalImageThumb(absPath, 'tile');
+  const { dataUrl, onError } = useDataUrlFallback(absPath, onFailed);
+  const src = dataUrl || (thumb === null ? toLocalImgSrc(absPath) : thumb);
+  const name = absPath.split(/[\\/]/).pop() || absPath;
+  return (
+    <button
+      type="button"
+      // The viewer gets the original, not the tile-sized copy
+      onClick={() => onZoomImage(dataUrl || toLocalImgSrc(absPath), name, absPath)}
+      title={absPath}
+      className="group relative aspect-[4/3] rounded-lg overflow-hidden border border-white/[0.1] bg-black/30 hover:border-white/30 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
+    >
+      {src && (
+        <img
+          src={src}
+          alt={name}
+          loading="lazy"
+          decoding="async"
+          draggable={false}
+          className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+          onError={onError}
+        />
+      )}
+      <span className="absolute inset-x-0 bottom-0 px-2 py-1 text-[11px] text-slate-100 bg-gradient-to-t from-black/80 to-transparent truncate text-left">
+        {name}
+      </span>
+    </button>
+  );
+};
+
+const FolderImageGrid: React.FC<{
+  folder: string;
+  baseDir?: string;
+  projectRoot?: string;
+  onZoomImage: (src: string, caption?: string, filePath?: string) => void;
+}> = ({ folder, baseDir, projectRoot, onZoomImage }) => {
+  const [images, setImages] = useState<string[] | null>(null);
+  const [total, setTotal] = useState(0);
+  const [failed, setFailed] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    let active = true;
+    const abs = resolveImagePath(folder, baseDir);
+    if (!abs || !projectRoot || !window.commandDeck?.listProjectDir) {
+      setImages([]);
+      return;
+    }
+    const root = projectRoot.replace(/[\\/]+$/, '').replace(/\//g, '\\');
+    const absN = abs.replace(/[\\/]+$/, '');
+    if (absN.toLowerCase() !== root.toLowerCase() && !absN.toLowerCase().startsWith(`${root.toLowerCase()}\\`)) {
+      setImages([]); // only folders inside the project are listed
+      return;
+    }
+    const rel = absN.slice(root.length).replace(/^\\+/, '');
+    void window.commandDeck
+      .listProjectDir(projectRoot, rel, true)
+      .then((entries) => {
+        if (!active) return;
+        const imgs = entries
+          .filter((e) => !e.isDirectory && IMAGE_LINK_EXT_RE.test(e.name))
+          .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+          .map((e) => e.absPath);
+        setTotal(imgs.length);
+        setImages(imgs.slice(0, MAX_GRID_IMAGES));
+      })
+      .catch(() => active && setImages([]));
+    return () => {
+      active = false;
+    };
+  }, [folder, baseDir, projectRoot]);
+  const visible = useMemo(() => (images || []).filter((p) => !failed.has(p)), [images, failed]);
+  if (visible.length === 0) return null;
+  const label = folder.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || folder;
+  return (
+    <div className="mt-2 mb-1">
+      <div className="text-[11.5px] text-slate-400 mb-1.5" title={folder}>
+        {label} · {total} image{total === 1 ? '' : 's'}
+        {total > visible.length ? ` (showing ${visible.length})` : ''}
+      </div>
+      <div className={`grid gap-2 ${gridCols(visible)}`}>
+        <ImageTiles paths={visible} onZoomImage={onZoomImage} onFailed={(fp) => setFailed((prev) => new Set(prev).add(fp))} />
+      </div>
+    </div>
+  );
+};
+
+/** Clickable thumbnail grid for images a message links to (opens in the full-screen viewer). */
+const ImageLinkGrid: React.FC<{
+  paths: string[];
+  baseDir?: string;
+  projectRoot?: string;
+  hintDirs: string[];
+  onZoomImage: (src: string, caption?: string, filePath?: string) => void;
+}> = ({ paths, baseDir, projectRoot, hintDirs, onZoomImage }) => {
+  const [failed, setFailed] = useState<Set<string>>(() => new Set());
+  // Relative / bare names are looked up by the main process (folders this message mentions, then
+  // the project including git-ignored folders); absolute paths show straight away.
+  const [found, setFound] = useState<Record<string, string | null>>({});
+  const pathsKey = paths.join('\n');
+  const hintKey = hintDirs.join('\n');
+  const mountedRunRef = useRef(false);
+  useEffect(() => {
+    // Absolute paths go too: one in a removed worktree is found again in the project
+    const rel = pathsKey ? pathsKey.split('\n') : [];
+    const hints = hintKey ? hintKey.split('\n') : [];
+    const roots = [baseDir, projectRoot].filter((r): r is string => Boolean(r));
+    if (rel.length === 0 || roots.length === 0 || !window.commandDeck?.resolveLocalPaths) {
+      setFound({});
+      return;
+    }
+    let active = true;
+    const run = () => {
+      void window.commandDeck
+        .resolveLocalPaths(rel, roots, hints)
+        .then((res) => {
+          if (!active) return;
+          const map: Record<string, string | null> = {};
+          rel.forEach((p, i) => (map[p] = res[i] ?? null));
+          setFound(map);
+        })
+        .catch(() => {
+          if (!active) return;
+          const map: Record<string, string | null> = {};
+          for (const p of rel) map[p] = resolveImagePath(p, baseDir);
+          setFound(map);
+        });
+    };
+    // First mount resolves immediately; subsequent updates on the same mounted message (live streaming)
+    // wait briefly so rapidly changing partial paths don't spam filesystem walks.
+    const isInitial = !mountedRunRef.current;
+    mountedRunRef.current = true;
+    const timer = isInitial ? null : window.setTimeout(run, 180);
+    if (isInitial) run();
+    return () => {
+      active = false;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [pathsKey, baseDir, projectRoot, hintKey]);
+  const resolved = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const p of paths) {
+      const abs = found[p] || (isAbsLocal(p) ? resolveImagePath(p, baseDir) : null);
+      if (!abs || seen.has(abs.toLowerCase())) continue;
+      seen.add(abs.toLowerCase());
+      out.push(abs);
+    }
+    return out;
+  }, [paths, baseDir, found]);
+  // Only one half of a before/after pair named: show the other half too if it sits next to it.
+  const [partners, setPartners] = useState<string[]>([]);
+  const resolvedKey = resolved.join('\n');
+  useEffect(() => {
+    const wanted = pairPartnerPaths(resolved);
+    const roots = [baseDir, projectRoot].filter((r): r is string => Boolean(r));
+    if (wanted.length === 0 || roots.length === 0 || !window.commandDeck?.resolveLocalPaths) {
+      setPartners([]);
+      return;
+    }
+    let active = true;
+    void window.commandDeck
+      .resolveLocalPaths(wanted, roots, [])
+      .then((res) => active && setPartners(res.filter((p): p is string => Boolean(p))))
+      .catch(() => active && setPartners([]));
+    return () => {
+      active = false;
+    };
+    // resolvedKey stands in for resolved
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resolvedKey, baseDir, projectRoot]);
+  const visible = useMemo(() => {
+    const seen = new Set(resolved.map((p) => p.toLowerCase()));
+    const extra = partners.filter((p) => !seen.has(p.toLowerCase()));
+    return [...resolved, ...extra].filter((p) => !failed.has(p));
+  }, [resolved, partners, failed]);
+  if (visible.length === 0) return null;
+  return (
+    <div className={`mt-2 mb-1 grid gap-2 ${gridCols(visible)}`}>
+      <ImageTiles paths={visible} onZoomImage={onZoomImage} onFailed={(fp) => setFailed((prev) => new Set(prev).add(fp))} />
+    </div>
+  );
+};
+
+interface Props {
+  content: string;
+  onOpenFilePath?: (filePath: string) => void;
+  breaks?: boolean;
+  /** When set, image files the text links to also show as a clickable thumbnail grid. */
+  onZoomImage?: (src: string, caption?: string, filePath?: string) => void;
+  /** Folder that relative image links are resolved against (the session's working folder). */
+  baseDir?: string;
+  /** Project folder: linked folders inside it also show their images. */
+  projectRoot?: string;
+}
+
+/** Per-block HTML cache: while a reply streams only its last block is re-parsed (see markdownBlocks.ts). */
+const markdownBlocks = createMarkdownBlockRenderer((raw, baseDir) =>
+  sanitizeHtml(
+    resolveInlineImages(
+      raw.replace(/<table>([\s\S]*?)<\/table>/g, '<div class="md-table-wrap"><table>$1</table></div>'),
+      baseDir || undefined
+    )
+  )
+);
+
+const MarkdownViewInner: React.FC<Props> = ({ content, onOpenFilePath, breaks = true, onZoomImage, baseDir, projectRoot }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  const html = useMemo(() => markdownBlocks.render(content, breaks, baseDir || ''), [content, breaks, baseDir]);
+  const hintDirs = useMemo(() => collectHintDirs(content), [content]);
+  const lookupRef = useRef({ baseDir, projectRoot, hintDirs });
+  lookupRef.current = { baseDir, projectRoot, hintDirs };
+
+  /** Finds the file a relative link / bare name means; null when nothing matches (or no lookup). */
+  const resolveLink = useCallback(async (fp: string): Promise<string | null> => {
+    const { baseDir: b, projectRoot: r, hintDirs: h } = lookupRef.current;
+    const roots = [b, r].filter((x): x is string => Boolean(x));
+    if (roots.length === 0 || !window.commandDeck?.resolveLocalPaths) return null;
+    try {
+      const [abs] = await window.commandDeck.resolveLocalPaths([fp], roots, h);
+      return abs || null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    const root = containerRef.current;
+    if (!root || typeof window === 'undefined' || !window.commandDeck?.loadLocalImage) return;
+    let cancelled = false;
+    const imgs = Array.from(root.querySelectorAll<HTMLImageElement>('img[data-file-path]'));
+    const cleanups: (() => void)[] = [];
+
+    for (const img of imgs) {
+      const fp = img.getAttribute('data-file-path');
+      if (!fp) continue;
+      const loadFallback = () => {
+        if (cancelled || img.dataset.fallbackTried === '1') return;
+        img.dataset.fallbackTried = '1';
+        void window.commandDeck
+          .loadLocalImage(resolveImagePath(fp, baseDir) || fp)
+          .then(async (dataUrl) => {
+            if (cancelled) return;
+            if (!dataUrl) {
+              // Not where the link says: look for it (folders this message names, ignored folders)
+              const abs = await resolveLink(fp);
+              dataUrl = abs && !cancelled ? await window.commandDeck.loadLocalImage(abs) : null;
+            }
+            if (!cancelled && dataUrl) {
+              img.src = dataUrl;
+            }
+          })
+          .catch(() => {});
+      };
+      if (img.complete && img.naturalWidth === 0) {
+        loadFallback();
+      } else {
+        img.addEventListener('error', loadFallback, { once: true });
+        cleanups.push(() => img.removeEventListener('error', loadFallback));
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      for (const fn of cleanups) fn();
+    };
+  }, [html, baseDir]);
+
+  const handleClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+
+      const copyBtn = target.closest<HTMLButtonElement>('button[data-copy-code]');
+      if (copyBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        const encoded = copyBtn.getAttribute('data-copy-code') || '';
+        try {
+          const decoded = decodeURIComponent(encoded);
+          void navigator.clipboard.writeText(decoded);
+          copyBtn.textContent = 'Copied!';
+          copyBtn.classList.add('copied');
+          setTimeout(() => {
+            copyBtn.textContent = 'Copy';
+            copyBtn.classList.remove('copied');
+          }, 1500);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      // If an image/text is explicitly wrapped in an external https:// link, follow the external link
+      const anchor = target.closest<HTMLAnchorElement>('a[href]');
+      if (anchor) {
+        const href = (anchor.getAttribute('href') || '').trim();
+        if (/^https?:\/\//i.test(href)) {
+          e.preventDefault();
+          e.stopPropagation();
+          void window.commandDeck.openExternalUrl(href);
+          return;
+        }
+      }
+
+      if (target.closest('a.md-dir-link')) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+
+      const fileEl = target.closest<HTMLElement>('[data-file-path]');
+      if (fileEl && onOpenFilePath) {
+        e.preventDefault();
+        e.stopPropagation();
+        const fp = fileEl.getAttribute('data-file-path');
+        if (!fp) return;
+        if (isAbsLocal(fp)) {
+          onOpenFilePath(fp);
+          return;
+        }
+        // Relative / bare name: find the real file first (it may sit in a folder this message names,
+        // or in a git-ignored folder); keep any :line / #L suffix for the viewer.
+        const suffix = /(?:#L\d+(?:-L\d+)?|:\d+(?::\d+)?)$/i.exec(fp)?.[0] || '';
+        void resolveLink(fp).then((abs) => onOpenFilePath(abs ? `${abs}${suffix}` : fp));
+      }
+    },
+    [onOpenFilePath, resolveLink]
+  );
+
+  // Keyed on whether a zoom handler exists (not its identity): callers often pass fresh closures
+  const hasZoom = Boolean(onZoomImage);
+  const linkedImages = useMemo(() => (hasZoom ? collectLinkedImagePaths(html) : []), [html, hasZoom]);
+  const linkedFolders = useMemo(
+    () => (hasZoom && projectRoot ? collectFolderMentions(content, collectLinkedFolders(html)) : []),
+    [html, content, hasZoom, projectRoot]
+  );
+
+  const body = (
+    <div
+      ref={containerRef}
+      onClick={handleClick}
+      className="md-body"
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+  if (!onZoomImage || (linkedImages.length === 0 && linkedFolders.length === 0)) return body;
+  return (
+    <>
+      {body}
+      {linkedImages.length > 0 && (
+        <ImageLinkGrid
+          paths={linkedImages}
+          baseDir={baseDir}
+          projectRoot={projectRoot}
+          hintDirs={hintDirs}
+          onZoomImage={onZoomImage}
+        />
+      )}
+      {linkedFolders.map((f) => (
+        <FolderImageGrid key={f} folder={f} baseDir={baseDir} projectRoot={projectRoot} onZoomImage={onZoomImage} />
+      ))}
+    </>
+  );
+};
+
+/** Memoised: unchanged text segments skip re-rendering (and re-parsing) when the chat updates. */
+export const MarkdownView = React.memo(MarkdownViewInner);

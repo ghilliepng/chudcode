@@ -1,0 +1,19 @@
+{
+  "name": "chud-connect",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Chud Connect — Native Chud Code Account & machine discovery broker on Cloudflare Workers + D1",
+  "scripts": {
+    "dev": "wrangler dev",
+    "sync:pwa": "node sync-pwa.mjs",
+    "deploy": "node sync-pwa.mjs && wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "db:init:local": "wrangler d1 execute chud-connect-db --local --file=./schema.sql",
+    "db:init:remote": "wrangler d1 execute chud-connect-db --remote --file=./schema.sql"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261127.1",
+    "typescript": "^5.7.2",
+    "wrangler": "^4.16.1"
+  }
+}

@@ -1,0 +1,2686 @@
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { RemotePairPrompt } from './components/RemotePairPrompt';
+import { SessionApprovalCard } from './components/SessionApprovalCard';
+import { FinishedToasts, type FinishedToastItem, type FinishedToastKind } from './components/FinishedToasts';
+import { addConfirmation, removeConfirmation } from '../shared/confirmationQueue';
+import {
+  ArrowRightLeft,
+  Briefcase,
+  Columns2,
+  FolderTree,
+  Globe,
+  RotateCw,
+  Search,
+  Settings,
+  Smartphone,
+  X,
+} from 'lucide-react';
+import type {
+  AppSettings,
+  ChatFileAttachment,
+  ConfirmationDecision,
+  ConnectorInfo,
+  EffortLevel,
+  GitInfo,
+  PendingConfirmationRequest,
+  PermissionMode,
+  PmAttentionSummary,
+  Project,
+  ProviderId,
+  ProviderStatus,
+  RemoteControlStatus,
+  Session,
+  SessionContextBreakdown,
+  SessionTriagePatch,
+  UsageAnalyticsResponse,
+  UsageLedgerEntry,
+} from '../shared/types';
+import {
+  applyThemeCssVars,
+  buildInitialSettingsFromCache,
+  readCachedAppearance,
+  readCachedDraftContext,
+  readCachedUsageSummary,
+  writeCachedAppearance,
+  writeCachedDraftContext,
+  writeCachedUsageSummary,
+} from './utils/startupCache';
+import { Sidebar } from './components/Sidebar';
+import { ChatCanvas, type QueuedPromptItem } from './components/ChatCanvas';
+import { InspectorPanel } from './components/InspectorPanel';
+import { NewProjectModal } from './components/NewProjectModal';
+import type { DockTab } from './components/DockPanel';
+import type { CompareImageItem } from './components/ImageCompareModal';
+import { COMPARE_IMAGES_EVENT, type CompareImagesDetail } from './components/MarkdownView';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { lazyChunk } from './utils/lazyChunk';
+import { shareSession, upsertSession } from './utils/sessionShare';
+import { useStableArray, useStableHandler } from './utils/reactHooks';
+import { useSidebarSessions } from './utils/sidebarSessions';
+import { contextTurnMarkerOf } from '../shared/contextTurn';
+import { hasRunningBackgroundTask } from '../shared/threadList';
+
+const EMPTY_PROJECT_GROUPS: NonNullable<AppSettings['projectGroups']> = [];
+const EMPTY_STRING_ARRAY: string[] = [];
+
+// Modals load on first open (each is only mounted while open)
+const SettingsModal = lazyChunk(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const ImportClaudeModal = lazyChunk(() =>
+  import('./components/ImportClaudeModal').then((m) => ({ default: m.ImportClaudeModal }))
+);
+const UsageDashboardModal = lazyChunk(() =>
+  import('./components/UsageDashboardModal').then((m) => ({ default: m.UsageDashboardModal }))
+);
+const ImageAnnotateModal = lazyChunk(() =>
+  import('./components/ImageAnnotateModal').then((m) => ({ default: m.ImageAnnotateModal }))
+);
+const ImageCompareModal = lazyChunk(() =>
+  import('./components/ImageCompareModal').then((m) => ({ default: m.ImageCompareModal }))
+);
+
+// Panels that start closed also load on first use (the dock pulls in the in-app browser and viewers)
+const CommandPalette = lazyChunk(() =>
+  import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette }))
+);
+const DockPanel = lazyChunk(() => import('./components/DockPanel').then((m) => ({ default: m.DockPanel })));
+const FileBrowserPane = lazyChunk(() =>
+  import('./components/FileBrowserPane').then((m) => ({ default: m.FileBrowserPane }))
+);
+const BrowserPane = lazyChunk(() =>
+  import('./components/BrowserPane').then((m) => ({ default: m.BrowserPane }))
+);
+
+const EMPTY_QUEUE: QueuedPromptItem[] = [];
+const RELOAD_ACTIVE_SESSION_KEY = 'chudcode.reloadActiveSessionId';
+const RELOAD_SPLIT_SESSION_KEY = 'chudcode.reloadSplitSessionId';
+
+/** Apply buffered session updates (in arrival order) to a session list. */
+function applyPendingSessions(list: Session[], pending: Map<string, Session>): Session[] {
+  let out = list;
+  for (const s of pending.values()) out = upsertSession(out, s);
+  return out;
+}
+
+/** Length lastMessagePreview.content is cut to in electron/store.ts. */
+const PREVIEW_MAX_CHARS = 280;
+
+function looksLikeNeedsUserInput(session?: Session): boolean {
+  if (!session) return false;
+  if (session.status === 'rate_limited') return true;
+  const lastAssistant = [...session.messages]
+    .reverse()
+    .find((m) => m.role === 'assistant' && !m.isError);
+  const rawContent =
+    lastAssistant?.content ||
+    (session.messages.length === 0 &&
+    session.lastMessagePreview?.role === 'assistant' &&
+    !session.lastMessagePreview.isError
+      ? session.lastMessagePreview.content
+      : '');
+  if (!rawContent) return false;
+  // lastMessagePreview keeps only the first 280 chars (see electron/store.ts): when it's cut off, its
+  // end isn't the reply's end, so don't guess from it
+  if (!lastAssistant && rawContent.length >= PREVIEW_MAX_CHARS) return false;
+  // Strip fenced code blocks before inspecting the tail of the assistant's reply
+  const cleaned = rawContent
+    .replace(/```[\s\S]*?```/g, '')
+    .trim();
+  if (!cleaned) return false;
+  const tail = cleaned.slice(-360);
+  const lines = tail
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const lastLine = lines[lines.length - 1] || '';
+  if (/\?\s*[\)"'\]]*$/.test(lastLine)) return true;
+  if (
+    /\b(would you like|do you want|should i|which (one|option|approach)|let me know|please confirm|want me to|ready to proceed|how would you like|waiting for your)\b/i.test(
+      tail
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export default function App() {
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [sessions, setSessionsState] = useState<Session[]>([]);
+  const [stateHydrated, setStateHydrated] = useState(false);
+  const loadedSessionOrderRef = useRef<string[]>([]);
+  const loadingSessionIdsRef = useRef<Set<string>>(new Set());
+  // Live `session-updated` events are buffered (latest per session) and applied once per frame;
+  // sessionsRef is still updated synchronously on arrival.
+  const pendingSessionsRef = useRef<Map<string, Session>>(new Map());
+  const sessionFlushRef = useRef<{ raf: number; timer: number } | null>(null);
+  const flushPendingSessions = useCallback(() => {
+    const handle = sessionFlushRef.current;
+    if (handle) {
+      cancelAnimationFrame(handle.raf);
+      window.clearTimeout(handle.timer);
+      sessionFlushRef.current = null;
+    }
+    const pending = pendingSessionsRef.current;
+    if (pending.size === 0) return;
+    pendingSessionsRef.current = new Map();
+    setSessionsState((prev) => applyPendingSessions(prev, pending));
+  }, []);
+  const scheduleSessionFlush = useCallback(() => {
+    if (sessionFlushRef.current) return;
+    // rAF normally; the timer keeps updates flowing while the window is hidden (no frames)
+    sessionFlushRef.current = {
+      raf: requestAnimationFrame(() => flushPendingSessions()),
+      timer: window.setTimeout(() => flushPendingSessions(), 100),
+    };
+  }, [flushPendingSessions]);
+  /** Any other session change first applies buffered live updates, so ordering is unchanged. */
+  const setSessions = useCallback(
+    (action: React.SetStateAction<Session[]>) => {
+      flushPendingSessions();
+      setSessionsState(action);
+    },
+    [flushPendingSessions]
+  );
+  useEffect(() => () => {
+    const handle = sessionFlushRef.current;
+    if (handle) {
+      cancelAnimationFrame(handle.raf);
+      window.clearTimeout(handle.timer);
+    }
+  }, []);
+  const [ledger, setLedger] = useState<UsageLedgerEntry[]>([]);
+  const [settings, setSettings] = useState<AppSettings>(() => buildInitialSettingsFromCache());
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [splitSessionId, setSplitSessionId] = useState<string | null>(null);
+  const [focusedPane, setFocusedPane] = useState<'primary' | 'secondary'>('primary');
+  const [draftProjectId, setDraftProjectId] = useState<string | null>(null);
+  const [providerStatuses, setProviderStatuses] = useState<ProviderStatus[]>([]);
+  const [ollamaModels, setOllamaModels] = useState<string[]>([]);
+  const [connectors, setConnectors] = useState<ConnectorInfo[]>([]);
+  const [gitInfo, setGitInfo] = useState<GitInfo | null>(null);
+  const [wallpaperDataUrl, setWallpaperDataUrl] = useState<string | null>(
+    () => readCachedAppearance()?.wallpaperUrl ?? null
+  );
+  const [inspectorTab, setInspectorTab] = useState<'overview' | 'git'>('overview');
+  const [requestedDiffFile, setRequestedDiffFile] = useState<{ path: string; nonce: number } | null>(null);
+  const [settingsTab, setSettingsTab] = useState<'themes' | 'clis' | 'discord' | 'remote' | null>(null);
+  const [remoteStatus, setRemoteStatus] = useState<RemoteControlStatus | null>(null);
+  const [importClaudeOpen, setImportClaudeOpen] = useState(false);
+  const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const usageRefreshTimerRef = useRef<number | null>(null);
+  const usageRefreshAtRef = useRef(0);
+  const [usageDashboardOpen, setUsageDashboardOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [fileBrowserOpen, setFileBrowserOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('chudcode.fileBrowserOpen') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [dockTabs, setDockTabs] = useState<DockTab[]>([]);
+  const [activeDockTabId, setActiveDockTabId] = useState<string | null>(null);
+  const [browserAgentAction, setBrowserAgentAction] = useState('');
+  // When an agent opens the in-app browser and the user has no browser tab open, the page loads in
+  // this off-screen pane instead of taking over the dock. null = not created yet.
+  const [agentBrowserMounted, setAgentBrowserMounted] = useState(false);
+  const dockTabsRef = useRef<DockTab[]>([]);
+  dockTabsRef.current = dockTabs;
+  const [externalAttachments, setExternalAttachments] = useState<ChatFileAttachment[]>([]);
+  const [externalPromptInsert, setExternalPromptInsert] = useState<{ text: string; nonce: number } | null>(null);
+  const [paletteProjectFiles, setPaletteProjectFiles] = useState<string[]>([]);
+  const [annotateTarget, setAnnotateTarget] = useState<{ src: string; name?: string } | null>(null);
+  const [compareModal, setCompareModal] = useState<{
+    before: CompareImageItem | null;
+    after: CompareImageItem | null;
+    gallery: CompareImageItem[];
+  } | null>(null);
+  const [usageSummary, setUsageSummary] = useState<UsageAnalyticsResponse | null>(() =>
+    readCachedUsageSummary()
+  );
+  const [contextBreakdown, setContextBreakdown] = useState<SessionContextBreakdown | null>(() =>
+    readCachedDraftContext()
+  );
+  const [contextLoading, setContextLoading] = useState(false);
+  const contextReqIdRef = useRef(0);
+  const prevContextSessionIdRef = useRef<string | null | undefined>(undefined);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const [handoffOpen, setHandoffOpen] = useState(false);
+  const [handoffTarget, setHandoffTarget] = useState<'antigravity' | 'claude' | 'ollama'>('antigravity');
+  const [handoffAsSub, setHandoffAsSub] = useState(true);
+  const [handoffNotes, setHandoffNotes] = useState('');
+  const [queuedBySession, setQueuedBySession] = useState<Record<string, QueuedPromptItem[]>>({});
+  const [unreadBySession, setUnreadBySession] = useState<
+    Record<string, 'finished' | 'needs_input'>
+  >({});
+  /** In-app cards for chats that finished while another chat was open (oldest first). */
+  const [finishedToasts, setFinishedToasts] = useState<FinishedToastItem[]>([]);
+  /** Open permission requests per session, oldest first; each is answered by its own request id. */
+  const [pendingConfirmations, setPendingConfirmations] = useState<
+    Record<string, PendingConfirmationRequest[]>
+  >({});
+  const [pmAttention, setPmAttention] = useState<PmAttentionSummary>({
+    total: 0,
+    byProject: {},
+    updatedAt: 0,
+  });
+  const [pmWindowOpen, setPmWindowOpen] = useState(false);
+
+  const queuedRef = useRef(queuedBySession);
+  queuedRef.current = queuedBySession;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const providerStatusesRef = useRef(providerStatuses);
+  providerStatusesRef.current = providerStatuses;
+  const ollamaModelsRef = useRef(ollamaModels);
+  ollamaModelsRef.current = ollamaModels;
+  const sessionsRef = useRef(sessions);
+  // Include live updates still waiting for the next frame, so readers always see the latest state
+  sessionsRef.current =
+    pendingSessionsRef.current.size > 0
+      ? applyPendingSessions(sessions, pendingSessionsRef.current)
+      : sessions;
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
+  const splitSessionIdRef = useRef<string | null>(null);
+  splitSessionIdRef.current = splitSessionId;
+  const primarySessionIdRef = useRef<string | null>(null);
+  primarySessionIdRef.current = activeSessionId;
+  const autoHandoffTriggeredRef = useRef<Set<string>>(new Set());
+  const suppressAutoQueueRef = useRef<Set<string>>(new Set());
+
+  const defaultModelForProvider = useCallback(
+    (prov: ProviderId): string => {
+      if (prov === 'antigravity') return 'gemini-4-neon';
+      if (prov === 'ollama') return ollamaModelsRef.current[0] || '';
+      if (prov === 'gemini') return 'gemini-2.5-pro';
+      return 'claude-sonnet-5-5';
+    },
+    []
+  );
+
+  const openBrowserTab = useCallback((url?: string, reuseExisting = false) => {
+    setDockTabs((prev) => {
+      if (reuseExisting) {
+        const existing = prev.find((t) => t.kind === 'browser');
+        if (existing) {
+          setActiveDockTabId(existing.id);
+          return prev;
+        }
+      }
+      const id = `browser-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const initialUrl = url || 'https://www.google.com';
+      let title = 'Browser';
+      try {
+        if (url) title = new URL(url).hostname.replace(/^www\./, '');
+      } catch {
+        // ignore
+      }
+      setActiveDockTabId(id);
+      return [...prev, { id, kind: 'browser', title, initialUrl }];
+    });
+  }, []);
+
+  // Once the user opens their own browser tab, it takes over as the agent's browser; drop the hidden one.
+  useEffect(() => {
+    if (agentBrowserMounted && dockTabs.some((t) => t.kind === 'browser')) setAgentBrowserMounted(false);
+  }, [agentBrowserMounted, dockTabs]);
+
+  const handleToggleBrowser = useCallback(() => {
+    setDockTabs((prev) => {
+      const active = prev.find((t) => t.id === activeDockTabId);
+      if (active?.kind === 'browser') {
+        const next = prev.filter((t) => t.id !== active.id);
+        setActiveDockTabId(next[next.length - 1]?.id || null);
+        return next;
+      }
+      const existing = prev.find((t) => t.kind === 'browser');
+      if (existing) {
+        setActiveDockTabId(existing.id);
+        return prev;
+      }
+      const id = `browser-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setActiveDockTabId(id);
+      return [...prev, { id, kind: 'browser', title: 'Browser', initialUrl: 'https://www.google.com' }];
+    });
+  }, [activeDockTabId]);
+
+  const handleToggleFileBrowser = useCallback(() => {
+    setFileBrowserOpen((open) => !open);
+  }, []);
+
+  const handleOpenProjectManager = useStableHandler(() => {
+    const activeSess =
+      (focusedPane === 'secondary' && splitSessionIdRef.current
+        ? sessionsRef.current.find((s) => s.id === splitSessionIdRef.current)
+        : sessionsRef.current.find((s) => s.id === primarySessionIdRef.current)) || null;
+    const projectId = activeSess?.projectId || draftProjectId || projectsRef.current[0]?.id;
+    void window.commandDeck.openProjectManager(projectId);
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('chudcode.fileBrowserOpen', fileBrowserOpen ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [fileBrowserOpen]);
+
+  // Global hotkeys: Ctrl+K Command Palette, Ctrl+B In-App Browser, Ctrl+Shift+E File Browser, Ctrl+Shift+M Project Manager & Ctrl+Shift+R Relaunch Chud Code
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((open) => !open);
+      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        handleToggleBrowser();
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'e') {
+        e.preventDefault();
+        handleToggleFileBrowser();
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'm') {
+        e.preventDefault();
+        handleOpenProjectManager();
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'r') {
+        e.preventDefault();
+        void window.commandDeck.relaunchApp();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleToggleBrowser, handleToggleFileBrowser, handleOpenProjectManager]);
+
+  // Apply active CSS theme variables live & persist lightweight startup appearance cache
+  useEffect(() => {
+    applyThemeCssVars(
+      settings.themePreset,
+      settings.customTheme,
+      settings.glassBlur,
+      settings.glassDarkness
+    );
+    writeCachedAppearance(settings, wallpaperDataUrl);
+  }, [settings, wallpaperDataUrl]);
+
+  // Load initial state + subscribe to live CLI stream events (fully decoupled — no CLI startup waterfall!)
+  useEffect(() => {
+    let mounted = true;
+
+    // 1. Hydrate local workspace state immediately (never blocked by CLI --version or Ollama checks)
+    void window.commandDeck
+      .getInitialState()
+      .then((snap) => {
+        if (!mounted) return;
+        setProjects(snap.projects);
+        setSessions(snap.sessions);
+        setLedger(snap.ledger);
+        setSettings(snap.settings);
+        // Restore the chat open before a page reload (sessionStorage clears when the window closes,
+        // so fresh launches still start on the home screen).
+        try {
+          const savedPrimary = window.sessionStorage.getItem(RELOAD_ACTIVE_SESSION_KEY);
+          const savedSplit = window.sessionStorage.getItem(RELOAD_SPLIT_SESSION_KEY);
+          if (savedPrimary && !primarySessionIdRef.current && snap.sessions.some((s) => s.id === savedPrimary)) {
+            setActiveSessionId(savedPrimary);
+            if (savedSplit && savedSplit !== savedPrimary && snap.sessions.some((s) => s.id === savedSplit)) {
+              setSplitSessionId(savedSplit);
+            }
+          }
+        } catch {
+          // sessionStorage unavailable
+        }
+        setStateHydrated(true);
+        if (snap.settings.wallpaperPath) {
+          void window.commandDeck
+            .loadWallpaperDataUrl(snap.settings.wallpaperPath)
+            .then((url) => {
+              if (mounted) setWallpaperDataUrl(url);
+            })
+            .catch(() => {});
+        } else {
+          setWallpaperDataUrl(null);
+        }
+        if (snap.settings.remoteControl?.enabled) {
+          void window.commandDeck
+            .getRemoteControlStatus()
+            .then((st) => {
+              if (mounted) setRemoteStatus(st);
+            })
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
+
+    // 2. Load 90-day usage & budget limits immediately in parallel (main process serves persisted snapshot in <1ms
+    //    and pushes a live 'usage-updated' event once background worker + `agy -p /usage` finish)
+    void window.commandDeck
+      .getUsageAnalytics({ timeframe: '90d', providerFilter: 'all', projectFilter: 'all' })
+      .then((u) => {
+        if (mounted) {
+          setUsageSummary(u);
+          writeCachedUsageSummary(u);
+        }
+      })
+      .catch(() => {});
+
+    // 3. Probe CLI binaries & Ollama models independently in background
+    void window.commandDeck
+      .getProviderStatuses()
+      .then((statuses) => {
+        if (mounted) setProviderStatuses(statuses);
+      })
+      .catch(() => {});
+
+    void window.commandDeck
+      .getOllamaModels()
+      .then((oModels) => {
+        if (mounted) setOllamaModels(oModels);
+      })
+      .catch(() => {});
+
+    void window.commandDeck
+      .getPmAttention()
+      .then((att) => {
+        if (mounted) setPmAttention(att);
+      })
+      .catch(() => {});
+
+    void window.commandDeck
+      .getPmWindowState()
+      .then((st) => {
+        if (mounted) setPmWindowOpen(st.open);
+      })
+      .catch(() => {});
+
+    const unsub = window.commandDeck.onStreamEvent((ev) => {
+      if (ev.type === 'session-created' && ev.session) {
+        setSessions((prev) => {
+          if (prev.some((s) => s.id === ev.session!.id)) return prev;
+          return [ev.session!, ...prev];
+        });
+      } else if (ev.type === 'session-updated' && ev.session) {
+        // Reuse unchanged messages (and the whole session when nothing changed) so memoised
+        // chat rendering only redoes what actually changed
+        const prevSession = sessionsRef.current.find((s) => s.id === ev.session!.id);
+        const updated = shareSession(prevSession, ev.session);
+        if (updated === prevSession) return;
+        sessionsRef.current = upsertSession(sessionsRef.current, updated);
+        pendingSessionsRef.current.set(updated.id, updated);
+        scheduleSessionFlush();
+      } else if (ev.type === 'confirmation-requested' && ev.confirmation) {
+        const conf = ev.confirmation;
+        setPendingConfirmations((prev) => addConfirmation(prev, conf));
+      } else if (ev.type === 'confirmation-resolved' && ev.sessionId) {
+        const sid = ev.sessionId;
+        const reqId = ev.confirmationRequestId;
+        setPendingConfirmations((prev) => removeConfirmation(prev, sid, reqId));
+      } else if (ev.type === 'remote-status-changed' && ev.remoteStatus) {
+        setRemoteStatus(ev.remoteStatus);
+      } else if (ev.type === 'pm-attention-updated' && ev.pmAttention) {
+        setPmAttention(ev.pmAttention);
+      } else if (ev.type === 'pm-window-state' && ev.pmWindowState) {
+        setPmWindowOpen(ev.pmWindowState.open);
+      } else if (ev.type === 'main-focus-session' && ev.sessionId) {
+        const target = sessionsRef.current.find((s) => s.id === ev.sessionId);
+        if (target && !target.isProjectManager) {
+          setActiveSessionId(target.id);
+          setFocusedPane('primary');
+        }
+      } else if (ev.type === 'ledger-added' && ev.entry) {
+        setLedger((prev) => [...prev, ev.entry!]);
+      } else if (ev.type === 'usage-updated' && ev.usageSummary) {
+        setUsageSummary(ev.usageSummary);
+        writeCachedUsageSummary(ev.usageSummary);
+      } else if (ev.type === 'context-updated' && ev.contextBreakdown) {
+        const targetSid = ev.sessionId || null;
+        if (targetSid === null) {
+          writeCachedDraftContext(null, ev.contextBreakdown);
+        }
+        if (targetSid === activeSessionIdRef.current) {
+          setContextBreakdown(ev.contextBreakdown);
+          setContextLoading(false);
+        }
+      } else if (ev.type === 'run-finished') {
+        // Refresh usage after finished turns, at most every 15 s (parallel sessions/subagents
+        // finishing together would otherwise queue a scan each).
+        const runUsageRefresh = () => {
+          usageRefreshTimerRef.current = null;
+          usageRefreshAtRef.current = Date.now();
+          // Refresh sidebar & limits usage live right after each finished turn (no idle polling loop!)
+          window.commandDeck
+            .getUsageAnalytics({
+              timeframe: '90d',
+              providerFilter: 'all',
+              projectFilter: 'all',
+              forceRefresh: true,
+            })
+            .then((u) => {
+              if (mounted) {
+                setUsageSummary(u);
+                writeCachedUsageSummary(u);
+              }
+            })
+            .catch(() => {});
+        };
+        if (!usageRefreshTimerRef.current) {
+          const wait = Math.max(0, usageRefreshAtRef.current + 15_000 - Date.now());
+          usageRefreshTimerRef.current = window.setTimeout(runUsageRefresh, wait);
+        }
+
+        if (ev.sessionId) {
+          const sid = ev.sessionId;
+          const finishedNow = Date.now();
+          // The update that ended the turn may still be waiting for the next frame: read it first.
+          const sess =
+            pendingSessionsRef.current.get(sid) || sessionsRef.current.find((s) => s.id === sid);
+          const isCurrentlyViewed =
+            sid === primarySessionIdRef.current || sid === splitSessionIdRef.current;
+          // Stamp completion (and visit time if currently open) so Threads inbox sorting and Done badges stay exact.
+          if (sess) {
+            const stamped: Session = {
+              ...sess,
+              lastRunCompletedAt: finishedNow,
+              ...(isCurrentlyViewed ? { lastVisitedAt: finishedNow } : {}),
+            };
+            sessionsRef.current = upsertSession(sessionsRef.current, stamped);
+            pendingSessionsRef.current.set(sid, stamped);
+            scheduleSessionFlush();
+            if (isCurrentlyViewed) {
+              void window.commandDeck.updateSessionTriage([
+                { sessionId: sid, patch: { lastVisitedAt: finishedNow } },
+              ]);
+            }
+          }
+          const stillRunningBg = Boolean(sess && hasRunningBackgroundTask(sess));
+          if (!isCurrentlyViewed && !sess?.isProjectManager) {
+            const badge: 'finished' | 'needs_input' = looksLikeNeedsUserInput(sess)
+              ? 'needs_input'
+              : 'finished';
+            if (!stillRunningBg || badge === 'needs_input') {
+              setUnreadBySession((prev) => ({ ...prev, [sid]: badge }));
+              // A card only for top-level chats in Projects sidebar mode: in Threads mode,
+              // finished chats already surface at the top of the Active inbox; sub-sessions
+              // and Agent-tool subagents report to their parent chat instead.
+              if (
+                settingsRef.current.sidebarMode === 'projects' &&
+                settingsRef.current.finishedToasts !== false &&
+                sess &&
+                !sess.parentId &&
+                !sess.originToolUseId &&
+                !sess.archived &&
+                !sess.isProjectManager
+              ) {
+                const kind: FinishedToastKind = sess.status === 'error' ? 'error' : badge;
+                setFinishedToasts((prev) =>
+                  [...prev.filter((t) => t.sessionId !== sid), { sessionId: sid, kind, at: Date.now() }].slice(-30)
+                );
+              }
+            }
+          }
+
+          // Automatically dispatch the next queued follow-up message if this session finished cleanly
+          const qList = queuedRef.current[sid];
+          if (
+            !suppressAutoQueueRef.current.has(sid) &&
+            qList &&
+            qList.length > 0 &&
+            sess &&
+            sess.status === 'idle'
+          ) {
+            const [nextItem, ...rest] = qList;
+            setQueuedBySession((prev) => ({
+              ...prev,
+              [sid]: rest,
+            }));
+            setTimeout(() => {
+              void window.commandDeck.sendMessage({
+                sessionId: sid,
+                prompt: nextItem.prompt,
+                attachments: nextItem.attachments,
+                provider: nextItem.provider,
+                model: nextItem.model,
+                effort: nextItem.effort,
+                permissionMode: nextItem.permissionMode,
+              });
+            }, 120);
+          }
+        }
+      } else if (ev.type === 'idle-compact-status') {
+        setSettings((prev) => ({ ...prev, idleCompactStatus: ev.idleCompactStatus }));
+      } else if (ev.type === 'provider-rate-limit-cleared' && ev.provider) {
+        setSettings((prev) => ({
+          ...prev,
+          budgets: {
+            ...prev.budgets,
+            [ev.provider!]: { ...prev.budgets[ev.provider!], rateLimitMessage: undefined, rateLimitUntil: undefined },
+          },
+        }));
+      } else if (ev.type === 'provider-rate-limited' && ev.provider) {
+        setSettings((prev) => ({
+          ...prev,
+          budgets: {
+            ...prev.budgets,
+            [ev.provider!]: {
+              ...prev.budgets[ev.provider!],
+              rateLimitMessage: ev.rateLimitMessage,
+            },
+          },
+        }));
+
+        // Optional hands-free rate-limit auto-handoff to best available fallback provider
+        if (
+          settingsRef.current.autoHandoffOnRateLimit &&
+          ev.sessionId &&
+          !autoHandoffTriggeredRef.current.has(ev.sessionId)
+        ) {
+          const limitedProv = ev.provider;
+          const statuses = providerStatusesRef.current;
+          const preferred = settingsRef.current.autoHandoffFallbackProvider;
+          const candidateOrder: ProviderId[] = [
+            ...(preferred && preferred !== limitedProv ? [preferred] : []),
+            'antigravity',
+            'claude',
+            'ollama',
+            'gemini',
+          ];
+          const fallback = candidateOrder.find(
+            (p) => p !== limitedProv && statuses.some((st) => st.provider === p && st.available)
+          );
+          if (fallback) {
+            autoHandoffTriggeredRef.current.add(ev.sessionId);
+            const fromSid = ev.sessionId;
+            void window.commandDeck
+              .createHandoff({
+                fromSessionId: fromSid,
+                targetProvider: fallback,
+                targetModel: defaultModelForProvider(fallback),
+                asSubsession: true,
+                extraNotes: `Auto-handoff triggered because ${limitedProv} hit a usage/rate limit (${ev.rateLimitMessage || 'limit reached'}). Continue seamlessly from where the previous turn left off.`,
+              })
+              .then((next) => {
+                if (!mounted) return;
+                setActiveSessionId(next.id);
+              })
+              .catch(() => {});
+          }
+        }
+      } else if (ev.type === 'browser-open') {
+        // Never pop the browser open on the user's screen: the agent drives a visible browser tab
+        // only if the user already has one; otherwise it gets a hidden off-screen browser.
+        if (!dockTabsRef.current.some((t) => t.kind === 'browser')) setAgentBrowserMounted(true);
+      } else if (ev.type === 'browser-activity') {
+        setBrowserAgentAction(ev.browserAction || '');
+      }
+    });
+
+    return () => {
+      mounted = false;
+      unsub();
+    };
+  }, []);
+
+  // Auto-refresh budget & limit windows when a reset boundary passes while idle or when returning after sleep/away
+  const lastUsageRefreshRef = useRef<number>(Date.now());
+  useEffect(() => {
+    if (usageSummary) lastUsageRefreshRef.current = Date.now();
+  }, [usageSummary]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const refreshUsage = (force: boolean) => {
+      lastUsageRefreshRef.current = Date.now();
+      window.commandDeck
+        .getUsageAnalytics({
+          timeframe: '90d',
+          providerFilter: 'all',
+          projectFilter: 'all',
+          forceRefresh: force,
+        })
+        .then((u) => {
+          if (!cancelled) {
+            setUsageSummary(u);
+            writeCachedUsageSummary(u);
+          }
+        })
+        .catch(() => {});
+    };
+
+    // Schedule a one-shot refresh right after the earliest upcoming budget reset
+    let resetTimer: number | null = null;
+    if (usageSummary?.limits?.length) {
+      const now = Date.now();
+      let earliestAt = Infinity;
+      for (const bar of usageSummary.limits) {
+        const at =
+          typeof bar.resetAt === 'number' && bar.resetAt > 0
+            ? bar.resetAt
+            : bar.resetInMs > 0
+              ? now + bar.resetInMs
+              : 0;
+        if (at > 0 && at < earliestAt) earliestAt = at;
+      }
+      if (Number.isFinite(earliestAt)) {
+        // Wait 3s past the reset boundary (clamped to >=15s so we never tight-loop if a clock lags)
+        const delayMs = Math.min(6 * 60 * 60 * 1000, Math.max(15_000, earliestAt - now + 3_000));
+        resetTimer = window.setTimeout(() => {
+          if (!cancelled) refreshUsage(true);
+        }, delayMs);
+      }
+    }
+
+    const onReturn = () => {
+      if (cancelled || document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      const resetPassed = (usageSummary?.limits || []).some(
+        (b) => typeof b.resetAt === 'number' && b.resetAt > 0 && b.resetAt <= now
+      );
+      if (resetPassed || now - lastUsageRefreshRef.current >= 5 * 60_000) {
+        refreshUsage(resetPassed);
+      }
+    };
+
+    window.addEventListener('focus', onReturn);
+    document.addEventListener('visibilitychange', onReturn);
+    return () => {
+      cancelled = true;
+      if (resetTimer !== null) window.clearTimeout(resetTimer);
+      window.removeEventListener('focus', onReturn);
+      document.removeEventListener('visibilitychange', onReturn);
+    };
+  }, [usageSummary]);
+
+  const primarySession = useMemo(
+    () => sessions.find((s) => s.id === activeSessionId) || null,
+    [sessions, activeSessionId]
+  );
+
+  const secondarySession = useMemo(
+    () => (splitSessionId ? sessions.find((s) => s.id === splitSessionId) || null : null),
+    [sessions, splitSessionId]
+  );
+
+  const activeSession = focusedPane === 'secondary' && secondarySession ? secondarySession : primarySession;
+  activeSessionIdRef.current = activeSession?.id || null;
+
+  const primaryProject = useMemo(() => {
+    if (primarySession) return projects.find((p) => p.id === primarySession.projectId) || null;
+    if (draftProjectId) return projects.find((p) => p.id === draftProjectId) || null;
+    return null;
+  }, [primarySession, draftProjectId, projects]);
+
+  const secondaryProject = useMemo(() => {
+    if (secondarySession) return projects.find((p) => p.id === secondarySession.projectId) || null;
+    return null;
+  }, [secondarySession, projects]);
+
+  const activeProject = focusedPane === 'secondary' && secondarySession ? secondaryProject : primaryProject;
+
+  const activeFileTabPath = useMemo(() => {
+    const activeTab = dockTabs.find((t) => t.id === activeDockTabId) || dockTabs[dockTabs.length - 1];
+    return activeTab?.kind === 'file' ? activeTab.filePath : null;
+  }, [dockTabs, activeDockTabId]);
+
+  const primaryParentSession = useMemo(() => {
+    if (!primarySession?.parentId) return null;
+    return sessions.find((s) => s.id === primarySession.parentId) || null;
+  }, [primarySession, sessions]);
+
+  const secondaryParentSession = useMemo(() => {
+    if (!secondarySession?.parentId) return null;
+    return sessions.find((s) => s.id === secondarySession.parentId) || null;
+  }, [secondarySession, sessions]);
+
+  // Same array while the children are unchanged, so the memoised chat panes can skip updates
+  // that come from unrelated sessions
+  const primaryChildSessions = useStableArray(
+    useMemo(() => {
+      if (!primarySession) return [];
+      return sessions
+        .filter((s) => s.parentId === primarySession.id)
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+    }, [primarySession, sessions])
+  );
+
+  const secondaryChildSessions = useStableArray(
+    useMemo(() => {
+      if (!secondarySession) return [];
+      return sessions
+        .filter((s) => s.parentId === secondarySession.id)
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+    }, [secondarySession, sessions])
+  );
+
+  const refreshGitAndConnectors = useCallback(async (projectPath?: string) => {
+    const [conns, git] = await Promise.all([
+      window.commandDeck.getConnectors(projectPath),
+      projectPath ? window.commandDeck.getGitInfo(projectPath) : Promise.resolve(null),
+    ]);
+    setConnectors(conns);
+    setGitInfo(git);
+  }, []);
+
+  const refreshContextBreakdown = useCallback(
+    async (sessionId: string | null, projectPath?: string, forceRefresh = false) => {
+      const reqId = ++contextReqIdRef.current;
+      if (forceRefresh) setContextLoading(true);
+      try {
+        const res = await window.commandDeck.inspectSessionContext(
+          sessionId,
+          projectPath,
+          forceRefresh
+        );
+        if (contextReqIdRef.current === reqId) {
+          setContextBreakdown(res);
+          writeCachedDraftContext(sessionId, res);
+        }
+      } catch {
+        // ignore
+      } finally {
+        if (contextReqIdRef.current === reqId) {
+          setContextLoading(false);
+        }
+      }
+    },
+    []
+  );
+
+  // Git + connectors: refresh on project switch and when a turn ends (running -> not running), not on
+  // every status flip. Each refresh spawns git processes; the Inspector's refresh button covers the rest.
+  const gitRefreshStateRef = useRef<{ path?: string; status?: string; init: boolean }>({ init: false });
+  useEffect(() => {
+    const prev = gitRefreshStateRef.current;
+    const path = activeProject?.path;
+    const status = activeSession?.status;
+    const turnEnded = prev.status === 'running' && status !== 'running';
+    const shouldRefresh = !prev.init || prev.path !== path || turnEnded;
+    gitRefreshStateRef.current = { path, status, init: true };
+    if (shouldRefresh) void refreshGitAndConnectors(path);
+  }, [activeProject?.path, activeSession?.status, refreshGitAndConnectors]);
+
+  useEffect(() => {
+    if (!commandPaletteOpen || !activeProject?.path) {
+      if (!activeProject?.path) setPaletteProjectFiles([]);
+      return;
+    }
+    let active = true;
+    window.commandDeck
+      .listProjectFiles(activeProject.path)
+      .then((files) => {
+        if (active) setPaletteProjectFiles(files);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [commandPaletteOpen, activeProject?.path]);
+
+  useEffect(() => {
+    const nextSid = activeSession?.id || null;
+    if (prevContextSessionIdRef.current !== undefined && prevContextSessionIdRef.current !== nextSid) {
+      setContextBreakdown(nextSid === null ? readCachedDraftContext() : null);
+    }
+    prevContextSessionIdRef.current = nextSid;
+  }, [activeSession?.id]);
+
+  // Each `/context` refresh can start a `claude` child, so only ask while the numbers are on screen
+  // (Inspector overview tab, window visible). The main process keys its cache on the last completed
+  // assistant turn, so switching back to a measured session is a cache hit, not a spawn.
+  const [windowVisible, setWindowVisible] = useState(() => !document.hidden);
+  useEffect(() => {
+    const onVis = () => setWindowVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
+  const contextVisible = windowVisible && inspectorTab === 'overview';
+  const contextTurnMarker = contextTurnMarkerOf(activeSession);
+  const contextSessionRunning = activeSession?.status === 'running';
+  useEffect(() => {
+    if (!contextVisible || contextSessionRunning) return;
+    void refreshContextBreakdown(activeSession?.id || null, activeProject?.path, false);
+  }, [
+    contextVisible,
+    contextSessionRunning,
+    contextTurnMarker,
+    activeSession?.id,
+    activeSession?.cliSessionId,
+    activeProject?.path,
+    refreshContextBreakdown,
+  ]);
+
+  useEffect(() => {
+    void window.commandDeck.setActiveSessionForRpc(activeSessionId);
+  }, [activeSessionId]);
+
+  // Lazy-load full messages (plus descendant subagents) on demand whenever a session is opened
+  // in the primary or split pane, and gently evict old idle sessions beyond an LRU cap so
+  // clicking through dozens of historical chats never balloons renderer RAM.
+  const [loadFailedIds, setLoadFailedIds] = useState<Record<string, true>>({});
+  const markSessionLoadFailed = useCallback((id: string, failed: boolean) => {
+    setLoadFailedIds((prev) => {
+      if (Boolean(prev[id]) === failed) return prev;
+      const next = { ...prev };
+      if (failed) next[id] = true;
+      else delete next[id];
+      return next;
+    });
+  }, []);
+  const ensureSessionLoaded = useCallback(
+    (sessionId: string | null) => {
+      if (!sessionId) return;
+      const all = sessionsRef.current;
+      const root = all.find((s) => s.id === sessionId);
+      if (!root) return;
+
+      // Track MRU order for gentle idle eviction
+      const order = loadedSessionOrderRef.current;
+      const idx = order.indexOf(sessionId);
+      if (idx >= 0) order.splice(idx, 1);
+      order.push(sessionId);
+
+      // Collect root + any descendant subagent sessions
+      const subtreeIds = new Set<string>([sessionId]);
+      let added = true;
+      while (added) {
+        added = false;
+        for (const s of all) {
+          if (s.parentId && subtreeIds.has(s.parentId) && !subtreeIds.has(s.id)) {
+            subtreeIds.add(s.id);
+            added = true;
+          }
+        }
+      }
+      const needsLoad = all.some((s) => subtreeIds.has(s.id) && s.messagesLoaded === false);
+
+      const evictIdleOverflow = () => {
+        const MAX_IDLE_LOADED = 15;
+        const curOrder = loadedSessionOrderRef.current;
+        if (curOrder.length <= MAX_IDLE_LOADED) return;
+
+        const current = sessionsRef.current;
+        const protectedIds = new Set<string>();
+        const protectSubtree = (rootId: string | null | undefined) => {
+          if (!rootId || protectedIds.has(rootId)) return;
+          protectedIds.add(rootId);
+          let grown = true;
+          while (grown) {
+            grown = false;
+            for (const s of current) {
+              if (s.parentId && protectedIds.has(s.parentId) && !protectedIds.has(s.id)) {
+                protectedIds.add(s.id);
+                grown = true;
+              }
+            }
+          }
+        };
+        protectSubtree(primarySessionIdRef.current);
+        protectSubtree(splitSessionIdRef.current);
+        for (const s of current) {
+          if (s.status === 'running') protectSubtree(s.id);
+        }
+
+        const toEvict = new Set<string>();
+        const kept: string[] = [];
+        for (const id of curOrder) {
+          if (protectedIds.has(id) || curOrder.length - toEvict.size <= MAX_IDLE_LOADED) {
+            kept.push(id);
+          } else {
+            toEvict.add(id);
+          }
+        }
+        loadedSessionOrderRef.current = kept;
+        if (toEvict.size === 0) return;
+
+        // Also include non-protected descendants of evicted roots
+        let grown = true;
+        while (grown) {
+          grown = false;
+          for (const s of current) {
+            if (s.parentId && toEvict.has(s.parentId) && !protectedIds.has(s.id) && !toEvict.has(s.id)) {
+              toEvict.add(s.id);
+              grown = true;
+            }
+          }
+        }
+
+        setSessions((prev) => {
+          let changed = false;
+          const next = prev.map((s) => {
+            if (!toEvict.has(s.id) || s.messagesLoaded === false || s.messages.length === 0) return s;
+            changed = true;
+            return { ...s, messages: [], messagesLoaded: false };
+          });
+          return changed ? next : prev;
+        });
+      };
+
+      if (!needsLoad || loadingSessionIdsRef.current.has(sessionId)) {
+        evictIdleOverflow();
+        return;
+      }
+
+      loadingSessionIdsRef.current.add(sessionId);
+      markSessionLoadFailed(sessionId, false);
+      void window.commandDeck
+        .loadSession(sessionId)
+        .then((loadedList) => {
+          loadingSessionIdsRef.current.delete(sessionId);
+          if (!Array.isArray(loadedList) || loadedList.length === 0) {
+            markSessionLoadFailed(sessionId, true);
+            return;
+          }
+          // The store couldn't read it (it stays unloaded so it can retry): show the error, not a spinner
+          if (!loadedList.some((s) => s && s.id === sessionId && s.messagesLoaded !== false)) {
+            markSessionLoadFailed(sessionId, true);
+          }
+          setSessions((prev) => {
+            let out = prev;
+            for (const loaded of loadedList) {
+              const existing = out.find((s) => s.id === loaded.id);
+              // Keep a newer live streaming update if one arrived while IPC was in flight
+              if (existing && existing.messagesLoaded !== false && existing.updatedAt > loaded.updatedAt) {
+                continue;
+              }
+              out = upsertSession(out, shareSession(existing, { ...loaded, messagesLoaded: true }));
+            }
+            return out;
+          });
+          evictIdleOverflow();
+        })
+        .catch(() => {
+          loadingSessionIdsRef.current.delete(sessionId);
+          markSessionLoadFailed(sessionId, true);
+        });
+    },
+    [setSessions, markSessionLoadFailed]
+  );
+
+  useEffect(() => {
+    if (!stateHydrated) return;
+    ensureSessionLoaded(activeSessionId);
+  }, [stateHydrated, activeSessionId, ensureSessionLoaded]);
+
+  useEffect(() => {
+    if (!stateHydrated) return;
+    ensureSessionLoaded(splitSessionId);
+  }, [stateHydrated, splitSessionId, ensureSessionLoaded]);
+
+  // Mirror open chat ids to sessionStorage so any page reload returns to the current chat instead of home
+  useEffect(() => {
+    if (!stateHydrated) return;
+    try {
+      if (activeSessionId) window.sessionStorage.setItem(RELOAD_ACTIVE_SESSION_KEY, activeSessionId);
+      else window.sessionStorage.removeItem(RELOAD_ACTIVE_SESSION_KEY);
+      if (splitSessionId) window.sessionStorage.setItem(RELOAD_SPLIT_SESSION_KEY, splitSessionId);
+      else window.sessionStorage.removeItem(RELOAD_SPLIT_SESSION_KEY);
+    } catch {
+      // ignore
+    }
+  }, [stateHydrated, activeSessionId, splitSessionId]);
+
+  // Clear unread indicator and persist lastVisitedAt as soon as a session is opened in primary or split pane
+  useEffect(() => {
+    const visitedIds = [activeSessionId, splitSessionId].filter((x): x is string => Boolean(x));
+    if (visitedIds.length > 0 && stateHydrated) {
+      const now = Date.now();
+      const updates: Array<{ sessionId: string; patch: SessionTriagePatch }> = [];
+      for (const id of visitedIds) {
+        const cur = sessionsRef.current.find((s) => s.id === id);
+        if (!cur || cur.isProjectManager) continue;
+        // Clear stale snooze once user visits a woken thread
+        const wokeExpired = typeof cur.snoozedUntil === 'number' && cur.snoozedUntil <= now;
+        updates.push({
+          sessionId: id,
+          patch: {
+            lastVisitedAt: now,
+            ...(wokeExpired ? { snoozedAt: null, snoozedUntil: null } : {}),
+          },
+        });
+      }
+      if (updates.length > 0) {
+        const map = new Map(updates.map((u) => [u.sessionId, u.patch]));
+        setSessions((prev) =>
+          prev.map((s) => {
+            const patch = map.get(s.id);
+            if (!patch) return s;
+            return {
+              ...s,
+              lastVisitedAt: patch.lastVisitedAt,
+              ...(patch.snoozedUntil === null ? { snoozedAt: undefined, snoozedUntil: undefined } : {}),
+            };
+          })
+        );
+        void window.commandDeck.updateSessionTriage(updates);
+      }
+    }
+    setUnreadBySession((prev) => {
+      const hasPrimary = activeSessionId && prev[activeSessionId];
+      const hasSplit = splitSessionId && prev[splitSessionId];
+      if (!hasPrimary && !hasSplit) return prev;
+      const next = { ...prev };
+      if (activeSessionId) delete next[activeSessionId];
+      if (splitSessionId) delete next[splitSessionId];
+      return next;
+    });
+  }, [activeSessionId, splitSessionId, stateHydrated, setSessions]);
+
+  // Opening a chat (any way) also clears its finished card
+  useEffect(() => {
+    setFinishedToasts((prev) =>
+      prev.some((t) => t.sessionId === activeSessionId || t.sessionId === splitSessionId)
+        ? prev.filter((t) => t.sessionId !== activeSessionId && t.sessionId !== splitSessionId)
+        : prev
+    );
+  }, [activeSessionId, splitSessionId]);
+
+  // Turning the cards off in Settings or using Threads mode clears any showing cards
+  useEffect(() => {
+    if (settings.finishedToasts === false || settings.sidebarMode !== 'projects') {
+      setFinishedToasts((prev) => (prev.length ? [] : prev));
+    }
+  }, [settings.finishedToasts, settings.sidebarMode]);
+
+  const dismissFinishedToast = useCallback((sid: string) => {
+    setFinishedToasts((prev) => prev.filter((t) => t.sessionId !== sid));
+  }, []);
+  const dismissAllFinishedToasts = useCallback(() => setFinishedToasts([]), []);
+
+  /** Open a chat from its card and bring its sidebar row into view (expanding what hides it). */
+  const openFinishedToast = useCallback((sid: string) => {
+    const s = sessionsRef.current.find((x) => x.id === sid);
+    setActiveSessionId(sid);
+    setFocusedPane('primary');
+    if (!s) return;
+    const proj = projectsRef.current.find((p) => p.id === s.projectId);
+    if (proj?.collapsed) {
+      void window.commandDeck.toggleProjectCollapsed(proj.id, false);
+      setProjects((prev) => prev.map((p) => (p.id === proj.id ? { ...p, collapsed: false } : p)));
+    }
+    const groups = settingsRef.current.projectGroups || [];
+    if (groups.some((g) => g.collapsed && g.projectIds.includes(s.projectId))) {
+      const nextGroups = groups.map((g) =>
+        g.collapsed && g.projectIds.includes(s.projectId) ? { ...g, collapsed: false } : g
+      );
+      void window.commandDeck.updateSettings({ projectGroups: nextGroups }).then(setSettings).catch(() => {});
+    }
+    // Collapsed parents (start_session families) hide the row too
+    const byId = new Map(sessionsRef.current.map((x) => [x.id, x]));
+    const collapsedAncestors: string[] = [];
+    for (let p = s.parentId ? byId.get(s.parentId) : undefined, n = 0; p && n < 20; p = p.parentId ? byId.get(p.parentId) : undefined, n++) {
+      if (p.collapsed) collapsedAncestors.push(p.id);
+    }
+    for (const aid of collapsedAncestors) void window.commandDeck.updateSessionConfig(aid, { collapsed: false });
+    if (collapsedAncestors.length) {
+      const open = new Set(collapsedAncestors);
+      setSessions((prev) => prev.map((x) => (open.has(x.id) ? { ...x, collapsed: false } : x)));
+    }
+    // After the sidebar re-renders with the row visible
+    window.setTimeout(() => {
+      document
+        .querySelector(`[data-session-row="${CSS.escape(sid)}"]`)
+        ?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }, 120);
+  }, []);
+
+  const pendingConfirmSessionIds = useMemo(
+    () => new Set(Object.keys(pendingConfirmations)),
+    [pendingConfirmations]
+  );
+
+  const pendingConfirmKindBySession = useMemo(() => {
+    const out: Record<string, 'tool' | 'plan' | 'question'> = {};
+    for (const [sid, list] of Object.entries(pendingConfirmations)) {
+      if (list && list.length > 0) out[sid] = list[0]!.kind;
+    }
+    return out;
+  }, [pendingConfirmations]);
+
+  const handleRespondConfirmation = useCallback((decision: ConfirmationDecision) => {
+    setPendingConfirmations((prev) => removeConfirmation(prev, decision.sessionId, decision.requestId));
+    void window.commandDeck.respondConfirmation(decision);
+  }, []);
+
+  const pickDefaultProvider = useCallback((): {
+    provider: ProviderId;
+    model: string;
+    effort: EffortLevel;
+    permissionMode: PermissionMode;
+  } => {
+    const effort = settings.lastUsedEffort || 'high';
+    const permissionMode = settings.lastUsedPermissionMode || 'auto';
+    if (settings.lastUsedProvider && settings.lastUsedModel) {
+      return {
+        provider: settings.lastUsedProvider,
+        model: settings.lastUsedModel,
+        effort,
+        permissionMode,
+      };
+    }
+    const latestSession = [...sessions].sort((a, b) => b.updatedAt - a.updatedAt)[0];
+    if (latestSession) {
+      return {
+        provider: latestSession.provider,
+        model: latestSession.model,
+        effort: latestSession.effort || effort,
+        permissionMode: latestSession.permissionMode || permissionMode,
+      };
+    }
+    const claudeAvail = providerStatuses.find((p) => p.provider === 'claude')?.available;
+    if (claudeAvail) return { provider: 'claude', model: 'claude-opus-5-5', effort, permissionMode };
+    const agyAvail = providerStatuses.find((p) => p.provider === 'antigravity')?.available;
+    if (agyAvail) return { provider: 'antigravity', model: 'gemini-4-neon', effort, permissionMode };
+    const gemAvail = providerStatuses.find((p) => p.provider === 'gemini')?.available;
+    if (gemAvail) return { provider: 'gemini', model: 'gemini-2.5-pro', effort, permissionMode };
+    return { provider: 'claude', model: 'claude-opus-5-5', effort, permissionMode };
+  }, [
+    providerStatuses,
+    sessions,
+    settings.lastUsedEffort,
+    settings.lastUsedModel,
+    settings.lastUsedPermissionMode,
+    settings.lastUsedProvider,
+  ]);
+
+  // Computed once per change (not per render) and kept identical while its values are equal
+  const defaultDraftConfigLatest = useMemo(() => pickDefaultProvider(), [pickDefaultProvider]);
+  const defaultDraftConfig = useMemo(
+    () => defaultDraftConfigLatest,
+    [
+      defaultDraftConfigLatest.provider,
+      defaultDraftConfigLatest.model,
+      defaultDraftConfigLatest.effort,
+      defaultDraftConfigLatest.permissionMode,
+    ]
+  );
+
+  const handleAddProject = async () => {
+    const folder = await window.commandDeck.pickFolder();
+    if (!folder) return;
+    const proj = await window.commandDeck.addProject(folder);
+    setProjects((prev) => (prev.some((p) => p.id === proj.id) ? prev : [proj, ...prev]));
+    setDraftProjectId(proj.id);
+    setActiveSessionId(null);
+  };
+
+  const handleStartNewFromDraft = async (
+    prompt: string,
+    draft: {
+      projectId: string | null;
+      provider: ProviderId;
+      model: string;
+      effort: EffortLevel;
+      permissionMode: PermissionMode;
+      attachments?: ChatFileAttachment[];
+    }
+  ) => {
+    const targetProjectId = draft.projectId || '__no_folder__';
+    const sess = await window.commandDeck.createSession({
+      projectId: targetProjectId,
+      provider: draft.provider,
+      model: draft.model,
+      effort: draft.effort,
+      permissionMode: draft.permissionMode,
+    });
+    void handleUpdateSettings({
+      lastUsedProvider: draft.provider,
+      lastUsedModel: draft.model,
+      lastUsedEffort: draft.effort,
+      lastUsedPermissionMode: draft.permissionMode,
+    });
+    setActiveSessionId(sess.id);
+    const res = await window.commandDeck.sendMessage({
+      sessionId: sess.id,
+      prompt,
+      attachments: draft.attachments,
+      provider: draft.provider,
+      model: draft.model,
+      effort: draft.effort,
+      permissionMode: draft.permissionMode,
+    });
+    if (!res.ok) throw new Error(res.error || 'Failed to run CLI');
+  };
+
+  const handleAddWorktreeAsProject = async (worktreePath: string) => {
+    const proj = await window.commandDeck.addProject(worktreePath);
+    setProjects((prev) => (prev.some((p) => p.id === proj.id) ? prev : [proj, ...prev]));
+    const def = pickDefaultProvider();
+    const sess = await window.commandDeck.createSession({
+      projectId: proj.id,
+      provider: def.provider,
+      model: def.model,
+      effort: def.effort,
+      permissionMode: def.permissionMode,
+    });
+    setActiveSessionId(sess.id);
+  };
+
+  const handleNewSession = async (projectId: string, parentId?: string) => {
+    const parent = parentId ? sessions.find((s) => s.id === parentId) : undefined;
+    const def = pickDefaultProvider();
+    const sess = await window.commandDeck.createSession({
+      projectId,
+      parentId,
+      title: parent ? `Sub-session of ${parent.title.slice(0, 26)}` : 'New session',
+      subagentRole: parent ? 'Manual Sub-session' : undefined,
+      provider: parent ? parent.provider : def.provider,
+      model: parent ? parent.model : def.model,
+      effort: parent ? parent.effort : def.effort,
+      permissionMode: parent ? parent.permissionMode : def.permissionMode,
+    });
+    setActiveSessionId(sess.id);
+  };
+
+  const handleRenameSession = async (sessionId: string, title: string) => {
+    try {
+      // The main process broadcasts session-updated, which updates every view (and the phone)
+      await window.commandDeck.renameSession(sessionId, title);
+    } catch (err) {
+      console.error('Rename failed', err);
+    }
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    await window.commandDeck.deleteSession(sessionId);
+    setSessions((prev) => prev.filter((s) => s.id !== sessionId && s.parentId !== sessionId));
+    if (activeSessionId === sessionId) setActiveSessionId(null);
+    if (splitSessionId === sessionId) {
+      setSplitSessionId(null);
+      setFocusedPane('primary');
+    }
+  };
+
+  const handleSendMessageFor = async (
+    sessionId: string,
+    prompt: string,
+    overrides: {
+      provider: ProviderId;
+      model: string;
+      effort: EffortLevel;
+      permissionMode: PermissionMode;
+      attachments?: ChatFileAttachment[];
+    }
+  ) => {
+    autoHandoffTriggeredRef.current.delete(sessionId);
+    const res = await window.commandDeck.sendMessage({
+      sessionId,
+      prompt,
+      ...overrides,
+    });
+    if (!res.ok) throw new Error(res.error || 'Failed to run CLI');
+  };
+
+  const handleQueueMessageFor = (sessionId: string, item: Omit<QueuedPromptItem, 'id'>) => {
+    setQueuedBySession((prev) => ({
+      ...prev,
+      [sessionId]: [...(prev[sessionId] || []), { ...item, id: `${Date.now()}-${Math.random()}` }],
+    }));
+  };
+
+  const handleRemoveQueuedMessage = (sessionId: string, queueId: string) => {
+    setQueuedBySession((prev) => ({
+      ...prev,
+      [sessionId]: (prev[sessionId] || []).filter((q) => q.id !== queueId),
+    }));
+  };
+
+  const handleSendQueuedNow = async (sessionId: string, queueId: string) => {
+    const list = queuedRef.current[sessionId] || [];
+    const target = list.find((q) => q.id === queueId);
+    if (!target) return;
+
+    // Remove the selected item from the queue immediately (other queued items stay in order)
+    const remaining = list.filter((q) => q.id !== queueId);
+    queuedRef.current = { ...queuedRef.current, [sessionId]: remaining };
+    setQueuedBySession((prev) => ({
+      ...prev,
+      [sessionId]: (prev[sessionId] || []).filter((q) => q.id !== queueId),
+    }));
+
+    // Suppress automatic next-in-queue dispatch while interrupting the active turn
+    suppressAutoQueueRef.current.add(sessionId);
+    try {
+      await window.commandDeck.stopSession(sessionId);
+      await new Promise((r) => setTimeout(r, 120));
+      autoHandoffTriggeredRef.current.delete(sessionId);
+      await window.commandDeck.sendMessage({
+        sessionId,
+        prompt: target.prompt,
+        attachments: target.attachments,
+        provider: target.provider,
+        model: target.model,
+        effort: target.effort,
+        permissionMode: target.permissionMode,
+      });
+    } finally {
+      setTimeout(() => {
+        suppressAutoQueueRef.current.delete(sessionId);
+      }, 400);
+    }
+  };
+
+  const handleClearQueue = (sessionId: string) => {
+    setQueuedBySession((prev) => ({ ...prev, [sessionId]: [] }));
+  };
+
+  const handleQuickHandoffFor = async (
+    fromSessionId: string,
+    targetProvider: ProviderId,
+    extraNotes?: string,
+    pane: 'primary' | 'secondary' = 'primary'
+  ) => {
+    const next = await window.commandDeck.createHandoff({
+      fromSessionId,
+      targetProvider,
+      targetModel: defaultModelForProvider(targetProvider),
+      asSubsession: true,
+      extraNotes,
+    });
+    if (pane === 'secondary') {
+      setSplitSessionId(next.id);
+      setFocusedPane('secondary');
+    } else {
+      setActiveSessionId(next.id);
+      setFocusedPane('primary');
+    }
+  };
+
+  const handleToggleSplit = () => {
+    if (splitSessionId) {
+      setSplitSessionId(null);
+      setFocusedPane('primary');
+      return;
+    }
+    const candidate =
+      sessions.find((s) => s.id !== activeSessionId && s.parentId === activeSessionId) ||
+      sessions.find((s) => s.id !== activeSessionId) ||
+      null;
+    if (candidate) {
+      setSplitSessionId(candidate.id);
+      setFocusedPane('secondary');
+    }
+  };
+
+  const handleOpenFilePath = useCallback((rawPath: string, projPath?: string) => {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return;
+    const stripLine = (p: string) =>
+      p
+        .replace(/^file:\/\//i, '')
+        .replace(/^\/([a-zA-Z]:)/, '$1')
+        .replace(/#L\d+(?:-L\d+)?$/i, '')
+        .replace(/:\d+(?::\d+)?$/, '')
+        .replace(/\\/g, '/')
+        .toLowerCase();
+    const targetKey = stripLine(trimmed);
+    const title =
+      trimmed
+        .replace(/#L\d+(?:-L\d+)?$/i, '')
+        .replace(/:\d+(?::\d+)?$/, '')
+        .split(/[\\/]/)
+        .pop() || trimmed;
+
+    setDockTabs((prev) => {
+      const existing = prev.find((t) => t.kind === 'file' && stripLine(t.filePath) === targetKey);
+      if (existing && existing.kind === 'file') {
+        setActiveDockTabId(existing.id);
+        return prev.map((t) =>
+          t.kind === 'file' && t.id === existing.id
+            ? { ...t, filePath: trimmed, projectPath: projPath || t.projectPath }
+            : t
+        );
+      }
+      const id = `file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setActiveDockTabId(id);
+      return [...prev, { id, kind: 'file', title, filePath: trimmed, projectPath: projPath }];
+    });
+  }, []);
+
+  const handleOpenDiffFilePath = useCallback(
+    (rawPath: string, projPath?: string) => {
+      const clean = rawPath
+        .replace(/^file:\/\//i, '')
+        .replace(/^\/([a-zA-Z]:)/, '$1')
+        .replace(/#L\d+(?:-L\d+)?$/i, '')
+        .replace(/:\d+(?::\d+)?$/, '')
+        .trim();
+      if (!clean) return;
+      const normClean = clean.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+
+      const changed = gitInfo?.changedFiles || [];
+      const gitMatch = changed.find((f) => {
+        const nf = f.path.replace(/\\/g, '/').toLowerCase();
+        return nf === normClean || normClean.endsWith(`/${nf}`) || nf.endsWith(`/${normClean}`);
+      });
+      if (gitMatch) {
+        setInspectorTab('git');
+        setRequestedDiffFile({ path: gitMatch.path, nonce: Date.now() });
+        return;
+      }
+
+      handleOpenFilePath(rawPath, projPath);
+    },
+    [gitInfo?.changedFiles, handleOpenFilePath]
+  );
+
+  const handleCloseDockTab = useCallback(
+    (tabId: string) => {
+      setDockTabs((prev) => {
+        const idx = prev.findIndex((t) => t.id === tabId);
+        const next = prev.filter((t) => t.id !== tabId);
+        if (activeDockTabId === tabId) {
+          const fallback = next[Math.min(idx, next.length - 1)] || null;
+          setActiveDockTabId(fallback?.id || null);
+        }
+        return next;
+      });
+    },
+    [activeDockTabId]
+  );
+
+  const handleOpenCompareModal = useCallback(
+    async (clickedSrc?: string, clickedName?: string) => {
+      const gallery: CompareImageItem[] = [];
+      const seen = new Set<string>();
+      const pushItem = (src: string, label: string) => {
+        if (!src || seen.has(src)) return;
+        seen.add(src);
+        gallery.push({ src, label });
+      };
+
+      // Gather images from the active session (loading messages + local paths on demand)
+      if (activeSession) {
+        let targetSession = activeSession;
+        if (targetSession.messagesLoaded === false) {
+          try {
+            const loaded = await window.commandDeck.loadSession(targetSession.id);
+            const found = loaded.find((s) => s.id === targetSession.id);
+            if (found) targetSession = found;
+          } catch {
+            // ignore
+          }
+        }
+        const rawCandidates: { dataUrl?: string; path?: string; label: string }[] = [];
+        for (const m of targetSession.messages) {
+          for (const im of m.images || []) {
+            rawCandidates.push({
+              dataUrl: im.dataUrl,
+              path: im.path,
+              label: im.caption || im.path?.split(/[\\/]/).pop() || 'Image',
+            });
+          }
+          for (const b of m.blocks || []) {
+            if (b.type === 'image') {
+              rawCandidates.push({
+                dataUrl: b.image.dataUrl,
+                path: b.image.path,
+                label: b.image.caption || b.image.path?.split(/[\\/]/).pop() || 'Image',
+              });
+            }
+          }
+        }
+        // Load up to the 16 most recent images
+        const recent = rawCandidates.slice(-16);
+        for (const c of recent) {
+          if (c.dataUrl) {
+            pushItem(c.dataUrl, c.label);
+          } else if (c.path) {
+            try {
+              const url = await window.commandDeck.loadLocalImage(c.path);
+              if (url) pushItem(url, c.label);
+            } catch {
+              // ignore missing file
+            }
+          }
+        }
+      }
+
+      if (clickedSrc) {
+        pushItem(clickedSrc, clickedName || 'Selected image');
+      }
+
+      let before: CompareImageItem | null = null;
+      let after: CompareImageItem | null = null;
+      if (clickedSrc) {
+        after = { src: clickedSrc, label: clickedName || 'After' };
+        const other = [...gallery].reverse().find((g) => g.src !== clickedSrc);
+        before = other || null;
+      } else if (gallery.length >= 2) {
+        before = gallery[gallery.length - 2];
+        after = gallery[gallery.length - 1];
+      } else if (gallery.length === 1) {
+        after = gallery[0];
+      }
+
+      setCompareModal({ before, after, gallery });
+    },
+    [activeSession]
+  );
+
+  // A before/after pair tile in the chat (`x_before.png` + `x_after.png`) opens the slider on that pair.
+  useEffect(() => {
+    const onCompare = (e: Event) => {
+      const d = (e as CustomEvent<CompareImagesDetail>).detail;
+      if (!d?.before || !d?.after) return;
+      const name = (p: string) => p.split(/[\\/]/).pop() || p;
+      const load = async (p: string): Promise<CompareImageItem | null> => {
+        try {
+          const src = await window.commandDeck.loadLocalImage(p);
+          return src ? { src, label: name(p) } : null;
+        } catch {
+          return null;
+        }
+      };
+      void Promise.all([load(d.before), load(d.after)]).then(([before, after]) => {
+        if (!before && !after) return;
+        setCompareModal({ before, after, gallery: [before, after].filter((x): x is CompareImageItem => Boolean(x)) });
+      });
+    };
+    window.addEventListener(COMPARE_IMAGES_EVENT, onCompare);
+    return () => window.removeEventListener(COMPARE_IMAGES_EVENT, onCompare);
+  }, []);
+
+  const handleUpdateSessionConfigFor = async (
+    sessionId: string,
+    patch: Partial<Pick<Session, 'provider' | 'model' | 'effort' | 'permissionMode'>>
+  ) => {
+    const updated = await window.commandDeck.updateSessionConfig(sessionId, patch);
+    if (updated) {
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    }
+    const rememberPatch: Partial<AppSettings> = {};
+    if (patch.provider) rememberPatch.lastUsedProvider = patch.provider;
+    if (patch.model) rememberPatch.lastUsedModel = patch.model;
+    if (patch.effort) rememberPatch.lastUsedEffort = patch.effort;
+    if (patch.permissionMode) rememberPatch.lastUsedPermissionMode = patch.permissionMode;
+    if (Object.keys(rememberPatch).length > 0) {
+      void handleUpdateSettings(rememberPatch);
+    }
+  };
+
+  const handleUpdateSettings = async (patch: Partial<AppSettings>) => {
+    const next = await window.commandDeck.updateSettings(patch);
+    setSettings(next);
+    if (!next.wallpaperPath) setWallpaperDataUrl(null);
+  };
+
+  const handlePickWallpaper = async () => {
+    const res = await window.commandDeck.pickWallpaper();
+    if (res) {
+      setWallpaperDataUrl(res.dataUrl);
+      const snap = await window.commandDeck.getInitialState();
+      setSettings(snap.settings);
+    }
+  };
+
+  // ---- Stable handlers for the memoised panes (each calls the latest closure when invoked) ----
+  type SendOverrides = Parameters<typeof handleSendMessageFor>[2];
+  type ConfigPatch = Parameters<typeof handleUpdateSessionConfigFor>[1];
+  const stableStartNewFromDraft = useStableHandler(handleStartNewFromDraft);
+  const stableAddProject = useStableHandler(() => void handleAddProject());
+  // Sidebar props: the session list changes only when the sidebar's own fields do, and the handlers are
+  // stable, so the memoised Sidebar skips every streamed frame.
+  const sidebarSessions = useSidebarSessions(sessions);
+  const sidebarSelectSession = useStableHandler((sid: string) => {
+    setActiveSessionId(sid);
+    setFocusedPane('primary');
+  });
+  const sidebarOpenSplit = useStableHandler((sid: string) => {
+    if (sid === splitSessionId) {
+      setSplitSessionId(null);
+      setFocusedPane('primary');
+    } else {
+      setSplitSessionId(sid);
+      setFocusedPane('secondary');
+    }
+  });
+  const sidebarUpdateGroups = useStableHandler(
+    (groups: NonNullable<AppSettings['projectGroups']>) => void handleUpdateSettings({ projectGroups: groups })
+  );
+  const sidebarRemoveProject = useStableHandler(async (id: string) => {
+    await window.commandDeck.removeProject(id);
+    setProjects((p) => p.filter((x) => x.id !== id));
+    setSessions((s) => s.filter((x) => x.projectId !== id));
+  });
+  const sidebarToggleProject = useStableHandler(async (id: string, collapsed: boolean) => {
+    await window.commandDeck.toggleProjectCollapsed(id, collapsed);
+    setProjects((prev) => prev.map((p) => (p.id === id ? { ...p, collapsed } : p)));
+  });
+  const sidebarReorderProjects = useStableHandler((orderedIds: string[]) => {
+    setProjects((prev) => {
+      const byId = new Map(prev.map((p) => [p.id, p]));
+      const next = orderedIds.map((id) => byId.get(id)).filter((p): p is Project => Boolean(p));
+      for (const p of prev) {
+        if (!orderedIds.includes(p.id)) next.push(p);
+      }
+      return next;
+    });
+    void window.commandDeck.reorderProjects(orderedIds);
+  });
+  const sidebarNewSessionScreen = useStableHandler(() => {
+    setDraftProjectId(null);
+    setActiveSessionId(null);
+    setFocusedPane('primary');
+  });
+  const sidebarNewSession = useStableHandler((pid: string, parentId?: string) => void handleNewSession(pid, parentId));
+  const sidebarDeleteSession = useStableHandler((sid: string) => void handleDeleteSession(sid));
+  const sidebarRenameSession = useStableHandler((sid: string, title: string) => void handleRenameSession(sid, title));
+  const sidebarToggleSessionCollapse = useStableHandler(async (sid: string, collapsed: boolean) => {
+    await window.commandDeck.updateSessionConfig(sid, { collapsed });
+    setSessions((prev) => prev.map((s) => (s.id === sid ? { ...s, collapsed } : s)));
+  });
+  const sidebarOpenSettings = useStableHandler((t?: 'themes' | 'clis' | 'discord' | 'remote') =>
+    setSettingsTab(t || 'themes')
+  );
+  const sidebarSetMode = useStableHandler((mode: 'threads' | 'projects') => {
+    void handleUpdateSettings({ sidebarMode: mode });
+  });
+  const sidebarSetScopedProjectIds = useStableHandler((ids: string[]) => {
+    void handleUpdateSettings({ sidebarProjectScopeIds: ids });
+  });
+  const sidebarUpdateSessionTriage = useStableHandler(
+    (updates: Array<{ sessionId: string; patch: SessionTriagePatch }>) => {
+      if (!updates.length) return;
+      const byId = new Map(updates.map((u) => [u.sessionId, u.patch]));
+      setSessions((prev) =>
+        prev.map((s) => {
+          const patch = byId.get(s.id);
+          if (!patch) return s;
+          const next = { ...s };
+          for (const [k, v] of Object.entries(patch)) {
+            if (v === null || v === undefined) {
+              delete (next as Record<string, unknown>)[k];
+            } else {
+              (next as Record<string, unknown>)[k] = v;
+            }
+          }
+          return next;
+        })
+      );
+      void window.commandDeck.updateSessionTriage(updates);
+    }
+  );
+  const sidebarMarkSessionUnread = useStableHandler((sid: string) => {
+    setUnreadBySession((prev) => ({ ...prev, [sid]: 'finished' }));
+    const cur = sessionsRef.current.find((s) => s.id === sid);
+    const completedAt = cur?.lastRunCompletedAt || cur?.lastMessageAt || cur?.updatedAt || Date.now();
+    sidebarUpdateSessionTriage([
+      {
+        sessionId: sid,
+        patch: {
+          lastVisitedAt: Math.max(0, completedAt - 1000),
+          settledOverride: cur?.settledOverride === 'settled' ? 'unsettled' : undefined,
+          settledAt: cur?.settledOverride === 'settled' ? null : undefined,
+        },
+      },
+    ]);
+  });
+  const openNewProject = useCallback(() => setNewProjectOpen(true), []);
+  const openImportClaude = useCallback(() => setImportClaudeOpen(true), []);
+  const openThemes = useCallback(() => setSettingsTab('themes'), []);
+  const stableToggleSplit = useStableHandler(handleToggleSplit);
+  const stableToggleBrowser = useStableHandler(handleToggleBrowser);
+  const relaunchApp = useCallback(() => void window.commandDeck.relaunchApp(), []);
+  const annotateImage = useCallback((src: string, name?: string) => setAnnotateTarget({ src, name }), []);
+  const stableCompareImage = useStableHandler((src: string, name?: string) => void handleOpenCompareModal(src, name));
+  const consumeExternalAttachments = useCallback(() => setExternalAttachments([]), []);
+  const rememberDefaults = useStableHandler((patch: Partial<AppSettings>) => {
+    void handleUpdateSettings(patch);
+  });
+  const stableUpdateSettings = useStableHandler(handleUpdateSettings);
+
+  // Primary pane
+  const focusPrimaryPane = useCallback(() => setFocusedPane('primary'), []);
+  const selectSessionPrimary = useCallback((sid: string) => {
+    setActiveSessionId(sid);
+    setFocusedPane('primary');
+  }, []);
+  const primarySendMessage = useStableHandler((prompt: string, overrides: SendOverrides) =>
+    primarySession ? handleSendMessageFor(primarySession.id, prompt, overrides) : Promise.resolve()
+  );
+  const primaryQueueMessage = useStableHandler((item: Omit<QueuedPromptItem, 'id'>) => {
+    if (primarySession) handleQueueMessageFor(primarySession.id, item);
+  });
+  const primaryRemoveQueued = useStableHandler((qid: string) => {
+    if (primarySession) handleRemoveQueuedMessage(primarySession.id, qid);
+  });
+  const primarySendQueuedNow = useStableHandler((qid: string) => {
+    if (primarySession) void handleSendQueuedNow(primarySession.id, qid);
+  });
+  const primaryClearQueue = useStableHandler(() => {
+    if (primarySession) handleClearQueue(primarySession.id);
+  });
+  const primaryStop = useStableHandler(() => {
+    if (primarySession) void window.commandDeck.stopSession(primarySession.id);
+  });
+  const primaryUpdateConfig = useStableHandler((patch: ConfigPatch) => {
+    if (primarySession) void handleUpdateSessionConfigFor(primarySession.id, patch);
+  });
+  const primaryOpenFilePath = useStableHandler((fp: string) =>
+    handleOpenFilePath(fp, primarySession?.cwd || primaryProject?.path)
+  );
+  const primaryOpenDiffFilePath = useStableHandler((fp: string) =>
+    handleOpenDiffFilePath(fp, primarySession?.cwd || primaryProject?.path)
+  );
+  const primaryQuickHandoff = useStableHandler((prov: ProviderId, notes?: string) =>
+    primarySession ? handleQuickHandoffFor(primarySession.id, prov, notes, 'primary') : Promise.resolve()
+  );
+  const primaryOpenHandoff = useCallback(() => {
+    setFocusedPane('primary');
+    setHandoffOpen(true);
+  }, []);
+  const primaryCompact = useStableHandler(async () => {
+    if (primarySession) await window.commandDeck.compactSession(primarySession.id);
+  });
+  const primaryClear = useStableHandler(async () => {
+    if (!primarySession) return;
+    const updated = await window.commandDeck.clearSessionMessages(primarySession.id);
+    if (updated) setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+  });
+
+  // Secondary (split) pane — only rendered while secondarySession is set
+  const focusSecondaryPane = useCallback(() => setFocusedPane('secondary'), []);
+  const closeSplitPane = useCallback(() => {
+    setSplitSessionId(null);
+    setFocusedPane('primary');
+  }, []);
+  const selectSessionSecondary = useCallback((sid: string) => {
+    setSplitSessionId(sid);
+    setFocusedPane('secondary');
+  }, []);
+  const secondarySendMessage = useStableHandler((prompt: string, overrides: SendOverrides) =>
+    secondarySession ? handleSendMessageFor(secondarySession.id, prompt, overrides) : Promise.resolve()
+  );
+  const secondaryQueueMessage = useStableHandler((item: Omit<QueuedPromptItem, 'id'>) => {
+    if (secondarySession) handleQueueMessageFor(secondarySession.id, item);
+  });
+  const secondaryRemoveQueued = useStableHandler((qid: string) => {
+    if (secondarySession) handleRemoveQueuedMessage(secondarySession.id, qid);
+  });
+  const secondarySendQueuedNow = useStableHandler((qid: string) => {
+    if (secondarySession) void handleSendQueuedNow(secondarySession.id, qid);
+  });
+  const secondaryClearQueue = useStableHandler(() => {
+    if (secondarySession) handleClearQueue(secondarySession.id);
+  });
+  const secondaryStop = useStableHandler(() => {
+    if (secondarySession) void window.commandDeck.stopSession(secondarySession.id);
+  });
+  const secondaryUpdateConfig = useStableHandler((patch: ConfigPatch) => {
+    if (secondarySession) void handleUpdateSessionConfigFor(secondarySession.id, patch);
+  });
+  const secondaryOpenFilePath = useStableHandler((fp: string) =>
+    handleOpenFilePath(fp, secondarySession?.cwd || secondaryProject?.path)
+  );
+  const secondaryOpenDiffFilePath = useStableHandler((fp: string) =>
+    handleOpenDiffFilePath(fp, secondarySession?.cwd || secondaryProject?.path)
+  );
+  const secondaryQuickHandoff = useStableHandler((prov: ProviderId, notes?: string) =>
+    secondarySession ? handleQuickHandoffFor(secondarySession.id, prov, notes, 'secondary') : Promise.resolve()
+  );
+  const secondaryOpenHandoff = useCallback(() => {
+    setFocusedPane('secondary');
+    setHandoffOpen(true);
+  }, []);
+  const secondaryCompact = useStableHandler(async () => {
+    if (secondarySession) await window.commandDeck.compactSession(secondarySession.id);
+  });
+  const secondaryClear = useStableHandler(async () => {
+    if (!secondarySession) return;
+    const updated = await window.commandDeck.clearSessionMessages(secondarySession.id);
+    if (updated) setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+  });
+
+  // Dock panel
+  const closeAllDockTabs = useCallback(() => {
+    setDockTabs([]);
+    setActiveDockTabId(null);
+  }, []);
+  const newBrowserTab = useCallback((url?: string) => openBrowserTab(url, false), [openBrowserTab]);
+  const updateDockTabTitle = useCallback((tabId: string, title: string) => {
+    setDockTabs((prev) => prev.map((t) => (t.id === tabId && t.title !== title ? { ...t, title } : t)));
+  }, []);
+  const dockOpenFilePath = useCallback(
+    (nextPath: string, projPath?: string) => handleOpenFilePath(nextPath, projPath),
+    [handleOpenFilePath]
+  );
+  const dockViewGitDiff = useCallback(
+    (fp: string, projPath?: string) => handleOpenDiffFilePath(fp, projPath),
+    [handleOpenDiffFilePath]
+  );
+  const dockAttachFile = useCallback(async (absPath: string) => {
+    const inspected = await window.commandDeck.inspectFiles([absPath]);
+    if (inspected.length > 0) setExternalAttachments(inspected);
+  }, []);
+  const dockAttachScreenshot = useCallback((att: ChatFileAttachment) => setExternalAttachments([att]), []);
+  const dockInsertPageText = useCallback(
+    (text: string) => setExternalPromptInsert({ text, nonce: Date.now() }),
+    []
+  );
+
+  // Inspector panel
+  const activeProjectPath = activeProject?.path;
+  const activeSessionIdForInspector = activeSession?.id || null;
+  const inspectorRefreshGit = useCallback(
+    () => void refreshGitAndConnectors(activeProjectPath),
+    [refreshGitAndConnectors, activeProjectPath]
+  );
+  const inspectorRefreshContext = useCallback(
+    () => void refreshContextBreakdown(activeSessionIdForInspector, activeProjectPath, true),
+    [refreshContextBreakdown, activeSessionIdForInspector, activeProjectPath]
+  );
+  const inspectorCompact = useCallback(async () => {
+    if (!activeSessionIdForInspector) return;
+    await window.commandDeck.compactSession(activeSessionIdForInspector);
+  }, [activeSessionIdForInspector]);
+  const openFolderInExplorer = useCallback((p: string) => void window.commandDeck.openPathInExplorer(p), []);
+  const stableAddWorktree = useStableHandler((wt: string) => void handleAddWorktreeAsProject(wt));
+  const openUsageDashboard = useCallback(() => setUsageDashboardOpen(true), []);
+  const openRemoteSettings = useCallback(() => setSettingsTab('remote'), []);
+  const toggleRemoteControl = useStableHandler(() => {
+    const cur = settings.remoteControl || {
+      enabled: false,
+      mode: 'lan' as const,
+      tunnelProvider: 'auto' as const,
+      port: 47821,
+      token: '',
+    };
+    void handleUpdateSettings({
+      remoteControl: { ...cur, enabled: !cur.enabled },
+    });
+  });
+  const toggleWhiplashClip = useStableHandler(
+    () => void handleUpdateSettings({ showWhiplashClip: settings.showWhiplashClip === false })
+  );
+  // Changes only with the project or a git refresh (end of a turn), so an open diff isn't
+  // re-fetched on every streamed update
+  const inspectorGetDiff = useCallback(
+    (f?: string) => (activeProjectPath ? window.commandDeck.getGitDiff(activeProjectPath, f) : Promise.resolve('')),
+    [activeProjectPath, gitInfo]
+  );
+  const inspectorCommit = useCallback(
+    (msg: string) =>
+      activeProjectPath
+        ? window.commandDeck.gitCommit(activeProjectPath, msg)
+        : Promise.resolve({ ok: false, output: 'No project selected' }),
+    [activeProjectPath]
+  );
+
+  const handleRunHandoff = async () => {
+    if (!activeSession) return;
+    const targetModel =
+      handoffTarget === 'antigravity'
+        ? 'gemini-4-neon'
+        : handoffTarget === 'ollama'
+          ? ollamaModels[0] || ''
+          : 'sonnet';
+    const next = await window.commandDeck.createHandoff({
+      fromSessionId: activeSession.id,
+      targetProvider: handoffTarget,
+      targetModel,
+      asSubsession: handoffAsSub,
+      extraNotes: handoffNotes,
+    });
+    setHandoffOpen(false);
+    setHandoffNotes('');
+    setActiveSessionId(next.id);
+  };
+
+  return (
+    <div className="h-screen w-screen flex flex-col overflow-hidden" style={{ backgroundColor: 'var(--bg-base)' }}>
+      {/* Custom Windows Titlebar */}
+      <header
+        style={{ backgroundColor: 'var(--sidebar-bg)' }}
+        className="h-9 shrink-0 flex items-center justify-between px-3 border-b border-white/[0.07] titlebar-drag select-none"
+      >
+        <div className="flex items-center gap-2 text-[13px] font-semibold tracking-tight text-slate-200">
+          <img src="./logo.png" alt="Chud Code" className="w-5 h-5 object-contain" />
+          <span>Chud Code</span>
+          <span className="text-[11px] font-normal px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-400">
+            Local
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1.5 pr-[136px] titlebar-no-drag">
+          {remoteStatus?.running && (
+            <button
+              type="button"
+              onClick={() => setSettingsTab('remote')}
+              className="flex items-center gap-1.5 px-2 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-[11.5px] text-emerald-200 transition-colors"
+              title={`Remote Control active (${remoteStatus.activeUrl || ''}) — click to manage`}
+            >
+              <Smartphone className="w-3 h-3 text-emerald-300" />
+              <span>
+                Remote
+                {remoteStatus.clients.length > 0
+                  ? ` · ${remoteStatus.clients.length}`
+                  : remoteStatus.mode === 'tunnel' && remoteStatus.tunnelState === 'connected'
+                    ? ' · Tunnel'
+                    : ' · LAN'}
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleOpenProjectManager}
+            className={`relative flex items-center gap-1.5 px-2 py-1 rounded border text-[12px] transition-colors ${
+              pmWindowOpen
+                ? 'bg-emerald-500/18 border-emerald-400/35 text-emerald-200 hover:bg-emerald-500/25'
+                : pmAttention.total > 0
+                  ? 'bg-amber-500/12 border-amber-400/35 text-amber-100 hover:bg-amber-500/20'
+                  : 'border-white/[0.07] bg-white/[0.03] text-slate-300 hover:bg-white/[0.08] hover:text-white'
+            }`}
+            title={(() => {
+              if (pmAttention.total === 0) return 'Project Manager pop-out window (Ctrl+Shift+M)';
+              const allItems = Object.values(pmAttention.byProject).flat();
+              const decisions = allItems.filter((i) => i.kind === 'decision').length;
+              const playChecks = allItems.filter((i) => i.kind === 'play_check').length;
+              const merges = allItems.filter((i) => i.kind === 'merge_ready').length;
+              const parts = [
+                decisions ? `${decisions} decision${decisions === 1 ? '' : 's'}` : '',
+                playChecks ? `${playChecks} play check${playChecks === 1 ? '' : 's'}` : '',
+                merges ? `${merges} merge ready` : '',
+              ].filter(Boolean);
+              return `Project Manager (Ctrl+Shift+M) — ${parts.join(' · ')}`;
+            })()}
+          >
+            <Briefcase className="w-3.5 h-3.5 text-emerald-300" />
+            <span>PM</span>
+            {pmAttention.total > 0 && (
+              <span className="min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-[#0b0e14] text-[10px] font-bold leading-4 text-center">
+                {pmAttention.total > 9 ? '9+' : pmAttention.total}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            className="flex items-center gap-1.5 px-2 py-1 rounded hover:bg-white/[0.08] text-[12px] text-slate-400 hover:text-slate-200 border border-white/[0.07] bg-white/[0.03]"
+            title="Command Palette (Ctrl+K)"
+          >
+            <Search className="w-3 h-3" />
+            <span>Commands</span>
+            <kbd className="text-[10.5px] font-mono text-slate-500 ml-1">Ctrl+K</kbd>
+          </button>
+          <button
+            type="button"
+            onClick={handleToggleFileBrowser}
+            className={`p-1.5 rounded hover:bg-white/[0.08] transition-colors ${
+              fileBrowserOpen ? 'text-amber-300 bg-white/[0.08]' : 'text-slate-400 hover:text-slate-200'
+            }`}
+            title={
+              fileBrowserOpen
+                ? 'Hide project file browser (Ctrl+Shift+E)'
+                : 'Open project file browser (Ctrl+Shift+E)'
+            }
+          >
+            <FolderTree className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={handleToggleBrowser}
+            className={`p-1.5 rounded hover:bg-white/[0.08] transition-colors ${
+              dockTabs.some((t) => t.kind === 'browser')
+                ? 'text-sky-300 bg-white/[0.08]'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+            title={
+              dockTabs.some((t) => t.kind === 'browser')
+                ? 'Toggle in-app browser (Ctrl+B)'
+                : 'Open in-app browser (Ctrl+B)'
+            }
+          >
+            <Globe className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={handleToggleSplit}
+            className={`p-1.5 rounded hover:bg-white/[0.08] transition-colors ${
+              splitSessionId ? 'text-cyan-300 bg-white/[0.08]' : 'text-slate-400 hover:text-slate-200'
+            }`}
+            title={splitSessionId ? 'Close split view (/split)' : 'Side-by-side split view (/split)'}
+          >
+            <Columns2 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => void window.commandDeck.relaunchApp()}
+            className="p-1.5 rounded hover:bg-white/[0.08] text-slate-400 hover:text-emerald-300 transition-colors"
+            title="Relaunch Chud Code (Ctrl+Shift+R)"
+          >
+            <RotateCw className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setSettingsTab('themes')}
+            className="flex items-center gap-1.5 px-2 py-1 rounded hover:bg-white/[0.08] text-[12.5px] text-slate-300"
+          >
+            <Settings className="w-3.5 h-3.5" />
+            <span>Settings</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Main 3-Pane Workspace (supports side-by-side Split View!) */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        <Sidebar
+          projects={projects}
+          sessions={sidebarSessions}
+          activeSessionId={activeSessionId}
+          splitSessionId={splitSessionId}
+          unreadBySession={unreadBySession}
+          pendingConfirmSessionIds={pendingConfirmSessionIds}
+          pendingConfirmKindBySession={pendingConfirmKindBySession}
+          providerStatuses={providerStatuses}
+          sidebarMode={settings.sidebarMode ?? 'threads'}
+          workingShelfEnabled={settings.workingShelfEnabled !== false}
+          scopedProjectIds={settings.sidebarProjectScopeIds ?? EMPTY_STRING_ARRAY}
+          onSetSidebarMode={sidebarSetMode}
+          onSetScopedProjectIds={sidebarSetScopedProjectIds}
+          onUpdateSessionTriage={sidebarUpdateSessionTriage}
+          onMarkSessionUnread={sidebarMarkSessionUnread}
+          onSelectSession={sidebarSelectSession}
+          onOpenSplitSession={sidebarOpenSplit}
+          onAddProject={stableAddProject}
+          onNewProject={openNewProject}
+          projectGroups={settings.projectGroups ?? EMPTY_PROJECT_GROUPS}
+          onUpdateProjectGroups={sidebarUpdateGroups}
+          onRemoveProject={sidebarRemoveProject}
+          onToggleProject={sidebarToggleProject}
+          onReorderProjects={sidebarReorderProjects}
+          onOpenNewSessionScreen={sidebarNewSessionScreen}
+          onNewSession={sidebarNewSession}
+          onDeleteSession={sidebarDeleteSession}
+          onRenameSession={sidebarRenameSession}
+          onToggleSessionCollapse={sidebarToggleSessionCollapse}
+          onOpenSettings={sidebarOpenSettings}
+        />
+
+        <div className="flex-1 flex min-w-0 h-full overflow-hidden">
+          <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+          <div className="flex-1 flex min-w-0 min-h-0 overflow-hidden">
+          <ErrorBoundary label="chat pane" className="m-4 self-start flex-1">
+            <ChatCanvas
+              projects={projects}
+              selectedDraftProjectId={draftProjectId}
+              onSelectDraftProject={setDraftProjectId}
+              project={primaryProject}
+              session={primarySession}
+              parentSession={primaryParentSession}
+              childSessions={primaryChildSessions}
+              settings={settings}
+              wallpaperDataUrl={wallpaperDataUrl}
+              providerStatuses={providerStatuses}
+              ollamaModels={ollamaModels}
+              queuedMessages={primarySession ? queuedBySession[primarySession.id] || EMPTY_QUEUE : EMPTY_QUEUE}
+              pendingConfirmation={primarySession ? pendingConfirmations[primarySession.id]?.[0] || null : null}
+              onRespondConfirmation={handleRespondConfirmation}
+              contextSkills={contextBreakdown?.details.skills}
+              isSplitPane={Boolean(secondarySession)}
+              isFocusedPane={focusedPane === 'primary'}
+              loadFailed={Boolean(primarySession && loadFailedIds[primarySession.id])}
+              onRetryLoad={ensureSessionLoaded}
+              onFocusPane={focusPrimaryPane}
+              onSelectSession={selectSessionPrimary}
+              onSendMessage={primarySendMessage}
+              onQueueMessage={primaryQueueMessage}
+              onRemoveQueuedMessage={primaryRemoveQueued}
+              onSendQueuedNow={primarySendQueuedNow}
+              onClearQueue={primaryClearQueue}
+              onStartNewFromDraft={stableStartNewFromDraft}
+              onStopSession={primaryStop}
+              onUpdateConfig={primaryUpdateConfig}
+              onRememberDefaults={rememberDefaults}
+              defaultDraftConfig={defaultDraftConfig}
+              onAddProject={stableAddProject}
+              onNewProject={openNewProject}
+              onOpenImportClaude={openImportClaude}
+              onOpenThemes={openThemes}
+              onOpenFilePath={primaryOpenFilePath}
+              onOpenDiffFilePath={primaryOpenDiffFilePath}
+              onQuickHandoff={primaryQuickHandoff}
+              onOpenHandoffModal={primaryOpenHandoff}
+              onCompactSession={primaryCompact}
+              onClearSession={primaryClear}
+              onToggleSplit={stableToggleSplit}
+              onToggleBrowser={stableToggleBrowser}
+              onRelaunchApp={relaunchApp}
+              onAnnotateImage={annotateImage}
+              onCompareImage={stableCompareImage}
+              externalAttachments={focusedPane === 'primary' ? externalAttachments : undefined}
+              onConsumeExternalAttachments={consumeExternalAttachments}
+              externalPromptInsert={focusedPane === 'primary' ? externalPromptInsert : null}
+            />
+          </ErrorBoundary>
+
+          {secondarySession && (
+            <div className="flex-1 flex min-w-0 h-full overflow-hidden border-l border-white/[0.1]">
+              <ErrorBoundary label="split chat pane" className="m-4 self-start flex-1">
+                <ChatCanvas
+                  projects={projects}
+                  selectedDraftProjectId={draftProjectId}
+                  onSelectDraftProject={setDraftProjectId}
+                  project={secondaryProject}
+                  session={secondarySession}
+                  parentSession={secondaryParentSession}
+                  childSessions={secondaryChildSessions}
+                  settings={settings}
+                  wallpaperDataUrl={wallpaperDataUrl}
+                  providerStatuses={providerStatuses}
+                  ollamaModels={ollamaModels}
+                  queuedMessages={queuedBySession[secondarySession.id] || EMPTY_QUEUE}
+                  pendingConfirmation={pendingConfirmations[secondarySession.id]?.[0] || null}
+                  onRespondConfirmation={handleRespondConfirmation}
+                  contextSkills={contextBreakdown?.details.skills}
+                  isSplitPane
+                  isFocusedPane={focusedPane === 'secondary'}
+                  loadFailed={Boolean(secondarySession && loadFailedIds[secondarySession.id])}
+                  onRetryLoad={ensureSessionLoaded}
+                  onFocusPane={focusSecondaryPane}
+                  onCloseSplitPane={closeSplitPane}
+                  onSelectSession={selectSessionSecondary}
+                  onSendMessage={secondarySendMessage}
+                  onQueueMessage={secondaryQueueMessage}
+                  onRemoveQueuedMessage={secondaryRemoveQueued}
+                  onSendQueuedNow={secondarySendQueuedNow}
+                  onClearQueue={secondaryClearQueue}
+                  onStartNewFromDraft={stableStartNewFromDraft}
+                  onStopSession={secondaryStop}
+                  onUpdateConfig={secondaryUpdateConfig}
+                  onRememberDefaults={rememberDefaults}
+                  defaultDraftConfig={defaultDraftConfig}
+                  onAddProject={stableAddProject}
+                  onNewProject={openNewProject}
+                  onOpenImportClaude={openImportClaude}
+                  onOpenThemes={openThemes}
+                  onOpenFilePath={secondaryOpenFilePath}
+                  onOpenDiffFilePath={secondaryOpenDiffFilePath}
+                  onQuickHandoff={secondaryQuickHandoff}
+                  onOpenHandoffModal={secondaryOpenHandoff}
+                  onCompactSession={secondaryCompact}
+                  onClearSession={secondaryClear}
+                  onToggleSplit={stableToggleSplit}
+                  onToggleBrowser={stableToggleBrowser}
+                  onRelaunchApp={relaunchApp}
+                  onAnnotateImage={annotateImage}
+                  onCompareImage={stableCompareImage}
+                  externalAttachments={focusedPane === 'secondary' ? externalAttachments : undefined}
+                  onConsumeExternalAttachments={consumeExternalAttachments}
+                  externalPromptInsert={focusedPane === 'secondary' ? externalPromptInsert : null}
+                />
+              </ErrorBoundary>
+            </div>
+          )}
+          </div>
+          </div>
+
+          {fileBrowserOpen && (
+            <Suspense fallback={null}>
+            <FileBrowserPane
+              project={activeProject}
+              gitInfo={gitInfo}
+              activeFilePath={activeFileTabPath}
+              onOpenFile={(absPath) => handleOpenFilePath(absPath, activeProject?.path)}
+              onMentionFile={(relPath) =>
+                setExternalPromptInsert({ text: `@${relPath}`, nonce: Date.now() })
+              }
+              onRefreshGit={() => void refreshGitAndConnectors(activeProject?.path)}
+              onAddProject={() => void handleAddProject()}
+              onClose={() => setFileBrowserOpen(false)}
+            />
+            </Suspense>
+          )}
+
+          {agentBrowserMounted && (
+            <div
+              aria-hidden
+              style={{ position: 'fixed', left: -12000, top: 0, width: 1100, height: 800, pointerEvents: 'none' }}
+              className="flex flex-col"
+            >
+              <Suspense fallback={null}>
+                <BrowserPane
+                  initialUrl="about:blank"
+                  isActive
+                  hidden
+                  onClose={() => setAgentBrowserMounted(false)}
+                />
+              </Suspense>
+            </div>
+          )}
+
+          {dockTabs.length > 0 && (
+            <ErrorBoundary label="dock panel" className="m-4 self-start">
+              <Suspense fallback={null}>
+              <DockPanel
+                tabs={dockTabs}
+                activeTabId={activeDockTabId}
+                activeProjectPath={activeProject?.path}
+                gitInfo={gitInfo}
+                browserAgentAction={browserAgentAction}
+                onSelectTab={setActiveDockTabId}
+                onCloseTab={handleCloseDockTab}
+                onCloseAll={closeAllDockTabs}
+                onNewBrowserTab={newBrowserTab}
+                onUpdateTabTitle={updateDockTabTitle}
+                onOpenFilePath={dockOpenFilePath}
+                onViewGitDiff={dockViewGitDiff}
+                onAttachFile={dockAttachFile}
+                onAttachScreenshot={dockAttachScreenshot}
+                onInsertPageText={dockInsertPageText}
+                onAnnotateImage={annotateImage}
+                onCompareImage={stableCompareImage}
+              />
+              </Suspense>
+            </ErrorBoundary>
+          )}
+        </div>
+
+        <ErrorBoundary label="inspector panel" className="m-4 self-start w-[260px]">
+          <InspectorPanel
+            activeTab={inspectorTab}
+            onTabChange={setInspectorTab}
+            project={activeProject}
+            session={activeSession}
+            gitInfo={gitInfo}
+            connectors={connectors}
+            ledger={ledger}
+            usageSummary={usageSummary}
+            contextBreakdown={contextBreakdown}
+            contextLoading={contextLoading}
+            settings={settings}
+            requestedDiffFile={requestedDiffFile}
+            onRefreshGit={inspectorRefreshGit}
+            onRefreshContext={inspectorRefreshContext}
+            onUpdateSettings={stableUpdateSettings}
+            onCompactSession={inspectorCompact}
+            onOpenFolderInExplorer={openFolderInExplorer}
+            fileBrowserOpen={fileBrowserOpen}
+            onToggleFileBrowser={handleToggleFileBrowser}
+            onAddWorktreeAsProject={stableAddWorktree}
+            onOpenUsageDashboard={openUsageDashboard}
+            remoteClientCount={remoteStatus?.clients.length || 0}
+            onOpenRemoteSettings={openRemoteSettings}
+            onToggleRemoteControl={toggleRemoteControl}
+            onToggleWhiplashClip={toggleWhiplashClip}
+            onGetDiff={inspectorGetDiff}
+            onCommit={inspectorCommit}
+          />
+        </ErrorBoundary>
+      </div>
+
+      {/* End-to-end pairing approval for Chud Code Mobile */}
+      {remoteStatus?.pairRequests?.length ? (
+        <RemotePairPrompt requests={remoteStatus.pairRequests} onStatus={setRemoteStatus} />
+      ) : null}
+
+      {/* Cards for chats that finished while another chat was open (Projects sidebar mode only) */}
+      {settings.sidebarMode === 'projects' ? (
+        <FinishedToasts
+          toasts={finishedToasts}
+          sessions={sessions}
+          projects={projects}
+          onOpen={openFinishedToast}
+          onDismiss={dismissFinishedToast}
+          onDismissAll={dismissAllFinishedToasts}
+        />
+      ) : null}
+
+      {/* Approval cards for session tools (set_session_model, archive_session, start_session offers) */}
+      <SessionApprovalCard
+        onOpenSession={(id) => {
+          const s = sessionsRef.current.find((x) => x.id === id);
+          if (s?.isProjectManager) {
+            void window.commandDeck.openProjectManager(s.projectId);
+          } else {
+            setActiveSessionId(id);
+          }
+        }}
+      />
+
+      {/* Settings / Themes Modal */}
+      {settingsTab && (
+        <ErrorBoundary label="modal" className="fixed bottom-4 right-4 z-[60]" onDismiss={() => setSettingsTab(null)}>
+<Suspense fallback={null}>
+          <SettingsModal
+            initialTab={settingsTab}
+            settings={settings}
+            providerStatuses={providerStatuses}
+            onClose={() => setSettingsTab(null)}
+            onUpdateSettings={handleUpdateSettings}
+            onPickWallpaper={handlePickWallpaper}
+            onRefreshProviders={async () => {
+              const [st, om] = await Promise.all([
+                window.commandDeck.getProviderStatuses(),
+                window.commandDeck.getOllamaModels(),
+              ]);
+              setProviderStatuses(st);
+              setOllamaModels(om);
+            }}
+            onOpenImportClaude={() => {
+              setSettingsTab(null);
+              setImportClaudeOpen(true);
+            }}
+          />
+        </Suspense>
+</ErrorBoundary>
+      )}
+
+      {/* Full-Screen Usage, Cost, Tokens & Limits Dashboard */}
+      {usageDashboardOpen && (
+        <ErrorBoundary label="modal" className="fixed bottom-4 right-4 z-[60]" onDismiss={() => setUsageDashboardOpen(false)}>
+<Suspense fallback={null}>
+          <UsageDashboardModal onClose={() => setUsageDashboardOpen(false)} />
+        </Suspense>
+</ErrorBoundary>
+      )}
+
+      {/* Ctrl+K Command Palette */}
+      {commandPaletteOpen && (
+      <Suspense fallback={null}>
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        projects={projects}
+        sessions={sessions}
+        activeSession={activeSession}
+        isSplitActive={Boolean(splitSessionId)}
+        isBrowserOpen={dockTabs.some((t) => t.kind === 'browser')}
+        isFileBrowserOpen={fileBrowserOpen}
+        ollamaModels={ollamaModels}
+        projectFiles={paletteProjectFiles}
+        onPreviewFile={(fp) => handleOpenFilePath(fp, activeProject?.path)}
+        onToggleBrowser={handleToggleBrowser}
+        onToggleFileBrowser={handleToggleFileBrowser}
+        onOpenProjectManager={handleOpenProjectManager}
+        onOpenImageCompare={() => void handleOpenCompareModal()}
+        onSelectSession={(sid, split) => {
+          if (split) {
+            setSplitSessionId(sid);
+            setFocusedPane('secondary');
+          } else {
+            setActiveSessionId(sid);
+            setFocusedPane('primary');
+          }
+        }}
+        onNewSessionInProject={(pid) => {
+          setDraftProjectId(pid);
+          setActiveSessionId(null);
+          setFocusedPane('primary');
+        }}
+        onToggleSplit={handleToggleSplit}
+        onOpenHandoff={() => setHandoffOpen(true)}
+        onCompactSession={() => {
+          if (activeSession) void window.commandDeck.compactSession(activeSession.id);
+        }}
+        onClearSession={() => {
+          if (!activeSession) return;
+          void window.commandDeck.clearSessionMessages(activeSession.id).then((updated) => {
+            if (updated) setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+          });
+        }}
+        onOpenSettings={(t) => setSettingsTab(t || 'themes')}
+        onOpenUsageDashboard={() => setUsageDashboardOpen(true)}
+        onOpenImportClaude={() => setImportClaudeOpen(true)}
+        onRelaunchApp={() => void window.commandDeck.relaunchApp()}
+        onSwitchModel={(provider, model) => {
+          if (activeSession) {
+            void handleUpdateSessionConfigFor(activeSession.id, { provider, model });
+          } else {
+            void handleUpdateSettings({ lastUsedProvider: provider, lastUsedModel: model });
+          }
+        }}
+      />
+      </Suspense>
+      )}
+
+      {/* New Project Modal */}
+      {newProjectOpen && (
+        <NewProjectModal
+          onClose={() => setNewProjectOpen(false)}
+          onCreated={(proj, warning) => {
+            setNewProjectOpen(false);
+            setProjects((prev) => (prev.some((p) => p.id === proj.id) ? prev : [proj, ...prev]));
+            setDraftProjectId(proj.id);
+            setActiveSessionId(null);
+            if (warning) window.alert(warning);
+          }}
+        />
+      )}
+
+      {/* Import Claude Code Chats Modal */}
+      {importClaudeOpen && (
+        <ErrorBoundary label="modal" className="fixed bottom-4 right-4 z-[60]" onDismiss={() => setImportClaudeOpen(false)}>
+<Suspense fallback={null}>
+          <ImportClaudeModal
+            onClose={() => setImportClaudeOpen(false)}
+            onImported={async () => {
+              const snap = await window.commandDeck.getInitialState();
+              setProjects(snap.projects);
+              setSessions(snap.sessions);
+              setLedger(snap.ledger);
+              if (!activeSessionId && snap.sessions[0]) {
+                setActiveSessionId(snap.sessions[0].id);
+              }
+            }}
+          />
+        </Suspense>
+</ErrorBoundary>
+      )}
+
+      {/* Click-to-Annotate Screenshot Modal */}
+      {annotateTarget && (
+        <ErrorBoundary label="modal" className="fixed bottom-4 right-4 z-[60]" onDismiss={() => setAnnotateTarget(null)}>
+<Suspense fallback={null}>
+          <ImageAnnotateModal
+            src={annotateTarget.src}
+            name={annotateTarget.name}
+            onAttach={(att) => setExternalAttachments([att])}
+            onClose={() => setAnnotateTarget(null)}
+          />
+        </Suspense>
+</ErrorBoundary>
+      )}
+
+      {/* Before / After Image Compare Slider Modal */}
+      {compareModal && (
+        <ErrorBoundary label="modal" className="fixed bottom-4 right-4 z-[60]" onDismiss={() => setCompareModal(null)}>
+<Suspense fallback={null}>
+          <ImageCompareModal
+            initialBefore={compareModal.before}
+            initialAfter={compareModal.after}
+            gallery={compareModal.gallery}
+            onClose={() => setCompareModal(null)}
+            onAnnotate={(item) => {
+              setCompareModal(null);
+              setAnnotateTarget({ src: item.src, name: item.label });
+            }}
+          />
+        </Suspense>
+</ErrorBoundary>
+      )}
+
+      {/* 1-Click Context Handoff Modal */}
+      {handoffOpen && activeSession && (
+        <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-6">
+          <div
+            style={{ backgroundColor: 'var(--sidebar-bg)' }}
+            className="w-full max-w-[480px] rounded-2xl border border-white/15 shadow-2xl p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 font-semibold text-white">
+                <ArrowRightLeft className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+                <span>Hand Off Session Context</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHandoffOpen(false)}
+                className="p-1 rounded hover:bg-white/10 text-slate-400"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-[12.5px] text-slate-400 leading-relaxed">
+              Packages your current git branch, recent commits, uncommitted changes, and the latest messages from{' '}
+              <span className="text-white font-medium">{activeSession.title}</span> into a fresh turn on another CLI.
+            </p>
+
+            <div className="space-y-3 text-[12.5px]">
+              <label className="block space-y-1">
+                <span className="text-slate-300">Target provider</span>
+                <select
+                  value={handoffTarget}
+                  onChange={(e) => setHandoffTarget(e.target.value as 'antigravity' | 'claude' | 'ollama')}
+                  className="w-full bg-white/[0.06] border border-white/10 rounded-lg px-3 py-2 text-white"
+                >
+                  <option value="antigravity" className="bg-[#111520]">Gemini (Gemini 4 Neon)</option>
+                  <option value="claude" className="bg-[#111520]">Claude (Sonnet)</option>
+                  <option value="ollama" className="bg-[#111520]">
+                    Local Qwen ({ollamaModels[0] || 'no model'})
+                  </option>
+                </select>
+              </label>
+
+              <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={handoffAsSub}
+                  onChange={(e) => setHandoffAsSub(e.target.checked)}
+                />
+                <span>Spawn as nested sub-session under this thread in sidebar</span>
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-slate-300">Next task instructions (optional)</span>
+                <textarea
+                  rows={3}
+                  value={handoffNotes}
+                  onChange={(e) => setHandoffNotes(e.target.value)}
+                  placeholder="e.g. Finish implementing the Tokyo kaiju boss phase 3 camera shake..."
+                  className="w-full bg-white/[0.05] border border-white/10 rounded-lg px-3 py-2 text-white placeholder:text-slate-500 resize-none"
+                />
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setHandoffOpen(false)}
+                className="px-3.5 py-1.5 rounded-lg text-[12.5px] bg-white/[0.07] hover:bg-white/[0.12] text-slate-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleRunHandoff()}
+                style={{ backgroundColor: 'var(--accent)' }}
+                className="px-4 py-1.5 rounded-lg text-[12.5px] font-semibold text-slate-950 hover:opacity-90"
+              >
+                Create Handoff Session
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
