@@ -280,7 +280,7 @@ export function RoadmapInboxView({
               {renderSection(
                 gt`Finished Workers Awaiting Reconciliation`,
                 gt`Threads that stopped running while still marked in-progress`,
-                <CheckCircle2Icon className="size-4 text-sky-500" />,
+                <CheckCircle2Icon className="size-4 text-primary" />,
                 finishedItems,
               )}
             </div>
