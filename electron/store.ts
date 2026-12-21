@@ -1267,17 +1267,17 @@ export class LocalStore {
     return s ? this.ensureSessionMessages(s) : undefined;
   }
 
-  createSession(req: CreateSessionRequest & { originToolUseId?: string; isProjectManager?: boolean }): Session {
+  createSession(req: CreateSessionRequest & { originToolUseId?: string; id?: string }): Session {
     const price = resolveModelPrice(req.model, req.provider, this.state.settings.pricing);
     const now = Date.now();
     const session: Session = {
-      id: crypto.randomUUID(),
+      // The roadmap scheduler reserves a session id in ROADMAP.json before it starts the session.
+      id: req.id && !this.state.sessions.some((x) => x && x.id === req.id) ? req.id : crypto.randomUUID(),
       projectId: req.projectId,
       parentId: req.parentId,
       originToolUseId: req.originToolUseId,
       subagentRole: req.subagentRole,
       title: detach(req.title?.trim() || (req.parentId ? req.subagentRole || 'Subagent session' : 'New session')),
-      ...(req.isProjectManager ? { isProjectManager: true, titleRenamed: true } : {}),
       provider: req.provider,
       model: req.model,
       effort: req.effort || 'high',
@@ -1300,44 +1300,6 @@ export class LocalStore {
     this.savedMessageSig.set(session.id, sessionMessagesSignature(session));
     this.scheduleSave();
     return session;
-  }
-
-  /**
-   * Returns the single persistent Project Manager Claude session for a project, creating it if needed.
-   * PM sessions are never archived and always stay tied to the project folder.
-   */
-  getOrCreateProjectManagerSession(projectId: string): { session: Session; created: boolean } | null {
-    const project = this.getProject(projectId);
-    if (!project) return null;
-    const existing = this.state.sessions.find(
-      (s) => s && s.projectId === projectId && s.isProjectManager === true && !s.originToolUseId
-    );
-    if (existing) {
-      let changed = false;
-      if (existing.archived) {
-        existing.archived = false;
-        existing.archivedAt = undefined;
-        changed = true;
-      }
-      const loaded = this.ensureSessionMessages(existing);
-      if (changed) this.scheduleSave();
-      return { session: loaded, created: false };
-    }
-    const settings = this.state.settings;
-    const model =
-      settings.lastUsedProvider === 'claude' && settings.lastUsedModel
-        ? settings.lastUsedModel
-        : 'claude-sonnet-5-5';
-    const session = this.createSession({
-      projectId,
-      title: `PM · ${project.name}`,
-      provider: 'claude',
-      model,
-      effort: settings.lastUsedEffort || 'high',
-      permissionMode: settings.lastUsedPermissionMode || 'auto',
-      isProjectManager: true,
-    });
-    return { session, created: true };
   }
 
   deleteSession(sessionId: string): void {
@@ -1494,15 +1456,11 @@ export class LocalStore {
     if (autoSettleAfterDays === null || !Number.isFinite(autoSettleAfterDays) || autoSettleAfterDays <= 0) {
       return [];
     }
-    const pmIds = new Set<string>();
-    for (const s of this.state.sessions) {
-      if (s?.isProjectManager) pmIds.add(s.id);
-    }
     const descendantRuns = computeDescendantRunSummary(this.state.sessions);
     const settled: Session[] = [];
     for (const s of this.state.sessions) {
       if (!s) continue;
-      if (s.parentId && !pmIds.has(s.parentId)) continue;
+      if (s.parentId) continue;
       const res = isAutoSettlementCandidate(s, nowMs, {
         autoSettleAfterDays,
         hasPendingConfirm: pendingConfirmIds?.has(s.id),

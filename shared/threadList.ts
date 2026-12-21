@@ -53,16 +53,14 @@ export interface DescendantRunSummary {
 }
 
 /**
- * Walks nested sub-sessions (skipping archived, inline subagents, and Project Manager sessions)
+ * Walks nested sub-sessions (skipping archived sessions and inline subagents)
  * and aggregates active/completed run metadata onto every ancestor up to the root thread.
  */
 export function computeDescendantRunSummary(sessions: readonly Session[]): DescendantRunSummary {
   const byId = new Map<string, Session>();
-  const pmIds = new Set<string>();
   for (const s of sessions) {
     if (!s) continue;
     byId.set(s.id, s);
-    if (s.isProjectManager) pmIds.add(s.id);
   }
 
   const runningAncestors = new Set<string>();
@@ -71,11 +69,11 @@ export function computeDescendantRunSummary(sessions: readonly Session[]): Desce
   const latestDescendantCompletedAtByParent = new Map<string, number>();
 
   for (const s of sessions) {
-    if (!s || s.archived || s.isProjectManager) continue;
+    if (!s || s.archived) continue;
     const isRunning = isSessionActivelyWorking(s);
     // Inline subagents only count while running (a lone working subagent keeps its thread Working).
     if (s.originToolUseId && !isRunning) continue;
-    if (!s.parentId || pmIds.has(s.parentId)) continue;
+    if (!s.parentId) continue;
 
     const runStart = isRunning
       ? s.status === 'running'
@@ -86,7 +84,7 @@ export function computeDescendantRunSummary(sessions: readonly Session[]): Desce
 
     let curParentId: string | undefined = s.parentId;
     const visited = new Set<string>([s.id]);
-    while (curParentId && !pmIds.has(curParentId) && !visited.has(curParentId)) {
+    while (curParentId && !visited.has(curParentId)) {
       visited.add(curParentId);
       if (isRunning) {
         runningAncestors.add(curParentId);
@@ -129,16 +127,14 @@ export function resolveRootThreadId(
 ): string | null {
   if (!sessionId) return null;
   const byId = new Map<string, Session>();
-  const pmIds = new Set<string>();
   for (const s of sessions) {
     if (!s) continue;
     byId.set(s.id, s);
-    if (s.isProjectManager) pmIds.add(s.id);
   }
   let cur = byId.get(sessionId);
   if (!cur) return sessionId;
   const visited = new Set<string>([cur.id]);
-  while (cur.parentId && !pmIds.has(cur.parentId) && !visited.has(cur.parentId)) {
+  while (cur.parentId && !visited.has(cur.parentId)) {
     const parent = byId.get(cur.parentId);
     if (!parent) break;
     visited.add(parent.id);
@@ -303,7 +299,7 @@ export function isAutoSettlementCandidate(
 ): { settle: boolean; settledAt?: number } {
   const days = options.autoSettleAfterDays;
   if (days === null || !Number.isFinite(days) || days <= 0) return { settle: false };
-  if (s.archived || s.isProjectManager || s.originToolUseId) return { settle: false };
+  if (s.archived || s.originToolUseId) return { settle: false };
   if (s.settledOverride === 'settled') return { settle: false };
   if (s.pinnedAt != null) return { settle: false };
   if (isSessionActivelyWorking(s) || options.hasRunningDescendant) return { settle: false };
@@ -836,17 +832,13 @@ export interface ThreadListPartition {
 }
 
 export function partitionThreadList(input: PartitionThreadListInput): ThreadListPartition {
-  const pmIds = new Set<string>();
-  for (const s of input.sessions) {
-    if (s.isProjectManager) pmIds.add(s.id);
-  }
   const descendantRuns = computeDescendantRunSummary(input.sessions);
   const scoped = input.scopedProjectIds && input.scopedProjectIds.size > 0 ? input.scopedProjectIds : null;
 
-  // Top-level visible threads (mirrors Sidebar.tsx visibility: skips inline subagents, archived, PM, and nested child sessions)
+  // Top-level visible threads (mirrors Sidebar.tsx visibility: skips inline subagents, archived and nested child sessions)
   const visibleThreads = input.sessions.filter((s) => {
-    if (s.originToolUseId || s.archived || s.isProjectManager) return false;
-    if (s.parentId && !pmIds.has(s.parentId)) return false;
+    if (s.originToolUseId || s.archived) return false;
+    if (s.parentId) return false;
     if (scoped && !scoped.has(s.projectId)) return false;
     return true;
   });

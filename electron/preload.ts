@@ -136,12 +136,10 @@ const api: CommandDeckAPI = {
   getSessionApprovals: () => ipcRenderer.invoke('session-approval:list'),
   respondSessionApproval: (approvalId: string, approve: boolean) =>
     ipcRenderer.invoke('session-approval:respond', approvalId, approve),
-  openProjectManager: (projectId?: string) => ipcRenderer.invoke('pm:open', projectId),
-  setPmAlwaysOnTop: (alwaysOnTop: boolean) => ipcRenderer.invoke('pm:set-always-on-top', alwaysOnTop),
-  getPmWindowState: () => ipcRenderer.invoke('pm:window-state'),
-  getOrCreatePmSession: (projectId: string) => ipcRenderer.invoke('pm:get-session', projectId),
-  refreshPmContext: (projectId: string) => ipcRenderer.invoke('pm:refresh-context', projectId),
-  getPmAttention: () => ipcRenderer.invoke('pm:attention'),
+  roadmapRead: (projectId: string) => ipcRenderer.invoke('roadmap:read', projectId),
+  roadmapWrite: (req) => ipcRenderer.invoke('roadmap:write', req),
+  roadmapKickoff: (req) => ipcRenderer.invoke('roadmap:kickoff', req),
+  roadmapHostStatus: () => ipcRenderer.invoke('roadmap:host-status'),
   focusMainSession: (sessionId: string) => ipcRenderer.invoke('main:focus-session', sessionId),
   relaunchApp: () => ipcRenderer.invoke('app:relaunch'),
   onStreamEvent: (cb: (event: StreamEventPayload) => void) => {

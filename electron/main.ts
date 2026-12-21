@@ -10,7 +10,7 @@ import {
   Notification,
   powerMonitor,
   protocol,
-  screen,
+
   session as electronSession,
   shell,
 } from 'electron';
@@ -34,7 +34,9 @@ import { BrowserBridgeService } from './browserBridge';
 import { DiscordRpcService } from './discordRpc';
 import { RemoteControlService } from './remoteServer';
 import { SessionMgmtService } from './sessionMgmt';
-import { ProjectManagerService } from './projectManager';
+import { RoadmapService } from './roadmap/service';
+import { publishDryRun, type PublishRequest } from './roadmap/pullRequest';
+import { validateRoadmapKickoff, validateRoadmapWrite } from '../shared/roadmapIpc';
 import { AutoResumeService } from './autoResume';
 import {
   buildHandoffPrompt,
@@ -103,7 +105,6 @@ import type {
   CreateSessionRequest,
   FilePreviewResult,
   HandoffRequest,
-  PmWindowState,
   ProjectDirEntry,
   ProviderId,
   SendMessageRequest,
@@ -114,9 +115,6 @@ import type {
 } from '../shared/types';
 
 let mainWindow: BrowserWindow | null = null;
-let pmWindow: BrowserWindow | null = null;
-let pmSelectedProjectId: string | null = null;
-let pmBoundsTimer: NodeJS.Timeout | null = null;
 
 // One instance per data folder (AUDIT-PLAN 0.3). Checked before the store is created: a second
 // instance must not even load (it would clean up the first one's temp files and later overwrite its
@@ -153,7 +151,7 @@ const thumbnails = new ThumbnailService({ dir: path.join(store.getDataDir(), 'th
 const discordRpc = new DiscordRpcService(store);
 let remoteServer: RemoteControlService | null = null;
 let sessionMgmt: SessionMgmtService | null = null;
-let projectManager: ProjectManagerService | null = null;
+let roadmap: RoadmapService | null = null;
 let autoResume: AutoResumeService | null = null;
 
 let ipcEventsSent = 0;
@@ -167,10 +165,6 @@ function sendToRenderer(event: StreamEventPayload): void {
     ipcEventsSent++;
     mainWindow.webContents.send('stream:event', event);
   }
-  if (pmWindow && !pmWindow.isDestroyed()) {
-    ipcEventsSent++;
-    pmWindow.webContents.send('stream:event', event);
-  }
 }
 
 // 'session-updated' events are batched per session before crossing IPC (see sessionCoalescer.ts).
@@ -182,9 +176,7 @@ let windowHidden = false;
 function syncWindowVisibility(): void {
   const mainVisible =
     !!mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized();
-  const pmVisible =
-    !!pmWindow && !pmWindow.isDestroyed() && pmWindow.isVisible() && !pmWindow.isMinimized();
-  const hidden = !mainVisible && !pmVisible;
+  const hidden = !mainVisible;
   windowHidden = hidden;
   rendererEvents.setThrottled(hidden);
 }
@@ -279,7 +271,6 @@ function broadcast(event: StreamEventPayload): void {
   discordRpc.notifyStateChanged();
   remoteServer?.forwardStreamEvent(event);
   sessionMgmt?.observe(event);
-  projectManager?.observe(event);
   autoResume?.observe(event);
 }
 
@@ -340,15 +331,23 @@ sessionMgmt = new SessionMgmtService(store, runner, broadcast, {
   getCodexBars: () => codexService.getRateLimitBars(),
 });
 runner.setSdkMcpHost(sessionMgmt);
-projectManager = new ProjectManagerService(store, broadcast, {
-  getPendingConfirmations: () => runner.getPendingConfirmations(),
-  getPendingApprovals: () => sessionMgmt?.getPendingApprovals() || [],
-  isSessionBusy: (sid) => runner.isSessionBusy(sid),
-  getBackgroundTaskCount: (sid) => runner.getBackgroundTaskCount(sid),
-  getClaudeLimits: getClaudeLimitsForTools,
-  getLocalGeminiBars: getLocalGeminiBarsForTools,
+// Roadmap dashboard host: ROADMAP.json access, start approvals and the background scheduler.
+roadmap = new RoadmapService({
+  store,
+  runner,
+  worktrees: sessionMgmt,
+  emit: broadcast,
+  stateDir: store.getDataDir(),
+  policyPath: process.env.CHUD_ROADMAP_CONFIG?.trim() || undefined,
+  log: (line) => logEvent('roadmap', line),
+  // Test switch: push to origin (a local bare repo in tests) but never run `gh`.
+  ...(process.env.CHUD_ROADMAP_PR_DRY_RUN === '1'
+    ? {
+        publish: (req: PublishRequest) => publishDryRun(req, (line) => logEvent('roadmap', line)),
+        prState: async () => null,
+      }
+    : {}),
 });
-runner.setPmContextProvider((session) => projectManager!.buildPromptContext(session));
 // Continues Claude and GPT sessions after a usage-limit reset, through the same send path as the composer.
 autoResume = new AutoResumeService({
   store,
@@ -613,7 +612,7 @@ function syncTitleBarOverlay(): void {
     symbolColor: '#cbd5e1',
     height: 35,
   };
-  for (const win of [mainWindow, pmWindow]) {
+  for (const win of [mainWindow]) {
     if (!win || win.isDestroyed()) continue;
     try {
       win.setTitleBarOverlay(overlay);
@@ -716,173 +715,8 @@ const isAppPageUrl = (rawUrl: string): boolean =>
   isAppPageUrlFor(rawUrl, path.join(__dirname, '..', 'dist', 'index.html'), process.env.VITE_DEV_SERVER_URL);
 
 const isTrustedSender = (event: Electron.IpcMainInvokeEvent): boolean =>
-  isTrustedSenderFor(event, [mainWindow, pmWindow], isAppPageUrl);
+  isTrustedSenderFor(event, [mainWindow], isAppPageUrl);
 
-function getPmWindowState(): PmWindowState {
-  const saved = store.getSettings().pmWindow;
-  const open = Boolean(pmWindow && !pmWindow.isDestroyed());
-  return {
-    open,
-    alwaysOnTop: open ? pmWindow!.isAlwaysOnTop() : Boolean(saved?.alwaysOnTop),
-    projectId: pmSelectedProjectId || saved?.lastProjectId || store.getSnapshot().projects[0]?.id || null,
-  };
-}
-
-function clampPmBounds(
-  saved?: { x: number; y: number; width: number; height: number }
-): { x?: number; y?: number; width: number; height: number } {
-  const fallback = { width: 780, height: 860 };
-  if (!saved || !Number.isFinite(saved.width) || !Number.isFinite(saved.height)) return fallback;
-  const width = Math.max(460, Math.min(2400, Math.round(saved.width)));
-  const height = Math.max(520, Math.min(1800, Math.round(saved.height)));
-  if (!Number.isFinite(saved.x) || !Number.isFinite(saved.y)) return { width, height };
-  const x = Math.round(saved.x);
-  const y = Math.round(saved.y);
-  // Ensure at least part of the titlebar lands on an active display (handles unplugged second monitors)
-  const displays = screen.getAllDisplays();
-  const visible = displays.some((d) => {
-    const wa = d.workArea;
-    return x + width > wa.x + 80 && x < wa.x + wa.width - 80 && y >= wa.y - 20 && y < wa.y + wa.height - 60;
-  });
-  return visible ? { x, y, width, height } : { width, height };
-}
-
-function savePmWindowSettings(patch: Partial<NonNullable<AppSettings['pmWindow']>>): void {
-  const cur = store.getSettings().pmWindow || {};
-  store.updateSettings({ pmWindow: { ...cur, ...patch } });
-}
-
-function openProjectManagerWindow(requestedProjectId?: string): PmWindowState {
-  const projects = store.getSnapshot().projects;
-  const saved = store.getSettings().pmWindow;
-  const resolvedProjectId =
-    (requestedProjectId && projects.some((p) => p.id === requestedProjectId) ? requestedProjectId : null) ||
-    (pmSelectedProjectId && projects.some((p) => p.id === pmSelectedProjectId) ? pmSelectedProjectId : null) ||
-    (saved?.lastProjectId && projects.some((p) => p.id === saved.lastProjectId) ? saved.lastProjectId : null) ||
-    projects[0]?.id ||
-    null;
-
-  if (resolvedProjectId) {
-    pmSelectedProjectId = resolvedProjectId;
-    savePmWindowSettings({ lastProjectId: resolvedProjectId });
-  }
-
-  if (pmWindow && !pmWindow.isDestroyed()) {
-    if (pmWindow.isMinimized()) pmWindow.restore();
-    pmWindow.show();
-    pmWindow.focus();
-    if (requestedProjectId && resolvedProjectId) {
-      pmWindow.webContents.send('stream:event', {
-        type: 'pm-select-project',
-        projectId: resolvedProjectId,
-      } satisfies StreamEventPayload);
-    }
-    const state = getPmWindowState();
-    broadcast({ type: 'pm-window-state', pmWindowState: state });
-    return state;
-  }
-
-  const iconCandidates = [
-    path.join(__dirname, '..', 'dist', 'logo.png'),
-    path.join(__dirname, '..', 'public', 'logo.png'),
-  ];
-  const iconPath = iconCandidates.find((p) => fs.existsSync(p));
-  const windowIcon = iconPath ? nativeImage.createFromPath(iconPath) : undefined;
-  const sidebarBg = getActiveSidebarBg();
-  const bgBase = getActiveBgBase();
-  const bounds = clampPmBounds(saved?.bounds);
-  const alwaysOnTop = Boolean(saved?.alwaysOnTop);
-
-  pmWindow = new BrowserWindow({
-    ...bounds,
-    minWidth: 460,
-    minHeight: 520,
-    backgroundColor: bgBase,
-    title: 'Project Manager — Chud Code',
-    icon: windowIcon,
-    alwaysOnTop,
-    titleBarStyle: 'hidden',
-    titleBarOverlay: {
-      color: sidebarBg,
-      symbolColor: '#cbd5e1',
-      height: 35,
-    },
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.cjs'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      webviewTag: false,
-      webSecurity: true,
-      allowRunningInsecureContent: false,
-    },
-  });
-
-  if (alwaysOnTop) {
-    pmWindow.setAlwaysOnTop(true, 'floating');
-  }
-
-  pmWindow.webContents.setWindowOpenHandler(({ url }) => {
-    const ext = safeExternalUrl(url);
-    if (ext) void shell.openExternal(ext);
-    return { action: 'deny' };
-  });
-  const guardPmNav = (e: { preventDefault: () => void }, url: string) => {
-    if (isAppPageUrl(url)) return;
-    e.preventDefault();
-    const ext = safeExternalUrl(url);
-    if (ext) void shell.openExternal(ext);
-  };
-  pmWindow.webContents.on('will-navigate', (e, url) => guardPmNav(e, url));
-  pmWindow.webContents.on('will-redirect', (e, url) => guardPmNav(e, url));
-
-  const devUrl = process.env.VITE_DEV_SERVER_URL;
-  const query: Record<string, string> = { mode: 'pm' };
-  if (resolvedProjectId) query.projectId = resolvedProjectId;
-  if (devUrl) {
-    const u = new URL(devUrl);
-    u.searchParams.set('mode', 'pm');
-    if (resolvedProjectId) u.searchParams.set('projectId', resolvedProjectId);
-    void pmWindow.loadURL(u.toString());
-  } else {
-    void pmWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), { query });
-  }
-
-  watchWindow(pmWindow);
-
-  const scheduleSaveBounds = () => {
-    if (!pmWindow || pmWindow.isDestroyed() || pmWindow.isMinimized() || pmWindow.isMaximized()) return;
-    if (pmBoundsTimer) clearTimeout(pmBoundsTimer);
-    pmBoundsTimer = setTimeout(() => {
-      pmBoundsTimer = null;
-      if (!pmWindow || pmWindow.isDestroyed() || pmWindow.isMinimized() || pmWindow.isMaximized()) return;
-      const b = pmWindow.getBounds();
-      savePmWindowSettings({ bounds: { x: b.x, y: b.y, width: b.width, height: b.height } });
-    }, 300);
-  };
-  pmWindow.on('move', scheduleSaveBounds);
-  pmWindow.on('resize', scheduleSaveBounds);
-  pmWindow.on('minimize', syncWindowVisibility);
-  pmWindow.on('hide', syncWindowVisibility);
-  pmWindow.on('restore', syncWindowVisibility);
-  pmWindow.on('show', syncWindowVisibility);
-  pmWindow.on('focus', syncWindowVisibility);
-
-  pmWindow.on('closed', () => {
-    if (pmBoundsTimer) {
-      clearTimeout(pmBoundsTimer);
-      pmBoundsTimer = null;
-    }
-    pmWindow = null;
-    syncWindowVisibility();
-    broadcast({ type: 'pm-window-state', pmWindowState: getPmWindowState() });
-  });
-
-  syncWindowVisibility();
-  const state = getPmWindowState();
-  broadcast({ type: 'pm-window-state', pmWindowState: state });
-  return state;
-}
 
 function createWindow(): void {
   const iconCandidates = [
@@ -969,7 +803,6 @@ function createWindow(): void {
   watchWindow(mainWindow);
 
   // Minimised or hidden: nobody sees the stream, so slow the session updates and pause UI-only chores.
-  // Only throttle when BOTH mainWindow and pmWindow are hidden/minimized (e.g. PM pop-out on a second monitor stays fast).
   mainWindow.on('minimize', syncWindowVisibility);
   mainWindow.on('hide', syncWindowVisibility);
   mainWindow.on('restore', syncWindowVisibility);
@@ -978,9 +811,6 @@ function createWindow(): void {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
-    if (pmWindow && !pmWindow.isDestroyed()) {
-      pmWindow.close();
-    }
   });
 }
 
@@ -1159,9 +989,7 @@ function registerIpcHandlers(): void {
   });
 
   handle('project:add', (_e, folderPath: string) => {
-    const p = store.addProject(folderPath);
-    projectManager?.scheduleAttentionRefresh(200);
-    return p;
+    return store.addProject(folderPath);
   });
   handle('project:new-defaults', () => ({
     parentDir: defaultProjectParent(
@@ -1179,7 +1007,6 @@ function registerIpcHandlers(): void {
   });
   handle('project:remove', (_e, projectId: string) => {
     store.removeProject(projectId);
-    projectManager?.scheduleAttentionRefresh(200);
   });
   handle('project:collapse', (_e, projectId: string, collapsed: boolean) =>
     store.toggleProjectCollapsed(projectId, collapsed)
@@ -1189,7 +1016,9 @@ function registerIpcHandlers(): void {
   );
 
   handle('session:create', (_e, req: CreateSessionRequest) => {
-    const s = store.createSession(req);
+    // Only the roadmap scheduler picks a session's id; a renderer request never does.
+    const { id: _ignoredId, ...clean } = (req || {}) as CreateSessionRequest & { id?: unknown };
+    const s = store.createSession(clean);
     broadcast({ type: 'session-created', session: s });
     return s;
   });
@@ -1199,7 +1028,6 @@ function registerIpcHandlers(): void {
   });
   handle('session:delete', (_e, sessionId: string) => {
     if (typeof sessionId !== 'string' || !sessionId) return;
-    if (store.getSessionSummary(sessionId)?.isProjectManager) return;
     // The delete cascades to child sessions: stop every one of them, not just the root, or their
     // CLIs keep running (spending tokens, editing worktrees) with no session left to stop them.
     for (const id of store.getDeleteCascade(sessionId)) runner.stopSession(id);
@@ -1249,34 +1077,28 @@ function registerIpcHandlers(): void {
   handle('session-approval:respond', (_e, approvalId: string, approve: boolean) =>
     sessionMgmt ? sessionMgmt.respondApproval(String(approvalId || ''), approve === true) : { ok: false }
   );
-  handle('pm:open', (_e, projectId?: unknown) =>
-    openProjectManagerWindow(typeof projectId === 'string' && projectId ? projectId : undefined)
-  );
-  handle('pm:set-always-on-top', (_e, alwaysOnTop: unknown) => {
-    const pinned = alwaysOnTop === true;
-    savePmWindowSettings({ alwaysOnTop: pinned });
-    if (pmWindow && !pmWindow.isDestroyed()) {
-      pmWindow.setAlwaysOnTop(pinned, pinned ? 'floating' : 'normal');
+  // Roadmap dashboard (Home). Every request is checked field by field (shared/roadmapIpc.ts).
+  handle('roadmap:read', async (_e, projectId: unknown) => {
+    if (typeof projectId !== 'string' || !projectId || projectId.length > 200 || !roadmap) {
+      throw new Error('Invalid project');
     }
-    const state = getPmWindowState();
-    broadcast({ type: 'pm-window-state', pmWindowState: state });
-    return state;
+    return roadmap.read(projectId);
   });
-  handle('pm:window-state', () => getPmWindowState());
-  handle('pm:get-session', (_e, projectId: unknown) => {
-    if (typeof projectId !== 'string' || !projectId) return null;
-    const res = store.getOrCreateProjectManagerSession(projectId);
-    if (!res) return null;
-    pmSelectedProjectId = projectId;
-    savePmWindowSettings({ lastProjectId: projectId });
-    if (res.created) broadcast({ type: 'session-created', session: res.session });
-    return res.session;
+  handle('roadmap:write', async (_e, raw: unknown) => {
+    const req = validateRoadmapWrite(raw);
+    if (typeof req === 'string') return { ok: false, error: req };
+    return roadmap ? roadmap.write(req) : { ok: false, error: 'Roadmap host unavailable' };
   });
-  handle('pm:refresh-context', (_e, projectId: unknown) => {
-    if (typeof projectId !== 'string' || !projectId || !projectManager) return null;
-    return projectManager.refreshContext(projectId);
+  handle('roadmap:kickoff', async (_e, raw: unknown) => {
+    const req = validateRoadmapKickoff(raw);
+    if (typeof req === 'string') return { ok: false, error: req };
+    return roadmap ? roadmap.kickoff(req) : { ok: false, error: 'Roadmap host unavailable' };
   });
-  handle('pm:attention', () => projectManager?.getAttentionSummary() || { total: 0, byProject: {}, updatedAt: 0 });
+  handle('roadmap:host-status', () =>
+    roadmap
+      ? roadmap.status()
+      : { running: false, lastPassAt: null, lastError: null, policyPath: null, telemetry: null }
+  );
   handle('main:focus-session', (_e, sessionId: unknown) => {
     if (typeof sessionId !== 'string' || !sessionId) return;
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1381,7 +1203,6 @@ function registerIpcHandlers(): void {
   handle('voice:delete-models', () => deleteVoiceModels(voiceModelsDir));
   handle('settings:update', (_e, patch: Partial<AppSettings>) => {
     const safePatch: Partial<AppSettings> = { ...patch };
-    delete safePatch.pmWindow;
     if ('projectGroups' in safePatch) safePatch.projectGroups = sanitizeProjectGroups(safePatch.projectGroups);
     if ('idleCompactTest' in safePatch) safePatch.idleCompactTest = sanitizeIdleCompactTest(safePatch.idleCompactTest);
     if ('claudeAppLabel' in safePatch && typeof safePatch.claudeAppLabel !== 'boolean') delete safePatch.claudeAppLabel;
@@ -2122,7 +1943,7 @@ function registerIpcHandlers(): void {
     browserBridge.stop();
     discordRpc.disconnect(true);
     autoResume?.stop();
-    projectManager?.dispose();
+    roadmap?.stop();
     runner.stopAll();
     contextInspector.dispose();
     store.saveNow();
@@ -2196,13 +2017,6 @@ app.whenReady().then(() => {
       { name: 'claude-limits', everyTicks: Math.round(120_000 / HOUSEKEEPING_TICK_MS), run: logClaudeLimits },
       // Idle compaction: compacts a fork of big idle Claude chats just before their cache expires.
       { name: 'idle-compact', everyTicks: 1, run: () => runner.idleCompactTick() },
-      // Project Manager attention badges: catches git merges and HANDOFF.md edits made outside the app.
-      {
-        name: 'pm-attention',
-        everyTicks: Math.round(60_000 / HOUSEKEEPING_TICK_MS),
-        run: () => void projectManager?.recomputeAllAttention().catch(() => {}),
-        pauseWhenHidden: true,
-      },
     ],
     () => windowHidden,
     (name, err) => logEvent('housekeeping', `${name} failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -2248,8 +2062,7 @@ app.whenReady().then(() => {
   });
   electronSession.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {
     const isAppWin =
-      (!!mainWindow && !mainWindow.isDestroyed() && wc === mainWindow.webContents) ||
-      (!!pmWindow && !pmWindow.isDestroyed() && wc === pmWindow.webContents);
+      !!mainWindow && !mainWindow.isDestroyed() && wc === mainWindow.webContents;
     const fromAppPage = isAppWin && isAppPageUrl(wc.getURL());
     callback(appPermissionAllowed(permission, (details as { mediaTypes?: string[] }).mediaTypes, fromAppPage));
   });
@@ -2283,7 +2096,6 @@ app.whenReady().then(() => {
     analytics.prewarm();
     runner.prewarmStatuses();
     void codexService.getStatus(false).catch(() => {});
-    void projectManager?.recomputeAllAttention().catch(() => {});
     // No /context prewarm: the renderer asks when the Inspector overview is shown (and the disk
     // cache already serves the last result), so no `claude` child starts at launch.
   };
@@ -2296,6 +2108,7 @@ app.whenReady().then(() => {
     void remoteServer?.syncConfig();
   }
   autoResume?.start();
+  roadmap?.start();
   powerMonitor.on('resume', () => autoResume?.rearm());
 
   app.on('activate', () => {
@@ -2308,7 +2121,7 @@ app.on('before-quit', () => {
   browserBridge.stop();
   discordRpc.disconnect(true);
   autoResume?.stop();
-  projectManager?.dispose();
+  roadmap?.stop();
   runner.stopAll();
   contextInspector.dispose();
   store.saveNow();

@@ -1,7 +1,6 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
-import ProjectManagerApp from './ProjectManagerApp';
 import './index.css';
 import { applyCachedThemeSync } from './utils/startupCache';
 
@@ -14,16 +13,8 @@ const syncDocHidden = () =>
 syncDocHidden();
 document.addEventListener('visibilitychange', syncDocHidden);
 
-const isProjectManagerWindow = (() => {
-  try {
-    return new URLSearchParams(window.location.search).get('mode') === 'pm';
-  } catch {
-    return false;
-  }
-})();
-
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    {isProjectManagerWindow ? <ProjectManagerApp /> : <App />}
+    <App />
   </React.StrictMode>
 );

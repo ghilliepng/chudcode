@@ -562,7 +562,6 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
     entry.lastActivityAt = new Date(this.lastActivity(s)).toISOString();
     entry.group = null;
     if (s.provider !== 'claude') entry.provider = s.provider;
-    if (s.isProjectManager) entry.isProjectManager = true;
     if (this.startedByCaller(caller, s) || s.id === caller.id) entry.permissionMode = reportedMode(s);
     if (s.startedBy) {
       if (s.linkName) entry.name = s.linkName;
@@ -1138,12 +1137,25 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
     return String(stdout).trim();
   }
 
+  /**
+   * A worktree for a roadmap worker or reviewer (electron/roadmap): cut from an exact commit, on an
+   * exact branch when one is given (PR delivery), otherwise on a new `claude/<slug>-<suffix>` branch.
+   */
+  async createRoadmapWorktree(
+    baseCwd: string,
+    nameSlug: string,
+    opts: { baseCommit: string; branch?: string }
+  ): Promise<SessionWorktreeInfo> {
+    return this.createWorktree(null, baseCwd, nameSlug, undefined, undefined, opts);
+  }
+
   private async createWorktree(
-    caller: Session,
+    caller: Session | null,
     baseCwd: string,
     nameSlug: string,
     branchSlugRaw?: string,
-    sourceBranchRaw?: string
+    sourceBranchRaw?: string,
+    exact?: { baseCommit: string; branch?: string }
   ): Promise<SessionWorktreeInfo> {
     let commonDir: string;
     try {
@@ -1158,7 +1170,11 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
 
     let baseRef: string;
     const sourceBranch = sourceBranchRaw?.trim();
-    if (sourceBranch) {
+    if (exact) {
+      if (!/^[0-9a-f]{40,64}$/.test(exact.baseCommit)) throw new Error('invalid base commit.');
+      await this.git(repoRoot, ['rev-parse', '--verify', '--quiet', `${exact.baseCommit}^{commit}`]);
+      baseRef = exact.baseCommit;
+    } else if (sourceBranch) {
       if (!SAFE_REF_RE.test(sourceBranch) || sourceBranch.includes('..')) throw new Error('invalid source_branch.');
       try {
         await this.git(repoRoot, ['rev-parse', '--verify', '--quiet', `refs/heads/${sourceBranch}`]);
@@ -1166,7 +1182,7 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
         throw new Error(`source_branch "${sourceBranch}" is not an existing local branch.`);
       }
       baseRef = sourceBranch;
-    } else if (caller.worktree?.baseRef && SAFE_REF_RE.test(caller.worktree.baseRef)) {
+    } else if (caller?.worktree?.baseRef && SAFE_REF_RE.test(caller.worktree.baseRef)) {
       baseRef = caller.worktree.baseRef;
     } else {
       const head = await this.git(baseCwd, ['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => 'HEAD');
@@ -1176,7 +1192,8 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
 
     const suffix = crypto.randomBytes(3).toString('hex');
     const dirName = `${slugify(nameSlug, 40)}-${suffix}`;
-    const branch = `claude/${slugify(branchSlugRaw || nameSlug, 40)}-${suffix}`;
+    const branch = exact?.branch ?? `claude/${slugify(branchSlugRaw || nameSlug, 40)}-${suffix}`;
+    if (exact?.branch && (!SAFE_REF_RE.test(exact.branch) || exact.branch.includes('..'))) throw new Error('invalid branch.');
     try {
       await this.git(repoRoot, ['check-ref-format', '--branch', branch]);
     } catch {
@@ -1678,7 +1695,6 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
   private applyArchive(s: Session): string[] {
     const archived: string[] = [];
     const doOne = (x: Session) => {
-      if (x.isProjectManager) return;
       x.archived = true;
       x.archivedAt = Date.now();
       x.updatedAt = Date.now();
@@ -1691,7 +1707,7 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
     doOne(s);
     // Side sessions that have finished go with it.
     for (const c of this.allSessions()) {
-      if (c.startedBy === s.id && !c.detached && !c.archived && !c.isProjectManager && c.parentId === s.id && !this.isWorking(c)) doOne(c);
+      if (c.startedBy === s.id && !c.detached && !c.archived && c.parentId === s.id && !this.isWorking(c)) doOne(c);
     }
     this.store.scheduleSave();
     return archived;
@@ -1700,9 +1716,6 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
   private async archive(caller: Session, args: Record<string, unknown>): Promise<ToolResult> {
     const s = this.resolve(caller, args.session_id);
     if (!s) return this.notFound(args.session_id);
-    if (s.isProjectManager) {
-      return { text: `Session ${this.label(s)} is a Project Manager session and cannot be archived.`, isError: true };
-    }
     if (s.archived) return { text: `Session ${this.label(s)} is already archived.` };
     const isSelf = s.id === caller.id;
     if (!isSelf && this.isWorking(s)) {
@@ -1766,7 +1779,6 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
       const s = this.resolve(caller, raw);
       if (!s) skipped.push(`${raw.slice(0, 60)} (not found)`);
       else if (s.id === caller.id) skipped.push(`${this.label(s)} (this session)`);
-      else if (s.isProjectManager) skipped.push(`${this.label(s)} (Project Manager session)`);
       else if (this.isWorking(s)) skipped.push(`${this.label(s)} (still working)`);
       else if (!targets.includes(s)) targets.push(s);
     }

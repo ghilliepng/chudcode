@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRightLeft,
   BarChart3,
-  Briefcase,
+  House,
   Columns2,
   Download,
   FileText,
@@ -45,7 +45,7 @@ interface Props {
   onToggleSplit: () => void;
   onToggleBrowser: () => void;
   onToggleFileBrowser?: () => void;
-  onOpenProjectManager?: () => void;
+  onOpenHome?: () => void;
   onOpenImageCompare?: () => void;
   onPreviewFile?: (filePath: string) => void;
   projectFiles?: string[];
@@ -74,7 +74,7 @@ const CommandPaletteInner: React.FC<Props> = ({
   onToggleSplit,
   onToggleBrowser,
   onToggleFileBrowser,
-  onOpenProjectManager,
+  onOpenHome,
   onOpenImageCompare,
   onPreviewFile,
   projectFiles = [],
@@ -133,16 +133,16 @@ const CommandPaletteInner: React.FC<Props> = ({
             },
           ]
         : []),
-      ...(onOpenProjectManager
+      ...(onOpenHome
         ? [
             {
-              id: 'act:project-manager',
+              id: 'act:home',
               group: 'Actions' as const,
-              label: 'Open Project Manager',
-              subtitle: 'Pop-out window tracking every module, session, branch, and usage limit',
+              label: 'Open Home (Roadmap)',
+              subtitle: 'Roadmap dashboard: task queue, dependency map, usage burndown and the PM agent',
               shortcut: 'Ctrl+Shift+M',
-              icon: <Briefcase className="w-4 h-4 text-emerald-300" />,
-              onSelect: () => onOpenProjectManager(),
+              icon: <House className="w-4 h-4 text-emerald-300" />,
+              onSelect: () => onOpenHome(),
             },
           ]
         : []),
@@ -237,7 +237,7 @@ const CommandPaletteInner: React.FC<Props> = ({
     }
 
     const sortedSessions = [...sessions]
-      .filter((s) => !s.isProjectManager && !s.archived && !s.originToolUseId)
+      .filter((s) => !s.archived && !s.originToolUseId)
       .sort((a, b) => b.updatedAt - a.updatedAt);
     for (const s of sortedSessions) {
       const proj = projectMap.get(s.projectId);
@@ -315,7 +315,7 @@ const CommandPaletteInner: React.FC<Props> = ({
     onOpenHandoff,
     onOpenImageCompare,
     onOpenImportClaude,
-    onOpenProjectManager,
+    onOpenHome,
     onOpenSettings,
     onOpenUsageDashboard,
     onPreviewFile,

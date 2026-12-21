@@ -14,6 +14,7 @@ import {
   FolderInput,
   FolderTree,
   Inbox,
+  House,
   Pencil,
 } from 'lucide-react';
 import type { Project, ProjectGroup, ProviderId, ProviderStatus, Session, SessionTriagePatch } from '../../shared/types';
@@ -48,6 +49,9 @@ interface Props {
   onToggleProject: (projectId: string, collapsed: boolean) => void;
   onReorderProjects?: (orderedProjectIds: string[]) => void;
   onOpenNewSessionScreen: () => void;
+  /** Opens the Home (Roadmap) dashboard. */
+  onOpenHome?: () => void;
+  homeActive?: boolean;
   onNewSession: (projectId: string, parentId?: string) => void;
   onDeleteSession: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, title: string) => void;
@@ -292,6 +296,8 @@ const SidebarInner: React.FC<Props> = ({
   onToggleProject,
   onReorderProjects,
   onOpenNewSessionScreen,
+  onOpenHome,
+  homeActive,
   onNewSession,
   onDeleteSession,
   onRenameSession,
@@ -378,21 +384,12 @@ const SidebarInner: React.FC<Props> = ({
     if (targetGroup !== sourceGroup) moveProjectToGroup(sourceId, targetGroup);
   };
 
-  const pmSessionIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const s of sessions) {
-      if (s.isProjectManager) ids.add(s.id);
-    }
-    return ids;
-  }, [sessions]);
-
   const childrenByParent = useMemo(() => {
     const map = new Map<string, Session[]>();
     for (const s of sessions) {
-      // Subagents (originToolUseId) render inline in the parent chat; archived & PM sessions are hidden
-      if (s.originToolUseId || (s as { archived?: boolean }).archived || s.isProjectManager) continue;
-      // Sub-sessions started by a hidden PM session appear as top-level rows under their project
-      if (s.parentId && !pmSessionIds.has(s.parentId)) {
+      // Subagents (originToolUseId) render inline in the parent chat; archived sessions are hidden
+      if (s.originToolUseId || (s as { archived?: boolean }).archived) continue;
+      if (s.parentId) {
         const list = map.get(s.parentId) || [];
         list.push(s);
         map.set(s.parentId, list);
@@ -403,7 +400,7 @@ const SidebarInner: React.FC<Props> = ({
       list.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
     }
     return map;
-  }, [sessions, pmSessionIds]);
+  }, [sessions]);
 
   const lowerQuery = query.trim().toLowerCase();
 
@@ -425,15 +422,15 @@ const SidebarInner: React.FC<Props> = ({
     for (const [parentId, list] of childrenByParent) kidsMap.set(parentId, list.filter(matches));
     const roots = new Map<string, Session[]>();
     for (const s of sessions) {
-      if (s.originToolUseId || (s as { archived?: boolean }).archived || s.isProjectManager) continue;
-      if ((s.parentId && !pmSessionIds.has(s.parentId)) || !matches(s)) continue;
+      if (s.originToolUseId || (s as { archived?: boolean }).archived) continue;
+      if (s.parentId || !matches(s)) continue;
       const list = roots.get(s.projectId);
       if (list) list.push(s);
       else roots.set(s.projectId, [s]);
     }
     for (const list of roots.values()) list.sort((a, b) => sessionOrderKey(b) - sessionOrderKey(a));
     return { filteredKidsByParent: kidsMap, rootsByProject: roots };
-  }, [sessions, childrenByParent, lowerQuery, pmSessionIds]);
+  }, [sessions, childrenByParent, lowerQuery]);
 
   // Row handlers stay identical across renders so memoised rows can skip
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
@@ -724,6 +721,8 @@ const SidebarInner: React.FC<Props> = ({
           onSelectSession={onSelectSession}
           onOpenSplitSession={onOpenSplitSession}
           onOpenNewSessionScreen={onOpenNewSessionScreen}
+          onOpenHome={onOpenHome}
+          homeActive={homeActive}
           onNewSession={onNewSession}
           onDeleteSession={onDeleteSession}
           onRenameSession={onRenameSession}
@@ -743,7 +742,7 @@ const SidebarInner: React.FC<Props> = ({
             type="button"
             onClick={onOpenNewSessionScreen}
             className={`flex-1 flex items-center gap-2 px-2.5 py-1.5 rounded-md text-[14px] transition-colors ${
-              activeSessionId === null
+              activeSessionId === null && !homeActive
                 ? 'bg-white/[0.11] text-white font-medium'
                 : 'text-slate-200 hover:bg-white/[0.07]'
             }`}
@@ -751,6 +750,19 @@ const SidebarInner: React.FC<Props> = ({
             <Plus className="w-4 h-4 text-slate-300" />
             <span>New</span>
           </button>
+          {onOpenHome && (
+            <button
+              type="button"
+              onClick={onOpenHome}
+              title="Home: roadmap dashboard (Ctrl+Shift+M)"
+              aria-label="Home"
+              className={`p-1.5 rounded-md transition-colors ${
+                homeActive ? 'bg-white/[0.11] text-white' : 'text-slate-400 hover:bg-white/[0.07] hover:text-white'
+              }`}
+            >
+              <House className="w-4 h-4" />
+            </button>
+          )}
           {onSetSidebarMode && (
             <button
               type="button"
