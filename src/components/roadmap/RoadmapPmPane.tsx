@@ -404,7 +404,7 @@ export function RoadmapPmPane({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-2 text-xs">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 pt-2 text-xs">
         <label className="flex cursor-pointer items-center gap-1.5 text-muted-foreground">
           <input
             type="checkbox"
@@ -504,7 +504,7 @@ export function RoadmapPmPane({
 
       {/* Embedded Chud Code chat (ChatCanvas) or Start Card */}
       {threadExists && storedRef !== null ? (
-        <div className="roadmap-pm-chat flex min-h-0 flex-1 flex-col">
+        <div className="roadmap-pm-chat flex min-h-0 flex-1 flex-col overflow-hidden">
           {host.renderSessionChat(storedRef.threadId, { promptInsert, onPromptChange })}
         </div>
       ) : (
