@@ -2972,7 +2972,7 @@ const ChatCanvasInner: React.FC<Props> = ({
   return (
     <main
       onMouseDown={() => onFocusPane?.()}
-      className={`relative flex-1 min-w-0 h-full flex flex-col overflow-hidden ${backdropClass} ${
+      className={`relative flex-1 min-w-0 h-full flex flex-col overflow-hidden ${hideTopBar ? '' : backdropClass} ${
         isSplitPane
           ? isFocusedPane
             ? 'ring-1 ring-inset ring-white/[0.14]'
@@ -3022,7 +3022,8 @@ const ChatCanvasInner: React.FC<Props> = ({
         </div>
       )}
       {/* Static Backdrop + Pre-Blurred Feathered Frosted-Glass Column (zero live backdrop-filter readback) */}
-      <ThemeBackdrop settings={settings} wallpaperDataUrl={wallpaperDataUrl} />
+      {/* The Home PM pane (hideTopBar) already sits on Home's backdrop; a second one here drew a sharp darker band. */}
+      {!hideTopBar && <ThemeBackdrop settings={settings} wallpaperDataUrl={wallpaperDataUrl} />}
 
       {/* Takumi's Panda AE86 Inertia Drift Overlay */}
       <KanseiDoriftoOverlay triggerId={driftCount} />
