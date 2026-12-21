@@ -2061,6 +2061,33 @@ const ChatCanvasInner: React.FC<Props> = ({
   const sessionIdForRename = session?.id;
   useEffect(() => setRenamingTitle(false), [sessionIdForRename]);
   const [sendingError, setSendingError] = useState<string | null>(null);
+  const [setupNotice, setSetupNotice] = useState<{
+    provider: ProviderId;
+    text: string;
+    isError?: boolean;
+  } | null>(null);
+  const handleInstallProvider = useCallback(async (provider: ProviderId) => {
+    setSetupNotice(null);
+    try {
+      const res = await window.commandDeck.openProviderSetup(provider, 'install');
+      if (!res.ok) {
+        setSetupNotice({ provider, text: res.error || 'Could not launch setup.', isError: true });
+      } else {
+        setSetupNotice({
+          provider,
+          text: res.openedExternal
+            ? 'Opened download page. Switch back to Chud Code once installed.'
+            : 'Setup window opened — finish installing & signing in there, then switch back to Chud Code to auto-detect.',
+        });
+      }
+    } catch (err) {
+      setSetupNotice({
+        provider,
+        text: err instanceof Error ? err.message : String(err),
+        isError: true,
+      });
+    }
+  }, []);
   const [lightbox, setLightbox] = useState<{ src: string; caption?: string; filePath?: string } | null>(null);
   const [draftProvider, setDraftProvider] = useState<ProviderId>(defaultDraftConfig.provider);
   const [draftModel, setDraftModel] = useState<string>(defaultDraftConfig.model);
@@ -3247,6 +3274,50 @@ const ChatCanvasInner: React.FC<Props> = ({
                   </div>
                 </div>
 
+                {providerStatuses.length > 0 && providerStatuses.every((p) => !p.available) && (
+                  <div className="mt-3 p-3 rounded-xl bg-amber-500/10 border border-amber-400/25 text-[12px] text-amber-100 space-y-2">
+                    <div className="font-medium text-amber-200">
+                      Connect an AI provider to start chatting
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleInstallProvider('claude')}
+                        style={{ backgroundColor: 'var(--accent)' }}
+                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11.5px] font-semibold text-slate-950 hover:opacity-90 transition-opacity"
+                      >
+                        <Terminal className="w-3.5 h-3.5" />
+                        <span>Install Claude Code</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleInstallProvider('antigravity')}
+                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-white/[0.08] hover:bg-white/[0.15] border border-white/10 text-[11.5px] font-medium text-white transition-colors"
+                      >
+                        <Terminal className="w-3.5 h-3.5" />
+                        <span>Install Antigravity</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleInstallProvider('codex')}
+                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-white/[0.08] hover:bg-white/[0.15] border border-white/10 text-[11.5px] font-medium text-white transition-colors"
+                      >
+                        <Terminal className="w-3.5 h-3.5" />
+                        <span>Install Codex</span>
+                      </button>
+                    </div>
+                    {setupNotice && (
+                      <div
+                        className={`text-[11px] ${
+                          setupNotice.isError ? 'text-rose-200' : 'text-emerald-200'
+                        }`}
+                      >
+                        {setupNotice.text}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {sendingError && (
                   <div className="mt-3 p-2.5 rounded-lg bg-rose-500/15 border border-rose-500/30 text-[12px] text-rose-200">
                     {sendingError}
@@ -3297,13 +3368,43 @@ const ChatCanvasInner: React.FC<Props> = ({
               {currentProviderStatus && !currentProviderStatus.available && (
                 <div className="mb-4 p-3 rounded-lg bg-amber-500/10 border border-amber-400/30 text-[12px] text-amber-200 flex items-start gap-2.5">
                   <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
-                  <div className="space-y-1">
-                    <div className="font-medium">
-                      {currentProviderStatus.label} CLI isn&apos;t installed on your PC yet.
+                  <div className="space-y-1.5 flex-1 min-w-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium">
+                        {currentProviderStatus.label} CLI isn&apos;t connected on your PC yet.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleInstallProvider(currentProviderStatus.provider)}
+                        style={{ backgroundColor: 'var(--accent)' }}
+                        className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] font-semibold text-slate-950 hover:opacity-90 transition-opacity shrink-0"
+                      >
+                        {currentProviderStatus.provider === 'ollama' ? (
+                          <ExternalLink className="w-3 h-3" />
+                        ) : (
+                          <Terminal className="w-3 h-3" />
+                        )}
+                        <span>
+                          {currentProviderStatus.provider === 'ollama'
+                            ? 'Download Ollama'
+                            : 'Install & Connect'}
+                        </span>
+                      </button>
                     </div>
-                    <div className="font-mono text-[11px] bg-black/35 px-2 py-1 rounded text-amber-100 select-all">
-                      {currentProviderStatus.installHint}
-                    </div>
+                    {setupNotice?.provider === currentProviderStatus.provider ? (
+                      <div
+                        className={`text-[11px] ${
+                          setupNotice.isError ? 'text-rose-200' : 'text-emerald-200'
+                        }`}
+                      >
+                        {setupNotice.text}
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-amber-100/80">
+                        Chud Code will auto-detect it when you switch back. Manual command:{' '}
+                        <span className="font-mono select-all">{currentProviderStatus.installHint}</span>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}

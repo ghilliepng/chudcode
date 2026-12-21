@@ -790,6 +790,37 @@ export default function App() {
     };
   }, [usageSummary]);
 
+  const lastProviderScanRef = useRef<number>(0);
+
+  // Auto-detect newly installed or signed-in CLIs whenever the user switches back to Chud Code.
+  useEffect(() => {
+    const onFocusCheckClis = () => {
+      if (document.visibilityState === 'hidden') return;
+      const statuses = providerStatusesRef.current;
+      const anyMissing = statuses.length === 0 || statuses.some((p) => !p.available);
+      const now = Date.now();
+      if (!anyMissing || now - lastProviderScanRef.current < 15_000) return;
+      lastProviderScanRef.current = now;
+      const ollamaMissing = statuses.some((p) => p.provider === 'ollama' && !p.available);
+      void window.commandDeck
+        .getProviderStatuses(true)
+        .then((next) => setProviderStatuses(next))
+        .catch(() => {});
+      if (ollamaMissing) {
+        void window.commandDeck
+          .getOllamaModels()
+          .then((om) => setOllamaModels(om))
+          .catch(() => {});
+      }
+    };
+    window.addEventListener('focus', onFocusCheckClis);
+    document.addEventListener('visibilitychange', onFocusCheckClis);
+    return () => {
+      window.removeEventListener('focus', onFocusCheckClis);
+      document.removeEventListener('visibilitychange', onFocusCheckClis);
+    };
+  }, []);
+
   const primarySession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) || null,
     [sessions, activeSessionId]
@@ -2449,7 +2480,7 @@ export default function App() {
             onPickWallpaper={handlePickWallpaper}
             onRefreshProviders={async () => {
               const [st, om] = await Promise.all([
-                window.commandDeck.getProviderStatuses(),
+                window.commandDeck.getProviderStatuses(true),
                 window.commandDeck.getOllamaModels(),
               ]);
               setProviderStatuses(st);

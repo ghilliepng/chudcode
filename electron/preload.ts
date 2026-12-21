@@ -6,6 +6,8 @@ import type {
   ConfirmationDecision,
   CreateSessionRequest,
   HandoffRequest,
+  ProviderId,
+  ProviderSetupAction,
   SendMessageRequest,
   SessionConfigPatch,
   SessionTriagePatch,
@@ -14,7 +16,9 @@ import type {
 
 const api: CommandDeckAPI = {
   getInitialState: () => ipcRenderer.invoke('state:get'),
-  getProviderStatuses: () => ipcRenderer.invoke('providers:status'),
+  getProviderStatuses: (force?: boolean) => ipcRenderer.invoke('providers:status', force === true),
+  openProviderSetup: (provider: ProviderId, action: ProviderSetupAction) =>
+    ipcRenderer.invoke('providers:open-setup', provider, action),
   getOllamaModels: () => ipcRenderer.invoke('providers:ollama-models'),
   getConnectors: (projectPath?: string) => ipcRenderer.invoke('connectors:list', projectPath),
   getGitInfo: (projectPath: string) => ipcRenderer.invoke('git:info', projectPath),

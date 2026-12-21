@@ -48,6 +48,11 @@ import {
 } from './gitService';
 import { resolveLocalPaths } from './localPathResolver';
 import { ThumbnailService } from './imageThumbs';
+import {
+  isValidProviderId,
+  isValidSetupAction,
+  openProviderSetup,
+} from './providerSetup';
 import { listClaudeMcpServers, sanitizeGeminiMcpShare } from './claudeMcpServers';
 import {
   discoverLocalConnectors,
@@ -1000,7 +1005,20 @@ function registerIpcHandlers(): void {
       settings: sanitizeSettingsForRenderer(snap.settings),
     };
   });
-  handle('providers:status', () => runner.getProviderStatuses());
+  handle('providers:status', (_e, force?: boolean) => runner.getProviderStatuses(force === true));
+  handle('providers:open-setup', async (_e, provider: unknown, action: unknown) => {
+    if (!isValidProviderId(provider) || !isValidSetupAction(action)) {
+      return { ok: false, error: 'Unsupported provider or action.' };
+    }
+    const customPath = store.getSettings().customCliPaths[provider];
+    const resolved =
+      action === 'login' && provider !== 'ollama'
+        ? await resolveProviderBinary(provider, customPath, false).catch(() => null)
+        : null;
+    return openProviderSetup(provider, action, resolved?.path, {
+      openExternal: (url) => shell.openExternal(url),
+    });
+  });
   handle('providers:ollama-models', () => runner.getOllamaModels());
   handle('connectors:list', (_e, projectPath?: string) =>
     discoverLocalConnectors(isKnownProjectPath(projectPath) ? projectPath : undefined)

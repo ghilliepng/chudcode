@@ -724,6 +724,8 @@ export interface AppStateSnapshot {
   settings: AppSettings;
 }
 
+export type ProviderSetupAction = 'install' | 'login';
+
 export interface ProviderStatus {
   provider: ProviderId;
   label: string;
@@ -1160,7 +1162,11 @@ export interface ClaudeMcpServerInfo {
 
 export interface CommandDeckAPI {
   getInitialState: () => Promise<AppStateSnapshot>;
-  getProviderStatuses: () => Promise<ProviderStatus[]>;
+  getProviderStatuses: (force?: boolean) => Promise<ProviderStatus[]>;
+  openProviderSetup: (
+    provider: ProviderId,
+    action: ProviderSetupAction
+  ) => Promise<{ ok: boolean; error?: string; openedExternal?: boolean }>;
   getOllamaModels: () => Promise<string[]>;
   getConnectors: (projectPath?: string) => Promise<ConnectorInfo[]>;
   getGitInfo: (projectPath: string) => Promise<GitInfo>;

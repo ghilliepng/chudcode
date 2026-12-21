@@ -90,7 +90,7 @@ import {
 const execFileAsync = promisify(execFile);
 
 const INSTALL_HINTS: Record<ProviderId, string> = {
-  claude: 'Install Claude Code CLI (claude.exe) and run `claude` once to sign in.',
+  claude: 'Install Claude Code CLI in PowerShell: irm https://claude.ai/install.ps1 | iex',
   antigravity: 'Install Antigravity CLI in PowerShell: irm https://antigravity.google/cli/install.ps1 | iex',
   gemini: 'Install Gemini CLI: npm install -g @google/gemini-cli && gemini',
   ollama: 'Ensure Ollama is running locally (http://127.0.0.1:11434) and Qwen Code CLI (`qwen`) is installed.',
@@ -116,6 +116,7 @@ function candidatePaths(provider: ProviderId, customPath?: string): string[] {
   if (provider === 'claude') {
     list.push(
       path.join(home, '.local', 'bin', 'claude.exe'),
+      path.join(home, '.claude', 'local', 'claude.exe'),
       path.join(appData, 'npm', 'claude.cmd'),
       'claude.exe',
       'claude'

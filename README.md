@@ -8,14 +8,10 @@ Windows desktop control center for **Claude Code**, **Antigravity CLI (Gemini 4 
 - Projects, threads, sub-sessions, and usage ledgers are stored in `%APPDATA%\ChudCode\state.json`.
 
 ## Quick Start
-1. Run `npm start` in this folder (or run `npm run build:exe` and launch `release/Chud Code/Chud Code.exe`).
-2. Click **Add Project Folder** and pick your repository.
-3. To use **Gemini 4 Neon** in ChudCode alongside Claude Code, install the official Antigravity CLI in PowerShell:
-   ```powershell
-   irm https://antigravity.google/cli/install.ps1 | iex
-   ```
-   Then run `agy` once to sign in with your Google AI membership, and click **Re-scan CLIs** in ChudCode Settings.
-4. Click **Budgets → Import Local Claude Usage History** to pull in your existing `~/.claude/projects/` token and cost history.
+1. Launch **Chud Code.exe** (or run `npm start` if building from source).
+2. Chud Code automatically detects installed CLIs (**Claude Code**, **Antigravity / Gemini**, **Codex**, and **Local Qwen**) and reads your existing local usage history on launch — no manual import needed.
+3. If a CLI isn't installed or signed in yet, click **Install & Connect** or **Sign in** right inside Chud Code (**Settings → CLIs** or the prompt shown in chat). Chud Code auto-detects it as soon as you switch back.
+4. Click **Add Project Folder** (or **Import Claude Code sessions** on the home screen) to start working.
 
 ## License
 GNU General Public License v3.0 or later — see [LICENSE](LICENSE).

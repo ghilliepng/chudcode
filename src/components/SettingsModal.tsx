@@ -158,6 +158,51 @@ export const SettingsModal: React.FC<Props> = ({
   const [connectErr, setConnectErr] = useState<string | null>(null);
   const [connectChallengeToken, setConnectChallengeToken] = useState<string | null>(null);
   const [connectLogin2faCode, setConnectLogin2faCode] = useState('');
+  const [cliSetupBusy, setCliSetupBusy] = useState<string | null>(null);
+  const [cliSetupNote, setCliSetupNote] = useState<{
+    provider: ProviderStatus['provider'];
+    text: string;
+    isError?: boolean;
+  } | null>(null);
+
+  const handleOpenProviderSetup = async (
+    provider: ProviderStatus['provider'],
+    action: 'install' | 'login'
+  ) => {
+    setCliSetupBusy(`${provider}:${action}`);
+    setCliSetupNote(null);
+    try {
+      const res = await window.commandDeck.openProviderSetup(provider, action);
+      if (!res.ok) {
+        setCliSetupNote({
+          provider,
+          text: res.error || 'Could not launch setup.',
+          isError: true,
+        });
+      } else if (res.openedExternal) {
+        setCliSetupNote({
+          provider,
+          text: 'Opened download page in your browser. Switch back to Chud Code once installed.',
+        });
+      } else {
+        setCliSetupNote({
+          provider,
+          text:
+            action === 'install'
+              ? 'Setup window opened — finish installing & signing in there, then switch back to Chud Code and it will auto-detect.'
+              : 'Sign-in window opened — finish signing in there, then switch back to Chud Code.',
+        });
+      }
+    } catch (err) {
+      setCliSetupNote({
+        provider,
+        text: err instanceof Error ? err.message : String(err),
+        isError: true,
+      });
+    } finally {
+      setCliSetupBusy(null);
+    }
+  };
   const [twoFaSetup, setTwoFaSetup] = useState<{
     secret: string;
     otpauthUri: string;
@@ -872,43 +917,98 @@ export const SettingsModal: React.FC<Props> = ({
                 </label>
               </div>
 
-              <div className="flex justify-end">
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-[11.5px] text-slate-400">
+                  Installed CLIs and local usage history are detected automatically on launch and when you return to this window.
+                </p>
                 <button
                   type="button"
                   onClick={() => void onRefreshProviders()}
-                  className="px-3 py-1.5 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-[12px] text-white"
+                  className="px-3 py-1.5 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-[12px] text-white shrink-0"
                 >
                   Re-scan CLIs
                 </button>
               </div>
 
-              {providerStatuses.map((p) => (
+              {providerStatuses.map((p) => {
+                const isOllama = p.provider === 'ollama';
+                const installBusy = cliSetupBusy === `${p.provider}:install`;
+                const loginBusy = cliSetupBusy === `${p.provider}:login`;
+                const note = cliSetupNote?.provider === p.provider ? cliSetupNote : null;
+                return (
                 <div
                   key={p.provider}
                   className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2"
                 >
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
                       <span
-                        className={`w-2 h-2 rounded-full ${
+                        className={`w-2 h-2 rounded-full shrink-0 ${
                           p.available ? 'bg-emerald-400' : 'bg-rose-400'
                         }`}
                       />
-                      <span className="font-semibold text-white">{p.label}</span>
+                      <span className="font-semibold text-white truncate">{p.label}</span>
                       {p.version && (
-                        <span className="text-[11px] font-mono text-slate-400">{p.version}</span>
+                        <span className="text-[11px] font-mono text-slate-400 truncate">{p.version}</span>
                       )}
                     </div>
-                    <span className="text-[11px] text-slate-400">
-                      {p.available ? 'Detected' : 'Not found'}
-                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {!p.available ? (
+                        <button
+                          type="button"
+                          disabled={installBusy}
+                          onClick={() => void handleOpenProviderSetup(p.provider, 'install')}
+                          style={{ backgroundColor: 'var(--accent)' }}
+                          className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] font-semibold text-slate-950 hover:opacity-90 disabled:opacity-60 transition-opacity"
+                        >
+                          {isOllama ? (
+                            <ExternalLink className="w-3 h-3" />
+                          ) : (
+                            <Terminal className="w-3 h-3" />
+                          )}
+                          <span>
+                            {installBusy
+                              ? 'Opening…'
+                              : isOllama
+                                ? 'Download Ollama'
+                                : 'Install & Connect'}
+                          </span>
+                        </button>
+                      ) : !isOllama ? (
+                        <button
+                          type="button"
+                          disabled={loginBusy}
+                          onClick={() => void handleOpenProviderSetup(p.provider, 'login')}
+                          className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/[0.07] hover:bg-white/[0.13] border border-white/10 text-[11.5px] text-slate-200 disabled:opacity-60 transition-colors"
+                        >
+                          <Terminal className="w-3 h-3" />
+                          <span>{loginBusy ? 'Opening…' : 'Sign in'}</span>
+                        </button>
+                      ) : null}
+                      <span className="text-[11px] text-slate-400">
+                        {p.available ? 'Detected' : 'Not found'}
+                      </span>
+                    </div>
                   </div>
 
                   {p.path ? (
                     <div className="text-[11px] font-mono text-slate-400">{p.path}</div>
                   ) : (
-                    <div className="text-[11px] font-mono bg-black/35 px-2.5 py-1.5 rounded text-amber-200 select-all">
-                      {p.installHint}
+                    <div className="text-[11px] text-slate-400">
+                      Manual command:{' '}
+                      <span className="font-mono text-slate-300 select-all">{p.installHint}</span>
+                    </div>
+                  )}
+
+                  {note && (
+                    <div
+                      className={`text-[11.5px] px-2.5 py-1.5 rounded-md border ${
+                        note.isError
+                          ? 'bg-rose-500/15 border-rose-500/30 text-rose-200'
+                          : 'bg-emerald-500/10 border-emerald-400/25 text-emerald-100'
+                      }`}
+                    >
+                      {note.text}
                     </div>
                   )}
 
@@ -995,7 +1095,8 @@ export const SettingsModal: React.FC<Props> = ({
                     </label>
                   )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
