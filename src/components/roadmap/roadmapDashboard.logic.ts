@@ -34,13 +34,23 @@ export const PORTFOLIO_PM_SCOPE = "portfolio";
 export type RoadmapTaskStatus = "todo" | "in-progress" | "done";
 export type RoadmapModelKey = "astra" | "gemini" | "claude-fable" | "claude-opus" | "claude-sonnet";
 export type RoadmapVerifierKey = RoadmapModelKey | typeof NO_VERIFIER;
-export type RoadmapEffortLevel = "low" | "medium" | "high" | "xhigh";
+export type RoadmapEffortLevel =
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "ultra"
+  | "persistent";
 
 export const ROADMAP_EFFORT_ORDER: readonly RoadmapEffortLevel[] = [
   "low",
   "medium",
   "high",
   "xhigh",
+  "max",
+  "ultra",
+  "persistent",
 ];
 
 export const ROADMAP_EFFORT_LABELS: Readonly<Record<RoadmapEffortLevel, string>> = {
@@ -48,7 +58,30 @@ export const ROADMAP_EFFORT_LABELS: Readonly<Record<RoadmapEffortLevel, string>>
   medium: msg("Med"),
   high: msg("High"),
   xhigh: msg("XHigh"),
+  max: msg("Max"),
+  ultra: msg("Ultra"),
+  persistent: msg("Persistent"),
 };
+
+const ASTRA_EFFORT_LEVELS: readonly RoadmapEffortLevel[] = [
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "persistent",
+];
+
+const GEMINI_EFFORT_LEVELS: readonly RoadmapEffortLevel[] = ["low", "medium", "high", "xhigh"];
+
+const CLAUDE_EFFORT_LEVELS: readonly RoadmapEffortLevel[] = [
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
 
 export interface RoadmapModelSpec {
   readonly key: RoadmapModelKey;
@@ -61,6 +94,7 @@ export interface RoadmapModelSpec {
   readonly color: string;
   readonly effortOptionId: string;
   readonly defaultEffort: RoadmapEffortLevel;
+  readonly effortLevels: readonly RoadmapEffortLevel[];
 }
 
 export const ROADMAP_MODELS: Readonly<Record<RoadmapModelKey, RoadmapModelSpec>> = {
@@ -73,6 +107,7 @@ export const ROADMAP_MODELS: Readonly<Record<RoadmapModelKey, RoadmapModelSpec>>
     driverKind: PROVIDER_PRESENTATION.codex.driverKind,
     color: PROVIDER_PRESENTATION.codex.color,
     defaultEffort: "high",
+    effortLevels: ASTRA_EFFORT_LEVELS,
   },
   gemini: {
     key: "gemini",
@@ -83,6 +118,7 @@ export const ROADMAP_MODELS: Readonly<Record<RoadmapModelKey, RoadmapModelSpec>>
     driverKind: PROVIDER_PRESENTATION.antigravity.driverKind,
     color: PROVIDER_PRESENTATION.antigravity.color,
     defaultEffort: "medium",
+    effortLevels: GEMINI_EFFORT_LEVELS,
   },
   "claude-fable": {
     key: "claude-fable",
@@ -93,6 +129,7 @@ export const ROADMAP_MODELS: Readonly<Record<RoadmapModelKey, RoadmapModelSpec>>
     driverKind: PROVIDER_PRESENTATION.claude.driverKind,
     color: PROVIDER_PRESENTATION.claude.color,
     defaultEffort: "high",
+    effortLevels: CLAUDE_EFFORT_LEVELS,
   },
   "claude-opus": {
     key: "claude-opus",
@@ -103,6 +140,7 @@ export const ROADMAP_MODELS: Readonly<Record<RoadmapModelKey, RoadmapModelSpec>>
     driverKind: PROVIDER_PRESENTATION.claude.driverKind,
     color: PROVIDER_PRESENTATION.claude.color,
     defaultEffort: "high",
+    effortLevels: CLAUDE_EFFORT_LEVELS,
   },
   "claude-sonnet": {
     key: "claude-sonnet",
@@ -113,15 +151,39 @@ export const ROADMAP_MODELS: Readonly<Record<RoadmapModelKey, RoadmapModelSpec>>
     driverKind: PROVIDER_PRESENTATION.claude.driverKind,
     color: PROVIDER_PRESENTATION.claude.color,
     defaultEffort: "high",
+    effortLevels: CLAUDE_EFFORT_LEVELS,
   },
 };
+
+export function effortLevelsForModel(modelKey: RoadmapModelKey): readonly RoadmapEffortLevel[] {
+  return ROADMAP_MODELS[modelKey].effortLevels;
+}
+
+export function normalizeEffortForModel(
+  modelKey: RoadmapModelKey,
+  effort: RoadmapEffortLevel,
+): RoadmapEffortLevel {
+  const supported = ROADMAP_MODELS[modelKey].effortLevels;
+  if (supported.includes(effort)) return effort;
+  const targetRank = EFFORT_RANK[effort];
+  let best = supported[0] ?? ROADMAP_MODELS[modelKey].defaultEffort;
+  let bestDiff = Math.abs(EFFORT_RANK[best] - targetRank);
+  for (const candidate of supported) {
+    const diff = Math.abs(EFFORT_RANK[candidate] - targetRank);
+    if (diff < bestDiff) {
+      best = candidate;
+      bestDiff = diff;
+    }
+  }
+  return best;
+}
 
 export function modelOptionsForEffort(
   modelKey: RoadmapModelKey,
   effort: RoadmapEffortLevel,
 ): ReadonlyArray<{ readonly id: string; readonly value: string }> {
   const spec = ROADMAP_MODELS[modelKey];
-  return [{ id: spec.effortOptionId, value: effort }];
+  return [{ id: spec.effortOptionId, value: normalizeEffortForModel(modelKey, effort) }];
 }
 
 function suggestedEffortForQuota(quotaPercent: number): RoadmapEffortLevel {
@@ -295,8 +357,8 @@ function isRoadmapTaskStatus(value: unknown): value is RoadmapTaskStatus {
   return value === "todo" || value === "in-progress" || value === "done";
 }
 
-function isRoadmapEffortLevel(value: unknown): value is RoadmapEffortLevel {
-  return value === "low" || value === "medium" || value === "high" || value === "xhigh";
+export function isRoadmapEffortLevel(value: unknown): value is RoadmapEffortLevel {
+  return typeof value === "string" && ROADMAP_EFFORT_ORDER.includes(value as RoadmapEffortLevel);
 }
 
 function parseDecisions(raw: unknown): readonly DesignDecision[] | undefined {
@@ -392,6 +454,7 @@ export function parseRoadmapDocument(
                 ? Math.max(1, Math.min(50, Math.round(t.estimatedQuotaPercent)))
                 : 8;
             const decisions = parseDecisions(t.decisions);
+            const model: RoadmapModelKey = isRoadmapModelKey(t.model) ? t.model : "astra";
             tasks.push({
               ...t,
               ...(typeof t.prompt === "string"
@@ -406,8 +469,10 @@ export function parseRoadmapDocument(
               summary: typeof t.summary === "string" ? t.summary.trim() : "",
               acceptance: stringList(t.acceptance),
               ownedPaths: stringList(t.ownedPaths),
-              model: isRoadmapModelKey(t.model) ? t.model : "astra",
-              effort: isRoadmapEffortLevel(t.effort) ? t.effort : suggestedEffortForQuota(quota),
+              model,
+              effort: isRoadmapEffortLevel(t.effort)
+                ? normalizeEffortForModel(model, t.effort)
+                : suggestedEffortForQuota(quota),
               resourceProfile: isResourceProfile(t.resourceProfile)
                 ? t.resourceProfile
                 : inferResourceProfile({
@@ -633,10 +698,10 @@ export function buildPmRolePrompt(input: {
       : `You are the dedicated Project Manager & Audit Agent for ${input.projectName}.`,
     "",
     "Your responsibilities:",
-    "1. Maintain ROADMAP.json directly as the live source of truth (valid JSON matching version: 1, milestones[], tasks[] with id, title, summary, acceptance[], ownedPaths[], model in ['astra','gemini','claude-fable','claude-opus','claude-sonnet'], effort in ['low','medium','high','xhigh'], resourceProfile in ['light','medium','heavy'], verifier, estimatedQuotaPercent, priority offset from 0, phase in ['backlog','ready','approved','queued','running','done','deferred','rejected'], status in ['todo','in-progress','done']). Respect user triage decisions: NEVER re-propose tasks in phase 'rejected', leave 'deferred' tasks untouched unless asked, and never add startApproval yourself.",
+    "1. Maintain ROADMAP.json directly as the live source of truth (valid JSON matching version: 1, milestones[], tasks[] with id, title, summary, acceptance[], ownedPaths[], model in ['astra','gemini','claude-fable','claude-opus','claude-sonnet'], effort matching the chosen model — astra: ['low','medium','high','xhigh','max','ultra','persistent'], gemini: ['low','medium','high','xhigh'], claude-*: ['low','medium','high','xhigh','max'], resourceProfile in ['light','medium','heavy'], verifier, estimatedQuotaPercent, priority offset from 0, phase in ['backlog','ready','approved','queued','running','done','deferred','rejected'], status in ['todo','in-progress','done']). Respect user triage decisions: NEVER re-propose tasks in phase 'rejected', leave 'deferred' tasks untouched unless asked, and never add startApproval yourself.",
     "2. Keep PM memory externalized and lean: store standing decisions, rejected ideas, and current focus in ROADMAP.json's pmMemory[] array (max 12 concise bullets, overwrite rather than append) and record lastAuditedSha so fresh PM threads inherit full consistency without chat bloat.",
     "3. Keep audits incremental and read-lean: read ROADMAP.json first, run git log --stat <lastAuditedSha>..HEAD (or last 10 commits if unset) instead of scanning the entire repo, never paste full ROADMAP.json in replies (give a 3-5 line summary), and delegate heavy multi-file deep dives to a read-only subagent.",
-    "4. Suggest an appropriate effort level ('low', 'medium', 'high', or 'xhigh') and resourceProfile ('light' = non-intrusive code/UI/docs, 'medium' = compile/test/smoke, 'heavy' = full release build/GPU/soak/packaging) for every task.",
+    "4. Suggest an appropriate model-supported effort level (astra: 'low'|'medium'|'high'|'xhigh'|'max'|'ultra'|'persistent'; gemini: 'low'|'medium'|'high'|'xhigh'; claude: 'low'|'medium'|'high'|'xhigh'|'max') and resourceProfile ('light' = non-intrusive code/UI/docs, 'medium' = compile/test/smoke, 'heavy' = full release build/GPU/soak/packaging) for every task.",
     "5. Respect the PC Resource Budget & Schedule below: NEVER launch heavy or medium tasks during 'light-only' windows or when CPU/GPU/RAM budget would overflow, and NEVER launch any tasks during 'exclusive' windows.",
     "6. Route tasks using the available Burndown pacing snapshot: prefer models with positive surplus vs. target. Set verifier to a different-provider model when multiple providers are configured, or a same-provider model / 'none' when running on a single subscription.",
     "7. Queue proposed tasks via phase queued and status todo. Include dependsOn, conflicts, locks, category, source ('playtest' | 'discussion' | 'pm' | 'manual') and priority. Include ownedPaths when you want tasks to run safely in parallel (tasks without ownedPaths run sequentially). Whenever a task involves a genuine product, UX, architecture, or visual design choice, attach a decisions[] array of { id, question, context?, options?: string[], recommendation? } so the owner keeps control before workers start. Preserve existing approvals, linkedThreadId, evidence, phases and history. Never create startApproval, initiate start_session or mark work done based on a completed turn. The dashboard controls approval and dispatch.",
@@ -846,6 +911,9 @@ const EFFORT_RANK: Readonly<Record<RoadmapEffortLevel, number>> = {
   medium: 2,
   high: 3,
   xhigh: 4,
+  max: 5,
+  ultra: 6,
+  persistent: 7,
 };
 
 const LOAD_RANK: Readonly<Record<ResourceProfile, number>> = {
@@ -1068,6 +1136,7 @@ export function withTaskSettings(
   availableModels?: readonly RoadmapModelKey[],
 ): RoadmapTask {
   const next = { ...t, ...patch };
+  next.effort = normalizeEffortForModel(next.model, next.effort);
   if (!next.prompt?.trim() || next.prompt.trim() === (t.summary || t.title)) delete next.prompt;
   else next.prompt = next.prompt.trim();
   if (patch.acceptance !== undefined) {

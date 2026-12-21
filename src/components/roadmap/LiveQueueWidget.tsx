@@ -43,14 +43,16 @@ import {
 import {
   PRIORITY_LEVELS,
   ROADMAP_EFFORT_LABELS,
-  ROADMAP_EFFORT_ORDER,
   ROADMAP_MODELS,
   ROADMAP_MODEL_ORDER,
   autoStartIssue,
+  effortLevelsForModel,
   formatPriority,
   isModelAbovePaceTarget,
+  isRoadmapEffortLevel,
   isRoadmapModelKey,
   isRoadmapVerifierKey,
+  normalizeEffortForModel,
   orderQueueEntries,
   reorderQueueList,
   type ProjectRoadmapDocument,
@@ -676,7 +678,12 @@ function ExpandedQueueCard({
             value={task.model}
             onValueChange={(value) => {
               if (isRoadmapModelKey(value) && value !== task.model) {
-                void onUpdateSettings({ model: value });
+                const nextEffort = normalizeEffortForModel(value, task.effort);
+                void onUpdateSettings(
+                  nextEffort === task.effort
+                    ? { model: value }
+                    : { model: value, effort: nextEffort },
+                );
               }
             }}
           >
@@ -700,7 +707,7 @@ function ExpandedQueueCard({
             disabled={pending}
             value={task.effort}
             onValueChange={(value) => {
-              if (value === "low" || value === "medium" || value === "high" || value === "xhigh") {
+              if (isRoadmapEffortLevel(value)) {
                 void onUpdateSettings({ effort: value });
               }
             }}
@@ -717,7 +724,7 @@ function ExpandedQueueCard({
               </SelectValue>
             </SelectTrigger>
             <SelectPopup align="start" alignItemWithTrigger={false}>
-              {ROADMAP_EFFORT_ORDER.map((k) => (
+              {effortLevelsForModel(task.model).map((k) => (
                 <SelectItem key={k} value={k}>
                   {m(ROADMAP_EFFORT_LABELS[k])}
                 </SelectItem>

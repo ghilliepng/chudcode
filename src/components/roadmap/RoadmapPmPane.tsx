@@ -31,12 +31,14 @@ import type {
 import {
   PORTFOLIO_PM_SCOPE,
   ROADMAP_EFFORT_LABELS,
-  ROADMAP_EFFORT_ORDER,
   ROADMAP_MODELS,
   ROADMAP_MODEL_ORDER,
   buildPmLiveTelemetryHeader,
   buildPmRolePrompt,
+  effortLevelsForModel,
+  isRoadmapEffortLevel,
   isRoadmapModelKey,
+  normalizeEffortForModel,
   quickActionInstruction,
   readPmEffortMap,
   readPmModelMap,
@@ -112,8 +114,10 @@ export function RoadmapPmPane({
   const pmModelOptions = modelPool.includes(selectedPmModel)
     ? modelPool
     : [selectedPmModel, ...modelPool];
-  const selectedPmEffort: RoadmapEffortLevel =
-    pmEfforts[scopeKey] ?? ROADMAP_MODELS[selectedPmModel].defaultEffort;
+  const selectedPmEffort: RoadmapEffortLevel = normalizeEffortForModel(
+    selectedPmModel,
+    pmEfforts[scopeKey] ?? ROADMAP_MODELS[selectedPmModel].defaultEffort,
+  );
   const hostProject = activeProject ?? allProjects[0] ?? null;
   const storedRef = pmThreads[scopeKey] ?? null;
 
@@ -146,7 +150,16 @@ export function RoadmapPmPane({
     const nextMap: Record<string, RoadmapModelKey> = { ...pmModels, [scopeKey]: nextModel };
     setPmModels(nextMap);
     savePmModelMap(nextMap);
-    syncComposerSelection(nextModel, selectedPmEffort);
+    const nextEffort = normalizeEffortForModel(nextModel, selectedPmEffort);
+    if (nextEffort !== selectedPmEffort) {
+      const nextEffortMap: Record<string, RoadmapEffortLevel> = {
+        ...pmEfforts,
+        [scopeKey]: nextEffort,
+      };
+      setPmEfforts(nextEffortMap);
+      savePmEffortMap(nextEffortMap);
+    }
+    syncComposerSelection(nextModel, nextEffort);
   };
 
   const setSelectedPmEffort = (nextEffort: RoadmapEffortLevel) => {
@@ -336,7 +349,7 @@ export function RoadmapPmPane({
           <Select
             value={selectedPmEffort}
             onValueChange={(value) => {
-              if (value === "low" || value === "medium" || value === "high" || value === "xhigh") {
+              if (isRoadmapEffortLevel(value)) {
                 setSelectedPmEffort(value);
               }
             }}
@@ -350,7 +363,7 @@ export function RoadmapPmPane({
               <SelectValue>{m(ROADMAP_EFFORT_LABELS[selectedPmEffort])}</SelectValue>
             </SelectTrigger>
             <SelectPopup align="end">
-              {ROADMAP_EFFORT_ORDER.map((level) => (
+              {effortLevelsForModel(selectedPmModel).map((level) => (
                 <SelectItem key={level} value={level}>
                   {m(ROADMAP_EFFORT_LABELS[level])}
                 </SelectItem>

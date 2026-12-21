@@ -55,7 +55,6 @@ import { PlaytestCapturePanel } from "./PlaytestCapturePanel";
 import { RoadmapBurndown } from "./RoadmapBurndown";
 import {
   ROADMAP_EFFORT_LABELS,
-  ROADMAP_EFFORT_ORDER,
   ROADMAP_MODELS,
   ROADMAP_MODEL_ORDER,
   TASK_SORT_OPTIONS,
@@ -66,13 +65,16 @@ import {
   buildTaskKickoffPrompt,
   countDocumentTasks,
   createEmptyRoadmapDocument,
+  effortLevelsForModel,
   findPaceSeriesForModel,
   formatPriority,
   inferTaskCategory,
   isModelAbovePaceTarget,
+  isRoadmapEffortLevel,
   isRoadmapModelKey,
   isRoadmapVerifierKey,
   nextTaskIdForDocument,
+  normalizeEffortForModel,
   orderQueueEntries,
   parseRoadmapDocument,
   quickActionInstruction,
@@ -1665,7 +1667,10 @@ export function RoadmapPage() {
                       <Select
                         value={effectiveDraftModel}
                         onValueChange={(value) => {
-                          if (isRoadmapModelKey(value)) setDraftModel(value);
+                          if (isRoadmapModelKey(value)) {
+                            setDraftModel(value);
+                            setDraftEffort((current) => normalizeEffortForModel(value, current));
+                          }
                         }}
                       >
                         <SelectTrigger
@@ -1720,14 +1725,9 @@ export function RoadmapPage() {
                         autoFocus
                       />
                       <Select
-                        value={draftEffort}
+                        value={normalizeEffortForModel(effectiveDraftModel, draftEffort)}
                         onValueChange={(value) => {
-                          if (
-                            value === "low" ||
-                            value === "medium" ||
-                            value === "high" ||
-                            value === "xhigh"
-                          ) {
+                          if (isRoadmapEffortLevel(value)) {
                             setDraftEffort(value);
                           }
                         }}
@@ -1738,11 +1738,11 @@ export function RoadmapPage() {
                           variant="default"
                         >
                           <SelectValue>
-                            {gt`Effort: ${{ level: m(ROADMAP_EFFORT_LABELS[draftEffort]) }}`}
+                            {gt`Effort: ${{ level: m(ROADMAP_EFFORT_LABELS[normalizeEffortForModel(effectiveDraftModel, draftEffort)]) }}`}
                           </SelectValue>
                         </SelectTrigger>
                         <SelectPopup align="start" alignItemWithTrigger={false}>
-                          {ROADMAP_EFFORT_ORDER.map((level) => (
+                          {effortLevelsForModel(effectiveDraftModel).map((level) => (
                             <SelectItem key={level} value={level}>
                               {m(ROADMAP_EFFORT_LABELS[level])}
                             </SelectItem>

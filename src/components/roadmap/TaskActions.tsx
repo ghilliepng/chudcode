@@ -17,13 +17,15 @@ import { ProviderInstanceIcon } from "./ui";
 import {
   PRIORITY_LEVELS,
   autoStartIssue,
+  effortLevelsForModel,
   scheduled,
   ROADMAP_MODELS,
   ROADMAP_MODEL_ORDER,
   ROADMAP_EFFORT_LABELS,
-  ROADMAP_EFFORT_ORDER,
+  isRoadmapEffortLevel,
   isRoadmapModelKey,
   isRoadmapVerifierKey,
+  normalizeEffortForModel,
   type RoadmapModelKey,
   type RoadmapTask,
   type TriageDecision,
@@ -133,7 +135,12 @@ export function TaskActions({
             disabled={!editable || pending}
             value={t.model}
             onValueChange={(value) => {
-              if (isRoadmapModelKey(value) && value !== t.model) update({ model: value });
+              if (isRoadmapModelKey(value) && value !== t.model) {
+                const nextEffort = normalizeEffortForModel(value, t.effort);
+                update(
+                  nextEffort === t.effort ? { model: value } : { model: value, effort: nextEffort },
+                );
+              }
             }}
           >
             <SelectTrigger
@@ -155,8 +162,7 @@ export function TaskActions({
             disabled={!editable || pending}
             value={t.effort}
             onValueChange={(value) => {
-              if (value === "low" || value === "medium" || value === "high" || value === "xhigh")
-                update({ effort: value });
+              if (isRoadmapEffortLevel(value)) update({ effort: value });
             }}
           >
             <SelectTrigger
@@ -171,7 +177,7 @@ export function TaskActions({
               </SelectValue>
             </SelectTrigger>
             <SelectPopup align="start" alignItemWithTrigger={false}>
-              {ROADMAP_EFFORT_ORDER.map((k) => (
+              {effortLevelsForModel(t.model).map((k) => (
                 <SelectItem value={k} key={k}>
                   {m(ROADMAP_EFFORT_LABELS[k])}
                 </SelectItem>
