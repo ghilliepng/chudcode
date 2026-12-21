@@ -1192,7 +1192,7 @@ export function UsageBurndownSection({
         <h2 className="text-sm font-medium text-foreground">
           <T>Weekly Pace, 5h Limits &amp; Custom Curves</T>
         </h2>
-        <div className="overflow-x-auto rounded-xl border border-border bg-background/60 backdrop-blur-md">
+        <div className="overflow-x-auto rounded-xl border border-border bg-card/30">
           <table className="w-full border-collapse text-xs">
             <thead>
               <tr className="border-b border-border text-left text-3xs text-muted-foreground uppercase">
