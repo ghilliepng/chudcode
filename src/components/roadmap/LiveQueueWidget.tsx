@@ -514,15 +514,15 @@ function ExpandedQueueCard({
       onDrop={onDrop}
       onDragEnd={onDragEnd}
       className={cn(
-        "rounded-xl border bg-background/80 p-3 transition-all",
+        "rounded-xl border rm-glass p-3 transition-all",
         dragging && "opacity-45",
         dragOver && "border-primary ring-2 ring-inset ring-primary/35",
         !dragOver &&
           (isNextUp
-            ? "border-primary/45 bg-primary/[0.03]"
+            ? "border-primary/45"
             : kind === "active"
               ? "border-border"
-              : "border-border/75 bg-card/30"),
+              : "border-border/75"),
       )}
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -1192,8 +1192,8 @@ export function LiveQueueWidget({
         className={cn(
           "flex min-w-0 flex-col justify-between gap-2 rounded-xl border p-3 transition-colors",
           queuePrefs.paused
-            ? "border-warning/40 bg-warning-surface/40"
-            : "border-border bg-card/35",
+            ? "border-warning/40 rm-glass"
+            : "border-border rm-glass",
         )}
       >
         {/* Header */}
@@ -1497,8 +1497,8 @@ export function LiveQueueWidget({
       className={cn(
         "space-y-3 rounded-xl border p-3.5 shadow-xs",
         queuePrefs.paused
-          ? "border-warning/40 bg-warning-surface/35"
-          : "border-foreground/20 bg-card/45",
+          ? "border-warning/40 rm-glass"
+          : "border-foreground/20 rm-glass",
       )}
     >
       {/* Expanded Header */}

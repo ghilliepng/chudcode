@@ -122,7 +122,7 @@ export function PlaytestCapturePanel({
     .filter(Boolean).length;
 
   return (
-    <section className="space-y-2.5 rounded-xl border border-foreground/20 bg-card/50 p-3.5 shadow-sm">
+    <section className="space-y-2.5 rounded-xl border border-foreground/20 rm-glass p-3.5 shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <NotebookPenIcon className="size-4 text-foreground" />

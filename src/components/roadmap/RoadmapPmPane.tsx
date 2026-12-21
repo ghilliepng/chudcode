@@ -289,7 +289,7 @@ export function RoadmapPmPane({
   const onPromptChange = useCallback((text: string) => setComposerText(text), []);
 
   return (
-    <aside className="flex min-h-0 w-full flex-col border-t border-border bg-card/20 lg:w-[400px] lg:shrink-0 lg:border-t-0 lg:border-l xl:w-[440px]">
+    <aside className="flex min-h-0 w-full flex-col border-t border-border rm-glass lg:w-[400px] lg:shrink-0 lg:border-t-0 lg:border-l xl:w-[440px]">
       {/* PM Pane Header */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
         <div className="flex min-w-0 items-center gap-2">
@@ -523,7 +523,7 @@ export function RoadmapPmPane({
               setInitialDraft("");
               void sendToPm(text);
             }}
-            className="space-y-2 rounded-xl border border-border bg-background/60 p-2.5"
+            className="space-y-2 rounded-xl border border-border rm-glass p-2.5"
           >
             <TextFieldDictationCover speech={initialSpeech} inset="flush">
               <textarea

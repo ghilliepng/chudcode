@@ -246,7 +246,7 @@ function MapTaskNode({
               ? "border-primary/45"
               : live
                 ? "border-info/45 bg-info/[0.04]"
-                : "border-border/85 hover:border-foreground/30 hover:bg-card/90"),
+                : "rm-glass border-border/85 hover:border-foreground/30 hover:brightness-110"),
         checked && "bg-muted/50",
         task.status === "done" && !live && !dimmed && "opacity-60",
       )}
@@ -853,7 +853,7 @@ function ProjectDependencyCanvas({
             return (
               <div
                 key={lane.id}
-                className="rounded-xl border border-border/80 bg-card/30"
+                className="rounded-xl border border-border/80 rm-glass"
                 style={{ borderTopWidth: "2px", borderTopColor: lane.accent }}
               >
                 {/* Lane Header */}
@@ -1161,7 +1161,7 @@ export function TaskDependencyMap({
 
   if (projectGraphs.length === 0) {
     return (
-      <div className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-border bg-card/20 py-14 text-center">
+      <div className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-border rm-glass py-14 text-center">
         <GitBranchIcon className="size-6 text-muted-foreground/60" />
         <div className="text-xs font-medium text-foreground">
           <T>No matching tasks</T>

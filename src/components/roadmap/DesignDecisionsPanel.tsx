@@ -55,7 +55,7 @@ function DecisionRow({
     <div
       className={cn(
         "space-y-2 rounded-lg border px-3 py-2.5 text-xs",
-        isAnswered ? "border-border/70 bg-background/40" : "border-amber-500/35 bg-amber-500/5",
+        isAnswered ? "border-border/70 rm-glass" : "border-amber-500/35 rm-glass",
       )}
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
