@@ -453,12 +453,12 @@ function MapTaskNode({
             ) : (
               <Button
                 size="xs"
-                variant={abovePace || !paceOnly ? "outline" : "ghost"}
-                disabled={saving || launching || !!issue || (paceOnly && hasLivePace && !abovePace)}
+                variant="outline"
+                disabled={saving || launching || !!issue}
                 title={
                   issue ??
                   (paceOnly && hasLivePace && !abovePace
-                    ? gt`Held by pace gate (${{ delta: `${modelDelta}%` }})`
+                    ? gt`Queue now. It starts once ${{ model: modelSpec.plainLabel }} is above its pace target (now ${{ delta: `${modelDelta}%` }})`
                     : gt`Auto-queue immediately`)
                 }
                 onClick={() => onDecideStart(true)}
