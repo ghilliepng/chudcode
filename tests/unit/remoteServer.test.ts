@@ -203,7 +203,7 @@ describe('CORS', () => {
   });
 
   test('echoes only trusted origins, never "*"', () => {
-    for (const o of ['http://127.0.0.1:5173', 'http://localhost', 'https://chud-connect.chud-connect.workers.dev']) {
+    for (const o of ['http://127.0.0.1:5173', 'http://localhost']) {
       assert.equal(allowed(o), o);
       assert.equal(headers(o).Vary, 'Origin');
     }
@@ -215,8 +215,9 @@ describe('CORS', () => {
       'null',
       'file://',
       'http://localhost.evil.example',
-      'http://chud-connect.chud-connect.workers.dev',
-      'https://other.chud-connect.workers.dev',
+      'https://other.example.workers.dev',
+      'http://connect.example.test',
+      'https://other.connect.example.test',
       'https://random.trycloudflare.com',
       'not a url',
     ]) {

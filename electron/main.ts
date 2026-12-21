@@ -54,6 +54,7 @@ import {
   openProviderSetup,
 } from './providerSetup';
 import { listClaudeMcpServers, sanitizeGeminiMcpShare } from './claudeMcpServers';
+import { isValidImportSource } from './providerImporter';
 import {
   discoverLocalConnectors,
   importClaudeChats,
@@ -1359,10 +1360,19 @@ function registerIpcHandlers(): void {
   handle('antigravity:save-usage', (_e, input: GeminiManualUsageInput) =>
     analytics.saveGeminiManualUsage(input)
   );
-  handle('claude:preview-chats', () => previewClaudeChats());
-  handle('claude:import-chats', (_e, projectDirKeys?: string[]) =>
-    importClaudeChats(store, projectDirKeys)
+  handle('claude:preview-chats', () =>
+    previewClaudeChats(store.getSnapshot().projects.map((p) => p.path))
   );
+  handle('claude:import-chats', (_e, projectDirKeys?: string[], sources?: unknown) => {
+    const safeSources = Array.isArray(sources) ? sources.filter(isValidImportSource) : undefined;
+    return importClaudeChats(
+      store,
+      Array.isArray(projectDirKeys)
+        ? projectDirKeys.filter((k): k is string => typeof k === 'string')
+        : undefined,
+      safeSources && safeSources.length > 0 ? safeSources : undefined
+    );
+  });
   handle('mcp:claude-servers', () => listClaudeMcpServers(store.getSettings().geminiMcpShare));
   handle('models:catalog', (_e, force?: boolean) => (force === true || modelCatalog.get().updatedAt === 0 ? modelCatalog.refresh() : modelCatalog.get()));
   handle('codex:status', (_e, force?: boolean) => codexService.getStatus(force === true));

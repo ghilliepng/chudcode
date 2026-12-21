@@ -11,7 +11,7 @@ Windows desktop control center for **Claude Code**, **Antigravity CLI (Gemini 4 
 1. Launch **Chud Code.exe** (or run `npm start` if building from source).
 2. Chud Code automatically detects installed CLIs (**Claude Code**, **Antigravity / Gemini**, **Codex**, and **Local Qwen**) and reads your existing local usage history on launch — no manual import needed.
 3. If a CLI isn't installed or signed in yet, click **Install & Connect** or **Sign in** right inside Chud Code (**Settings → CLIs** or the prompt shown in chat). Chud Code auto-detects it as soon as you switch back.
-4. Click **Add Project Folder** (or **Import Claude Code sessions** on the home screen) to start working.
+4. Click **Add Project Folder** (or **Import existing sessions (Claude, GPT, Gemini)** on the home screen) to start working.
 
 ## License
 GNU General Public License v3.0 or later — see [LICENSE](LICENSE).

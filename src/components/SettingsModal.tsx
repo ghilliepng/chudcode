@@ -142,7 +142,9 @@ export const SettingsModal: React.FC<Props> = ({
   const [connectServerUrl, setConnectServerUrl] = useState(
     () => settings.remoteControl?.connect?.serverUrl || DEFAULT_CHUD_CONNECT_URL
   );
-  const [showCustomServer, setShowCustomServer] = useState(false);
+  const [showCustomServer, setShowCustomServer] = useState(
+    () => !(settings.remoteControl?.connect?.serverUrl || DEFAULT_CHUD_CONNECT_URL)
+  );
   const [connectEmail, setConnectEmail] = useState(
     () => settings.remoteControl?.connect?.userEmail || ''
   );
@@ -606,12 +608,12 @@ export const SettingsModal: React.FC<Props> = ({
 
           {tab === 'clis' && (
             <div className="space-y-4">
-              {/* Import Local Claude Code Chats */}
+              {/* Import Local Chats (Claude, GPT, Gemini) */}
               <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] flex items-center justify-between gap-4">
                 <div className="space-y-0.5 min-w-0">
-                  <div className="font-semibold text-white text-[13px]">Import Claude Code Chats</div>
+                  <div className="font-semibold text-white text-[13px]">Import Local Chats</div>
                   <p className="text-[11.5px] text-slate-400">
-                    Scan local <code className="font-mono">~/.claude/projects</code> transcripts and import projects, threads, and sub-sessions.
+                    Scan local <b>Claude Code</b>, <b>GPT (Codex)</b>, and <b>Gemini</b> (Antigravity / Gemini CLI) transcripts and import projects, threads, and sub-sessions.
                   </p>
                 </div>
                 <button
@@ -620,7 +622,7 @@ export const SettingsModal: React.FC<Props> = ({
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/25 text-[12px] font-medium text-amber-200 shrink-0 transition-colors"
                 >
                   <Download className="w-3.5 h-3.5 text-amber-300" />
-                  <span>Import Claude Chats</span>
+                  <span>Import Chats</span>
                 </button>
               </div>
 
@@ -1855,7 +1857,7 @@ export const SettingsModal: React.FC<Props> = ({
                           <input
                             value={connectServerUrl}
                             onChange={(e) => setConnectServerUrl(e.target.value)}
-                            placeholder={DEFAULT_CHUD_CONNECT_URL}
+                            placeholder={DEFAULT_CHUD_CONNECT_URL || 'https://chud-connect.<your-subdomain>.workers.dev'}
                             className="w-full bg-black/40 border border-white/10 rounded-lg px-2.5 py-1.5 text-[12px] font-mono text-white placeholder:text-slate-600 focus:outline-none focus:border-sky-400"
                           />
                         </label>

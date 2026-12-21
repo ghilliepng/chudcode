@@ -341,7 +341,7 @@ export const DEFAULT_DISCORD_RPC = {
   showTokens: true,
 };
 
-export const DEFAULT_CHUD_CONNECT_URL = 'https://chud-connect.chud-connect.workers.dev';
+export const DEFAULT_CHUD_CONNECT_URL = '';
 
 export const DEFAULT_REMOTE_CONTROL = {
   enabled: false,

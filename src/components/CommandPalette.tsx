@@ -195,8 +195,8 @@ const CommandPaletteInner: React.FC<Props> = ({
       {
         id: 'act:import',
         group: 'Actions',
-        label: 'Import Claude Code Chats',
-        subtitle: 'Scan ~/.claude/projects transcripts',
+        label: 'Import Chats (Claude, GPT, Gemini)',
+        subtitle: 'Scan local Claude Code, Codex, and Gemini transcripts',
         icon: <Download className="w-4 h-4 text-amber-300" />,
         onSelect: () => onOpenImportClaude(),
       },

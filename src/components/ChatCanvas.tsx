@@ -3261,7 +3261,7 @@ const ChatCanvasInner: React.FC<Props> = ({
                       className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-slate-300 hover:bg-white/[0.06] hover:text-white transition-colors"
                     >
                       <Download className="w-4 h-4 text-amber-300 shrink-0" />
-                      <span>Import Claude Code sessions</span>
+                      <span>Import existing sessions (Claude, GPT, Gemini)</span>
                     </button>
                     <button
                       type="button"

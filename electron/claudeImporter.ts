@@ -13,12 +13,22 @@ import type {
   ClaudeImportProjectPreview,
   ConnectorInfo,
   ImportClaudeChatsResult,
+  ImportSourceProvider,
   ModelPriceEntry,
   Session,
   TokenUsage,
   ToolActivity,
 } from '../shared/types';
 import type { LocalStore } from './store';
+import {
+  importAntigravityChats,
+  importCodexChats,
+  importGeminiCliChats,
+  normalizeImportSources,
+  previewAntigravityChats,
+  previewCodexChats,
+  previewGeminiCliChats,
+} from './providerImporter';
 
 function safeReadJson(filePath: string): Record<string, unknown> | null {
   try {
@@ -716,123 +726,182 @@ function findSubagentJsonls(
   return results;
 }
 
-/**
- * Groups ~/.claude/projects folders by their canonical root project path so
- * `<project>\.claude\worktrees\<wt-name>` subchats all roll up under one single project checkbox!
- */
-export async function previewClaudeChats(): Promise<ClaudeImportPreview> {
-  const root = getClaudeProjectsRoot();
-  if (!fs.existsSync(root)) {
-    return { projects: [], scannedDir: root };
-  }
-
-  const desktopMeta = scanDesktopSessionMetadata();
-  const grouped = new Map<string, ClaudeImportProjectPreview>();
-
-  try {
-    for (const dir of await fsp.readdir(root, { withFileTypes: true })) {
-      if (!dir.isDirectory()) continue;
-      const projDir = path.join(root, dir.name);
-      await yieldToLoop();
-      const indexMap = readSessionsIndex(projDir);
-      let sessionCount = 0;
-      let subsessionCount = 0;
-      let lastModified = 0;
-      let rawCwd: string | undefined;
-
-      for (const entry of await fsp.readdir(projDir, { withFileTypes: true })) {
-        if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
-        const full = path.join(projDir, entry.name);
-        const sid = entry.name.replace(/\.jsonl$/, '');
-        try {
-          const stat = await fsp.stat(full);
-          if (stat.size < 20) continue;
-          if (stat.mtimeMs > lastModified) lastModified = stat.mtimeMs;
-        } catch {
-          continue;
-        }
-
-        const dMeta = desktopMeta.get(sid);
-        const iMeta = indexMap.get(sid);
-        if (!rawCwd) {
-          rawCwd = dMeta?.cwd || iMeta?.projectPath || quickPeekCwdFromJsonl(full);
-        }
-
-        if (dMeta?.parentSessionId || iMeta?.isSidechain) {
-          subsessionCount++;
-        } else {
-          sessionCount++;
-        }
-
-        const subs = findSubagentJsonls(projDir, sid);
-        subsessionCount += subs.length;
-      }
-
-      if (sessionCount + subsessionCount === 0) continue;
-
-      const resolvedRaw = rawCwd || guessProjectPathFromDirKey(dir.name);
-      const { rootCwd, worktreeName } = normalizeWorktreeCwd(resolvedRaw);
-      const groupKey = rootCwd.toLowerCase();
-
-      const existing = grouped.get(groupKey);
-      if (existing) {
-        existing.dirKeys.push(dir.name);
-        if (worktreeName) {
-          // Worktree chats count as sub-sessions under the main project!
-          existing.worktreeCount += 1;
-          existing.subsessionCount += sessionCount + subsessionCount;
-        } else {
-          existing.sessionCount += sessionCount;
-          existing.subsessionCount += subsessionCount;
-        }
-        if (lastModified > existing.lastModified) existing.lastModified = lastModified;
-      } else {
-        grouped.set(groupKey, {
-          dirKeys: [dir.name],
-          name: path.basename(rootCwd) || dir.name,
-          cwd: rootCwd,
-          sessionCount: worktreeName ? 0 : sessionCount,
-          subsessionCount: worktreeName ? sessionCount + subsessionCount : subsessionCount,
-          worktreeCount: worktreeName ? 1 : 0,
-          isScratch: isScratchWorkspacePath(rootCwd),
-          lastModified,
-        });
+function mergeProjectPreviews(
+  target: Map<string, ClaudeImportProjectPreview>,
+  incoming: ClaudeImportProjectPreview[]
+): void {
+  for (const item of incoming) {
+    const key = item.cwd.toLowerCase();
+    const existing = target.get(key);
+    if (!existing) {
+      target.set(key, {
+        ...item,
+        dirKeys: [...item.dirKeys],
+        bySource: item.bySource ? { ...item.bySource } : undefined,
+      });
+      continue;
+    }
+    for (const dk of item.dirKeys) {
+      if (!existing.dirKeys.includes(dk)) existing.dirKeys.push(dk);
+    }
+    existing.sessionCount += item.sessionCount;
+    existing.subsessionCount += item.subsessionCount;
+    existing.worktreeCount += item.worktreeCount;
+    if (item.lastModified > existing.lastModified) existing.lastModified = item.lastModified;
+    if (item.bySource) {
+      const bs = (existing.bySource ||= {});
+      for (const [prov, counts] of Object.entries(item.bySource)) {
+        const p = prov as ImportSourceProvider;
+        const cur = (bs[p] ||= { sessions: 0, subsessions: 0 });
+        cur.sessions += counts.sessions;
+        cur.subsessions += counts.subsessions;
       }
     }
-  } catch {
-    // ignore
+  }
+}
+
+/**
+ * Groups local Claude Code, GPT (Codex), Gemini (Antigravity), and Gemini CLI chats by their
+ * canonical root project path so everything rolls up under one checkbox per project.
+ */
+export async function previewClaudeChats(
+  knownProjectPaths?: string[]
+): Promise<ClaudeImportPreview> {
+  const root = getClaudeProjectsRoot();
+  const grouped = new Map<string, ClaudeImportProjectPreview>();
+  let claudeTotal = 0;
+
+  if (fs.existsSync(root)) {
+    const desktopMeta = scanDesktopSessionMetadata();
+    try {
+      for (const dir of await fsp.readdir(root, { withFileTypes: true })) {
+        if (!dir.isDirectory()) continue;
+        const projDir = path.join(root, dir.name);
+        await yieldToLoop();
+        const indexMap = readSessionsIndex(projDir);
+        let sessionCount = 0;
+        let subsessionCount = 0;
+        let lastModified = 0;
+        let rawCwd: string | undefined;
+
+        for (const entry of await fsp.readdir(projDir, { withFileTypes: true })) {
+          if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+          const full = path.join(projDir, entry.name);
+          const sid = entry.name.replace(/\.jsonl$/, '');
+          try {
+            const stat = await fsp.stat(full);
+            if (stat.size < 20) continue;
+            if (stat.mtimeMs > lastModified) lastModified = stat.mtimeMs;
+          } catch {
+            continue;
+          }
+
+          const dMeta = desktopMeta.get(sid);
+          const iMeta = indexMap.get(sid);
+          if (!rawCwd) {
+            rawCwd = dMeta?.cwd || iMeta?.projectPath || quickPeekCwdFromJsonl(full);
+          }
+
+          if (dMeta?.parentSessionId || iMeta?.isSidechain) {
+            subsessionCount++;
+          } else {
+            sessionCount++;
+          }
+
+          const subs = findSubagentJsonls(projDir, sid);
+          subsessionCount += subs.length;
+        }
+
+        if (sessionCount + subsessionCount === 0) continue;
+
+        const resolvedRaw = rawCwd || guessProjectPathFromDirKey(dir.name);
+        const { rootCwd, worktreeName } = normalizeWorktreeCwd(resolvedRaw);
+        const groupKey = rootCwd.toLowerCase();
+        const addSessions = worktreeName ? 0 : sessionCount;
+        const addSubs = worktreeName ? sessionCount + subsessionCount : subsessionCount;
+        claudeTotal += sessionCount + subsessionCount;
+
+        const existing = grouped.get(groupKey);
+        if (existing) {
+          existing.dirKeys.push(dir.name);
+          if (worktreeName) existing.worktreeCount += 1;
+          existing.sessionCount += addSessions;
+          existing.subsessionCount += addSubs;
+          if (lastModified > existing.lastModified) existing.lastModified = lastModified;
+          const bs = (existing.bySource ||= {});
+          const entry = (bs.claude ||= { sessions: 0, subsessions: 0 });
+          entry.sessions += addSessions;
+          entry.subsessions += addSubs;
+        } else {
+          grouped.set(groupKey, {
+            dirKeys: [dir.name],
+            name: path.basename(rootCwd) || dir.name,
+            cwd: rootCwd,
+            sessionCount: addSessions,
+            subsessionCount: addSubs,
+            worktreeCount: worktreeName ? 1 : 0,
+            isScratch: isScratchWorkspacePath(rootCwd),
+            lastModified,
+            bySource: {
+              claude: { sessions: addSessions, subsessions: addSubs },
+            },
+          });
+        }
+      }
+    } catch {
+      // ignore
+    }
   }
 
+  const [codexPreview, agyPreview, geminiPreview] = await Promise.all([
+    previewCodexChats({ knownProjectPaths }),
+    previewAntigravityChats({ knownProjectPaths }),
+    previewGeminiCliChats({ knownProjectPaths }),
+  ]);
+  mergeProjectPreviews(grouped, codexPreview.projects);
+  mergeProjectPreviews(grouped, agyPreview.projects);
+  mergeProjectPreviews(grouped, geminiPreview.projects);
+
   const projects = Array.from(grouped.values()).sort((a, b) => b.lastModified - a.lastModified);
-  return { projects, scannedDir: root };
+  return {
+    projects,
+    scannedDir: root,
+    scannedDirs: {
+      claude: root,
+      codex: codexPreview.scannedDir,
+      antigravity: agyPreview.scannedDir,
+      gemini: geminiPreview.scannedDir,
+    },
+    sourceTotals: {
+      claude: claudeTotal,
+      codex: codexPreview.total,
+      antigravity: agyPreview.total,
+      gemini: geminiPreview.total,
+    },
+  };
 }
 
 export async function importClaudeChats(
   store: LocalStore,
-  selectedProjectDirKeys?: string[]
+  selectedProjectDirKeys?: string[],
+  selectedSources?: ImportSourceProvider[]
 ): Promise<ImportClaudeChatsResult> {
+  const sourceSet = new Set(normalizeImportSources(selectedSources));
   const root = getClaudeProjectsRoot();
-  if (!fs.existsSync(root)) {
-    return {
-      importedProjects: 0,
-      importedSessions: 0,
-      importedSubsessions: 0,
-      importedLedgerEntries: 0,
-    };
-  }
 
   const filterSet =
     selectedProjectDirKeys && selectedProjectDirKeys.length > 0
       ? new Set(selectedProjectDirKeys)
       : null;
 
-  const desktopMeta = scanDesktopSessionMetadata();
+  const desktopMeta = sourceSet.has('claude') && fs.existsSync(root) ? scanDesktopSessionMetadata() : new Map<string, DesktopSessionMeta>();
   const pricing = store.getSettings().pricing;
 
   let importedProjects = 0;
   let importedSessions = 0;
   let importedSubsessions = 0;
   let importedLedgerEntries = 0;
+  const byProvider: Partial<Record<ImportSourceProvider, number>> = {};
 
   const claudeUuidToLocalId = new Map<string, string>();
   const pendingParentLinks: { childLocalId: string; parentClaudeUuid: string }[] = [];
@@ -850,7 +919,11 @@ export async function importClaudeChats(
     createdAt: number;
   }[] = [];
 
-  for (const dir of await fsp.readdir(root, { withFileTypes: true })) {
+  const claudeDirs = sourceSet.has('claude') && fs.existsSync(root)
+    ? await fsp.readdir(root, { withFileTypes: true })
+    : [];
+
+  for (const dir of claudeDirs) {
     if (!dir.isDirectory()) continue;
     if (filterSet && !filterSet.has(dir.name)) continue;
 
@@ -1135,12 +1208,44 @@ export async function importClaudeChats(
     }
   }
 
+  const claudeImportedTotal = importedSessions + importedSubsessions;
+  if (claudeImportedTotal > 0) byProvider.claude = claudeImportedTotal;
+
+  const knownProjectPaths = store.getSnapshot().projects.map((p) => p.path);
+  const mergeExtra = (res: {
+    importedProjects: number;
+    importedSessions: number;
+    importedSubsessions: number;
+    importedLedgerEntries: number;
+    byProvider: Partial<Record<ImportSourceProvider, number>>;
+  }) => {
+    importedProjects += res.importedProjects;
+    importedSessions += res.importedSessions;
+    importedSubsessions += res.importedSubsessions;
+    importedLedgerEntries += res.importedLedgerEntries;
+    for (const [k, v] of Object.entries(res.byProvider)) {
+      const p = k as ImportSourceProvider;
+      byProvider[p] = (byProvider[p] || 0) + (v || 0);
+    }
+  };
+
+  if (sourceSet.has('codex')) {
+    mergeExtra(await importCodexChats(store, selectedProjectDirKeys, { knownProjectPaths }));
+  }
+  if (sourceSet.has('antigravity')) {
+    mergeExtra(await importAntigravityChats(store, selectedProjectDirKeys, { knownProjectPaths }));
+  }
+  if (sourceSet.has('gemini')) {
+    mergeExtra(await importGeminiCliChats(store, selectedProjectDirKeys, { knownProjectPaths }));
+  }
+
   store.saveNow();
   return {
     importedProjects,
     importedSessions,
     importedSubsessions,
     importedLedgerEntries,
+    byProvider,
   };
 }
 

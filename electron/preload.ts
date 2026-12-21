@@ -81,7 +81,8 @@ const api: CommandDeckAPI = {
   openAntigravityUsage: () => ipcRenderer.invoke('antigravity:open-usage'),
   saveGeminiUsage: (input) => ipcRenderer.invoke('antigravity:save-usage', input),
   previewClaudeChats: () => ipcRenderer.invoke('claude:preview-chats'),
-  importClaudeChats: (projectDirKeys?: string[]) => ipcRenderer.invoke('claude:import-chats', projectDirKeys),
+  importClaudeChats: (projectDirKeys?: string[], sources?: string[]) =>
+    ipcRenderer.invoke('claude:import-chats', projectDirKeys, sources),
   updateSettings: (patch: Partial<AppSettings>) => ipcRenderer.invoke('settings:update', patch),
   listClaudeMcpServers: () => ipcRenderer.invoke('mcp:claude-servers'),
   getModelCatalog: (force?: boolean) => ipcRenderer.invoke('models:catalog', force === true),

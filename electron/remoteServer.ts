@@ -924,7 +924,6 @@ export class RemoteControlService {
         const connOrigin = new URL(configuredConnect).origin;
         if (parsed.origin === connOrigin) return true;
       }
-      if (parsed.origin === 'https://chud-connect.chud-connect.workers.dev') return true;
       if (this.tunnelUrl) {
         const tOrigin = new URL(this.tunnelUrl).origin;
         if (parsed.origin === tOrigin) return true;

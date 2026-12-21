@@ -1005,6 +1005,8 @@ export interface HandoffRequest {
   extraNotes?: string;
 }
 
+export type ImportSourceProvider = 'claude' | 'codex' | 'antigravity' | 'gemini';
+
 export interface ClaudeImportProjectPreview {
   dirKeys: string[];
   name: string;
@@ -1014,11 +1016,15 @@ export interface ClaudeImportProjectPreview {
   worktreeCount: number;
   isScratch?: boolean;
   lastModified: number;
+  /** Per-provider counts across Claude Code, GPT (Codex), Antigravity (Gemini), and Gemini CLI. */
+  bySource?: Partial<Record<ImportSourceProvider, { sessions: number; subsessions: number }>>;
 }
 
 export interface ClaudeImportPreview {
   projects: ClaudeImportProjectPreview[];
   scannedDir: string;
+  scannedDirs?: Partial<Record<ImportSourceProvider, string>>;
+  sourceTotals?: Partial<Record<ImportSourceProvider, number>>;
 }
 
 export interface ImportClaudeChatsResult {
@@ -1026,6 +1032,7 @@ export interface ImportClaudeChatsResult {
   importedSessions: number;
   importedSubsessions: number;
   importedLedgerEntries: number;
+  byProvider?: Partial<Record<ImportSourceProvider, number>>;
 }
 
 export type UsageTimeframe = '24h' | '7d' | '30d' | '90d';
@@ -1224,7 +1231,10 @@ export interface CommandDeckAPI {
     input: GeminiManualUsageInput
   ) => Promise<{ ok: boolean; error?: string; summary?: UsageAnalyticsResponse }>;
   previewClaudeChats: () => Promise<ClaudeImportPreview>;
-  importClaudeChats: (projectDirKeys?: string[]) => Promise<ImportClaudeChatsResult>;
+  importClaudeChats: (
+    projectDirKeys?: string[],
+    sources?: ImportSourceProvider[]
+  ) => Promise<ImportClaudeChatsResult>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>;
   /** Claude Code's user-scope stdio MCP servers and whether Gemini sessions get them. */
   listClaudeMcpServers: () => Promise<ClaudeMcpServerInfo[]>;
