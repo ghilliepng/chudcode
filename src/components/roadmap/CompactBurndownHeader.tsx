@@ -173,7 +173,7 @@ export function CompactBurndownHeader({
 
   if (collapsed) {
     return (
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border rm-glass px-3 py-1.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card/35 px-3 py-1.5 text-xs">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-semibold text-foreground">
             <T>Burndown</T>
@@ -236,7 +236,7 @@ export function CompactBurndownHeader({
   }
 
   return (
-    <section className="flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border rm-glass p-3">
+    <section className="flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card/35 p-3">
       {/* Header Row */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2.5 text-3xs">
@@ -294,7 +294,7 @@ export function CompactBurndownHeader({
           </div>
 
           <div
-            className="relative h-40 flex-1 rounded-lg border border-border/60 bg-background/85 sm:h-44"
+            className="relative h-40 flex-1 rounded-lg border border-border/60 bg-background/60 sm:h-44"
             onMouseMove={(event) => {
               const rect = event.currentTarget.getBoundingClientRect();
               if (rect.width > 0) {

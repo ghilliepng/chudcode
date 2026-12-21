@@ -1615,7 +1615,7 @@ export function RoadmapPage() {
                       event.preventDefault();
                       void handleAddTask();
                     }}
-                    className="space-y-3 rounded-xl border border-border rm-glass p-4"
+                    className="space-y-3 rounded-xl border border-border bg-card/50 p-4"
                   >
                     <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                       <Select
@@ -1829,7 +1829,7 @@ export function RoadmapPage() {
 
                 {/* Starter Onboarding Card (shown when visible projects have 0 tasks) */}
                 {liveProjects.length > 0 && visibleTotalTasks === 0 && !addingTask ? (
-                  <section className="flex flex-col items-center justify-center gap-4 rounded-xl border border-dashed border-border rm-glass px-6 py-10 text-center">
+                  <section className="flex flex-col items-center justify-center gap-4 rounded-xl border border-dashed border-border bg-card/35 px-6 py-10 text-center">
                     <div className="flex size-10 items-center justify-center rounded-xl border border-border bg-background text-primary">
                       <ListChecksIcon className="size-5" />
                     </div>
@@ -1893,7 +1893,7 @@ export function RoadmapPage() {
                 {/* Single Calm Task Map Control Bar */}
                 {visibleTotalTasks > 0 ? (
                   <>
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border rm-glass px-2.5 py-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card/30 px-2.5 py-2">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <div className="relative">
                           <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -2131,7 +2131,7 @@ export function RoadmapPage() {
 
                     {/* Subtle Review Inbox Notice (only when items await sign-off) */}
                     {inboxEntries.length > 0 ? (
-                      <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 rm-glass px-3 py-1.5 text-xs">
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/30 px-3 py-1.5 text-xs">
                         <span className="flex items-center gap-1.5 text-muted-foreground">
                           <InboxIcon className="size-3.5 text-warning" />
                           <T>

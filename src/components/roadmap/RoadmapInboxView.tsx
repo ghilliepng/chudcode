@@ -123,7 +123,7 @@ export function RoadmapInboxView({
   ) => {
     if (items.length === 0) return null;
     return (
-      <section className="space-y-2 rounded-xl border border-border rm-glass p-3.5">
+      <section className="space-y-2 rounded-xl border border-border bg-card/35 p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             {icon}
@@ -251,7 +251,7 @@ export function RoadmapInboxView({
           </div>
 
           {entries.length === 0 ? (
-            <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-border rm-glass py-14 text-center">
+            <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-border bg-card/25 py-14 text-center">
               <CheckCircle2Icon className="size-8 text-emerald-500/80" />
               <div className="text-sm font-medium text-foreground">
                 <T>Inbox clear</T>

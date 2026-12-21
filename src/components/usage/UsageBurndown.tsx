@@ -746,7 +746,7 @@ function InteractiveCurveEditor({
         <svg
           ref={svgRef}
           viewBox={`0 0 ${EDITOR_WIDTH} ${EDITOR_HEIGHT}`}
-          className="h-36 w-full select-none rounded-lg border border-border bg-background/85"
+          className="h-36 w-full select-none rounded-lg border border-border bg-background/60"
           onPointerMove={(event) => {
             if (draggingIndex !== null) {
               updateWaypointFromPointer(event.clientY, draggingIndex);
@@ -948,7 +948,7 @@ export function UsageBurndownSection({
   return (
     <div className="space-y-5">
       {/* Compact Profiles bar + Recommended order strip */}
-      <section className="space-y-2.5 rm-glass rounded-xl border border-border p-4">
+      <section className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-sm font-medium text-foreground">
@@ -1060,7 +1060,7 @@ export function UsageBurndownSection({
                 type="button"
                 onClick={() => setHighlightedId((prev) => (prev === item.id ? null : item.id))}
                 className={cn(
-                  "flex flex-col gap-1.5 rounded-lg border border-border rm-glass px-3 py-2 text-left transition-colors hover:bg-card/70",
+                  "flex flex-col gap-1.5 rounded-lg border border-border bg-card/40 px-3 py-2 text-left transition-colors hover:bg-card/70",
                   isTopPick && "border-foreground/25",
                   isSelected && "ring-1 ring-foreground/40",
                 )}
@@ -1125,7 +1125,7 @@ export function UsageBurndownSection({
       </section>
 
       {/* Shared Calendar Timeline Chart */}
-      <section className="space-y-3 rounded-xl border border-border rm-glass p-4">
+      <section className="space-y-3 rounded-xl border border-border bg-card/30 p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-0.5">
             <h2 className="text-sm font-medium text-foreground">
@@ -1188,11 +1188,11 @@ export function UsageBurndownSection({
       </section>
 
       {/* Weekly Pace, 5h Session Pill, Nested Sub-limits & Custom Curve Editor */}
-      <section className="space-y-2.5 rm-glass rounded-xl border border-border p-4">
+      <section className="space-y-2.5">
         <h2 className="text-sm font-medium text-foreground">
           <T>Weekly Pace, 5h Limits &amp; Custom Curves</T>
         </h2>
-        <div className="overflow-x-auto rounded-xl border border-border bg-background/40">
+        <div className="overflow-x-auto rounded-xl border border-border">
           <table className="w-full border-collapse text-xs">
             <thead>
               <tr className="border-b border-border text-left text-3xs text-muted-foreground uppercase">

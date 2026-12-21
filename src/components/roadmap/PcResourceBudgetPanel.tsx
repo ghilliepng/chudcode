@@ -97,7 +97,7 @@ export function PcResourceBudgetPanel({
   };
 
   return (
-    <div className="space-y-3 rounded-xl border border-border rm-glass px-3.5 py-2.5">
+    <div className="space-y-3 rounded-xl border border-border bg-card/30 px-3.5 py-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
