@@ -281,7 +281,7 @@ export function TaskInspectorDrawer({
             />
 
             {/* Primary Controls (Model, Effort, Load, Priority, Triage, Prompt Editor, Queue) */}
-            <div className="rounded-xl border border-border/80 bg-card/40 p-3">
+            <div className="rounded-xl border border-border/80 rm-glass p-3">
               <TaskActions
                 task={task}
                 now={now}
@@ -302,7 +302,7 @@ export function TaskInspectorDrawer({
             </div>
 
             {/* Interactive Dependencies & Links Panel */}
-            <div className="space-y-3 rounded-xl border border-border/80 bg-card/30 p-3.5">
+            <div className="space-y-3 rounded-xl border border-border/80 rm-glass p-3.5">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
                 <Link2Icon className="size-3.5 text-primary" />
                 <T>Dependencies &amp; Links</T>
@@ -540,7 +540,7 @@ export function TaskInspectorDrawer({
 
             {/* Acceptance Criteria & Owned Paths */}
             {(task.acceptance.length > 0 || task.ownedPaths.length > 0) && (
-              <div className="space-y-2 rounded-xl border border-border/70 bg-background/55 p-3">
+              <div className="space-y-2 rounded-xl border border-border/70 rm-glass p-3">
                 {task.acceptance.length > 0 ? (
                   <div className="space-y-1">
                     <div className="text-3xs font-semibold text-foreground">
@@ -573,7 +573,7 @@ export function TaskInspectorDrawer({
             )}
 
             {/* Advanced Workflow Panel & History */}
-            <div className="rounded-xl border border-border/70 bg-card/20 p-3">
+            <div className="rounded-xl border border-border/70 rm-glass p-3">
               <WorkflowPanel
                 all={[...allProjectTasks]}
                 quota={quotaMap}

@@ -424,3 +424,13 @@ body,
 .doc-hidden .animate-pulse {
   animation-play-state: paused !important;
 }
+
+/* Frosted backing for Home / Burndown dashboard panels so text and charts stay readable over a wallpaper.
+   In @layer components so a bg-* utility on the same element still wins. */
+@layer components {
+  .rm-glass {
+    background-color: rgb(var(--rm-card) / 0.82);
+    -webkit-backdrop-filter: blur(max(var(--glass-blur), 14px)) saturate(1.1);
+    backdrop-filter: blur(max(var(--glass-blur), 14px)) saturate(1.1);
+  }
+}
