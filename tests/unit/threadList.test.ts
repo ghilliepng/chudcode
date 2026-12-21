@@ -58,7 +58,6 @@ test('partitionThreadList splits pinned, active, working, snoozed, and settled a
     makeSession({ id: 'snoozed-1', snoozedAt: now - 1000, snoozedUntil: now + 60_000 }),
     makeSession({ id: 'settled-1', settledOverride: 'settled', settledAt: now - 10_000 }),
     makeSession({ id: 'archived-1', archived: true }),
-    makeSession({ id: 'pm-1', isProjectManager: true }),
     makeSession({ id: 'child-1', parentId: 'active-done' }),
   ];
 

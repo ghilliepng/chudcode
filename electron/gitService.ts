@@ -9,8 +9,6 @@ import type {
   GitCommitInfo,
   GitInfo,
   GitWorktreeInfo,
-  PmGitBranchInfo,
-  PmGitState,
   ProjectCommandItem,
   ProjectSkillItem,
   Session,
@@ -292,127 +290,6 @@ export async function getGitInfo(projectPath: string): Promise<GitInfo> {
     };
   } catch {
     return { isRepo: false, branch: '', headShort: '', worktrees: [], changedFiles: [], recentCommits: [] };
-  }
-}
-
-/**
- * Compact git overview for the Project Manager: recent commits on main (or master/HEAD),
- * current checkout dirty summary, unmerged branches with ahead/behind counts, and worktrees.
- */
-export async function getProjectManagerGitState(projectPath: string): Promise<PmGitState> {
-  const empty: PmGitState = {
-    isRepo: false,
-    mainBranch: '',
-    currentBranch: '',
-    changedFilesCount: 0,
-    changedFilesSample: [],
-    mainCommits: [],
-    unmergedBranches: [],
-    worktrees: [],
-  };
-  if (!projectPath || !fs.existsSync(projectPath)) return empty;
-  try {
-    const [statusOut, wtOut, branchesOut] = await Promise.all([
-      runGit(projectPath, ['status', '--porcelain=v2', '--branch', '-z']),
-      runGit(projectPath, ['worktree', 'list', '--porcelain']).catch(() => ''),
-      runGit(projectPath, [
-        'for-each-ref',
-        '--sort=-committerdate',
-        '--format=%(refname:short)\t%(committerdate:relative)\t%(subject)',
-        'refs/heads/',
-      ]).catch(() => ''),
-    ]);
-
-    const { branch, changedFiles } = parseStatusV2(statusOut);
-    const currentBranch = !branch || branch === '(detached)' ? 'HEAD' : branch;
-    const allHeads = branchesOut
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((line) => {
-        const [name, relativeTime, ...rest] = line.split('\t');
-        return { name: (name || '').trim(), relativeTime: (relativeTime || '').trim(), subject: rest.join('\t').trim() };
-      })
-      .filter((b) => Boolean(b.name));
-
-    const headNames = new Set(allHeads.map((b) => b.name));
-    const mainBranch = headNames.has('main')
-      ? 'main'
-      : headNames.has('master')
-        ? 'master'
-        : currentBranch;
-
-    const [mainLogOut, unmergedRaw] = await Promise.all([
-      runGit(projectPath, [
-        'log',
-        '-n',
-        '10',
-        '--no-show-signature',
-        '--pretty=format:%h\t%s\t%cr',
-        mainBranch,
-      ]).catch(() => ''),
-      mainBranch !== 'HEAD'
-        ? runGit(projectPath, [
-            'branch',
-            '--no-merged',
-            mainBranch,
-            '--sort=-committerdate',
-            '--format=%(refname:short)\t%(committerdate:relative)\t%(subject)',
-          ]).catch(() => '')
-        : Promise.resolve(''),
-    ]);
-
-    const mainCommits: GitCommitInfo[] = mainLogOut
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((line) => {
-        const [hash, subject, relativeTime] = line.split('\t');
-        return { hash: hash || '', subject: subject || '', relativeTime: relativeTime || '' };
-      });
-
-    const unmergedCandidates = unmergedRaw
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((line) => {
-        const [name, relativeTime, ...rest] = line.split('\t');
-        return { name: (name || '').trim(), relativeTime: (relativeTime || '').trim(), subject: rest.join('\t').trim() };
-      })
-      .filter((b) => b.name && b.name !== mainBranch)
-      .slice(0, 20);
-
-    const unmergedBranches: PmGitBranchInfo[] = await mapLimit(unmergedCandidates, 6, async (b) => {
-      let ahead = 0;
-      let behind = 0;
-      try {
-        const counts = (
-          await runGit(projectPath, ['rev-list', '--left-right', '--count', `${mainBranch}...${b.name}`])
-        ).trim();
-        const parts = counts.split(/\s+/);
-        behind = parseInt(parts[0] || '0', 10) || 0;
-        ahead = parseInt(parts[1] || '0', 10) || 0;
-      } catch {
-        // leave 0/0 if incomparable
-      }
-      return {
-        name: b.name,
-        ahead,
-        behind,
-        subject: b.subject.slice(0, 120),
-        relativeTime: b.relativeTime,
-      };
-    });
-
-    return {
-      isRepo: true,
-      mainBranch,
-      currentBranch,
-      changedFilesCount: changedFiles.length,
-      changedFilesSample: changedFiles.slice(0, 12),
-      mainCommits,
-      unmergedBranches,
-      worktrees: parseWorktreeList(wtOut, projectPath),
-    };
-  } catch {
-    return empty;
   }
 }
 

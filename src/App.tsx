@@ -5,10 +5,10 @@ import { FinishedToasts, type FinishedToastItem, type FinishedToastKind } from '
 import { addConfirmation, removeConfirmation } from '../shared/confirmationQueue';
 import {
   ArrowRightLeft,
-  Briefcase,
   Columns2,
   FolderTree,
   Globe,
+  House,
   RotateCw,
   Search,
   Settings,
@@ -24,7 +24,6 @@ import type {
   GitInfo,
   PendingConfirmationRequest,
   PermissionMode,
-  PmAttentionSummary,
   Project,
   ProviderId,
   ProviderStatus,
@@ -59,6 +58,17 @@ import { useStableArray, useStableHandler } from './utils/reactHooks';
 import { useSidebarSessions } from './utils/sidebarSessions';
 import { contextTurnMarkerOf } from '../shared/contextTurn';
 import { hasRunningBackgroundTask } from '../shared/threadList';
+import { resolveVoiceSettings } from '../shared/voice';
+import { sessionActivity } from '../shared/roadmapSession';
+import {
+  LOCAL_ENVIRONMENT_ID,
+  RoadmapHostProvider,
+  type EnvironmentProject,
+  type RoadmapHostValue,
+  type RoadmapProviderId,
+  type RoadmapThreadShell,
+} from './components/roadmap/roadmapHost';
+import { readPmThreads, readShowPmChats, usePmThreads, useShowPmChats } from './components/roadmap/pmVisibility';
 
 const EMPTY_PROJECT_GROUPS: NonNullable<AppSettings['projectGroups']> = [];
 const EMPTY_STRING_ARRAY: string[] = [];
@@ -88,11 +98,17 @@ const DockPanel = lazyChunk(() => import('./components/DockPanel').then((m) => (
 const FileBrowserPane = lazyChunk(() =>
   import('./components/FileBrowserPane').then((m) => ({ default: m.FileBrowserPane }))
 );
+// Home screen: the Roadmap dashboard (shown when no chat is open)
+const RoadmapPage = lazyChunk(() =>
+  import('./components/roadmap/RoadmapPage').then((m) => ({ default: m.RoadmapPage }))
+);
 const BrowserPane = lazyChunk(() =>
   import('./components/BrowserPane').then((m) => ({ default: m.BrowserPane }))
 );
 
 const EMPTY_QUEUE: QueuedPromptItem[] = [];
+const EMPTY_SESSIONS: Session[] = [];
+const noopSelectDraft = (_projectId: string | null) => {};
 const RELOAD_ACTIVE_SESSION_KEY = 'chudcode.reloadActiveSessionId';
 const RELOAD_SPLIT_SESSION_KEY = 'chudcode.reloadSplitSessionId';
 
@@ -261,12 +277,11 @@ export default function App() {
   const [pendingConfirmations, setPendingConfirmations] = useState<
     Record<string, PendingConfirmationRequest[]>
   >({});
-  const [pmAttention, setPmAttention] = useState<PmAttentionSummary>({
-    total: 0,
-    byProject: {},
-    updatedAt: 0,
-  });
-  const [pmWindowOpen, setPmWindowOpen] = useState(false);
+  /** Home (Roadmap dashboard) is shown while no chat is open, unless the user opened a new-chat draft. */
+  const [homeOpen, setHomeOpen] = useState(true);
+  const [pmThreads] = usePmThreads();
+  const [showPmChats] = useShowPmChats();
+  const [codexSignedIn, setCodexSignedIn] = useState<boolean | null>(null);
 
   const queuedRef = useRef(queuedBySession);
   queuedRef.current = queuedBySession;
@@ -351,14 +366,20 @@ export default function App() {
     setFileBrowserOpen((open) => !open);
   }, []);
 
-  const handleOpenProjectManager = useStableHandler(() => {
-    const activeSess =
-      (focusedPane === 'secondary' && splitSessionIdRef.current
-        ? sessionsRef.current.find((s) => s.id === splitSessionIdRef.current)
-        : sessionsRef.current.find((s) => s.id === primarySessionIdRef.current)) || null;
-    const projectId = activeSess?.projectId || draftProjectId || projectsRef.current[0]?.id;
-    void window.commandDeck.openProjectManager(projectId);
+  const handleOpenHome = useStableHandler(() => {
+    setActiveSessionId(null);
+    setHomeOpen(true);
+    setFocusedPane('primary');
   });
+  /** Leaving a chat goes back to Home; only the explicit new-chat paths show the draft composer. */
+  const openNewChatDraft = useCallback((projectId: string | null) => {
+    setDraftProjectId(projectId);
+    setActiveSessionId(null);
+    setHomeOpen(false);
+  }, []);
+  useEffect(() => {
+    if (activeSessionId) setHomeOpen(true);
+  }, [activeSessionId]);
 
   useEffect(() => {
     try {
@@ -368,7 +389,7 @@ export default function App() {
     }
   }, [fileBrowserOpen]);
 
-  // Global hotkeys: Ctrl+K Command Palette, Ctrl+B In-App Browser, Ctrl+Shift+E File Browser, Ctrl+Shift+M Project Manager & Ctrl+Shift+R Relaunch Chud Code
+  // Global hotkeys: Ctrl+K Command Palette, Ctrl+B In-App Browser, Ctrl+Shift+E File Browser, Ctrl+Shift+M Home (Roadmap) & Ctrl+Shift+R Relaunch Chud Code
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'k') {
@@ -382,7 +403,7 @@ export default function App() {
         handleToggleFileBrowser();
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'm') {
         e.preventDefault();
-        handleOpenProjectManager();
+        handleOpenHome();
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'r') {
         e.preventDefault();
         void window.commandDeck.relaunchApp();
@@ -390,7 +411,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleToggleBrowser, handleToggleFileBrowser, handleOpenProjectManager]);
+  }, [handleToggleBrowser, handleToggleFileBrowser, handleOpenHome]);
 
   // Apply active CSS theme variables live & persist lightweight startup appearance cache
   useEffect(() => {
@@ -479,19 +500,15 @@ export default function App() {
       })
       .catch(() => {});
 
+    // GPT models are offered on the dashboard only when Codex is installed and signed in
     void window.commandDeck
-      .getPmAttention()
-      .then((att) => {
-        if (mounted) setPmAttention(att);
-      })
-      .catch(() => {});
-
-    void window.commandDeck
-      .getPmWindowState()
+      .getCodexStatus()
       .then((st) => {
-        if (mounted) setPmWindowOpen(st.open);
+        if (mounted) setCodexSignedIn(st.state === 'ok');
       })
-      .catch(() => {});
+      .catch(() => {
+        if (mounted) setCodexSignedIn(false);
+      });
 
     const unsub = window.commandDeck.onStreamEvent((ev) => {
       if (ev.type === 'session-created' && ev.session) {
@@ -517,13 +534,9 @@ export default function App() {
         setPendingConfirmations((prev) => removeConfirmation(prev, sid, reqId));
       } else if (ev.type === 'remote-status-changed' && ev.remoteStatus) {
         setRemoteStatus(ev.remoteStatus);
-      } else if (ev.type === 'pm-attention-updated' && ev.pmAttention) {
-        setPmAttention(ev.pmAttention);
-      } else if (ev.type === 'pm-window-state' && ev.pmWindowState) {
-        setPmWindowOpen(ev.pmWindowState.open);
       } else if (ev.type === 'main-focus-session' && ev.sessionId) {
         const target = sessionsRef.current.find((s) => s.id === ev.sessionId);
-        if (target && !target.isProjectManager) {
+        if (target) {
           setActiveSessionId(target.id);
           setFocusedPane('primary');
         }
@@ -593,7 +606,10 @@ export default function App() {
             }
           }
           const stillRunningBg = Boolean(sess && hasRunningBackgroundTask(sess));
-          if (!isCurrentlyViewed && !sess?.isProjectManager) {
+          // Home's PM agent chats (hidden from the sidebar unless shown) don't raise badges or cards
+          const hiddenPm =
+            !readShowPmChats() && Object.values(readPmThreads()).some((r) => r.threadId === sid);
+          if (!isCurrentlyViewed && !hiddenPm) {
             const badge: 'finished' | 'needs_input' = looksLikeNeedsUserInput(sess)
               ? 'needs_input'
               : 'finished';
@@ -608,8 +624,7 @@ export default function App() {
                 sess &&
                 !sess.parentId &&
                 !sess.originToolUseId &&
-                !sess.archived &&
-                !sess.isProjectManager
+                !sess.archived
               ) {
                 const kind: FinishedToastKind = sess.status === 'error' ? 'error' : badge;
                 setFinishedToasts((prev) =>
@@ -832,6 +847,8 @@ export default function App() {
   );
 
   const activeSession = focusedPane === 'secondary' && secondarySession ? secondarySession : primarySession;
+  /** Home (the Roadmap dashboard) fills the primary pane while no chat is open there. */
+  const showHome = homeOpen && !activeSessionId;
   activeSessionIdRef.current = activeSession?.id || null;
 
   const primaryProject = useMemo(() => {
@@ -1157,7 +1174,7 @@ export default function App() {
       const updates: Array<{ sessionId: string; patch: SessionTriagePatch }> = [];
       for (const id of visitedIds) {
         const cur = sessionsRef.current.find((s) => s.id === id);
-        if (!cur || cur.isProjectManager) continue;
+        if (!cur) continue;
         // Clear stale snooze once user visits a woken thread
         const wokeExpired = typeof cur.snoozedUntil === 'number' && cur.snoozedUntil <= now;
         updates.push({
@@ -1329,8 +1346,7 @@ export default function App() {
     if (!folder) return;
     const proj = await window.commandDeck.addProject(folder);
     setProjects((prev) => (prev.some((p) => p.id === proj.id) ? prev : [proj, ...prev]));
-    setDraftProjectId(proj.id);
-    setActiveSessionId(null);
+    openNewChatDraft(proj.id);
   };
 
   const handleStartNewFromDraft = async (
@@ -1750,7 +1766,13 @@ export default function App() {
   const stableAddProject = useStableHandler(() => void handleAddProject());
   // Sidebar props: the session list changes only when the sidebar's own fields do, and the handlers are
   // stable, so the memoised Sidebar skips every streamed frame.
-  const sidebarSessions = useSidebarSessions(sessions);
+  const pmSessionIds = useMemo(
+    () => (showPmChats ? null : new Set(Object.values(pmThreads).map((r) => r.threadId))),
+    [pmThreads, showPmChats]
+  );
+  const sidebarSessions = useSidebarSessions(
+    pmSessionIds && pmSessionIds.size > 0 ? sessions.filter((s) => !pmSessionIds.has(s.id)) : sessions
+  );
   const sidebarSelectSession = useStableHandler((sid: string) => {
     setActiveSessionId(sid);
     setFocusedPane('primary');
@@ -1788,8 +1810,7 @@ export default function App() {
     void window.commandDeck.reorderProjects(orderedIds);
   });
   const sidebarNewSessionScreen = useStableHandler(() => {
-    setDraftProjectId(null);
-    setActiveSessionId(null);
+    openNewChatDraft(null);
     setFocusedPane('primary');
   });
   const sidebarNewSession = useStableHandler((pid: string, parentId?: string) => void handleNewSession(pid, parentId));
@@ -1961,6 +1982,253 @@ export default function App() {
     if (updated) setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
   });
 
+  // ---- Home: the Roadmap dashboard's host (projects, sessions, providers, usage, chat embedding) ----
+  const roadmapProjects = useMemo<EnvironmentProject[]>(
+    () =>
+      projects
+        .filter((p) => p.path && p.id !== '__no_folder__')
+        .map((p) => ({ environmentId: LOCAL_ENVIRONMENT_ID, id: p.id, title: p.name, workspaceRoot: p.path })),
+    [projects]
+  );
+  // Only rebuilt while Home is on screen, and kept identical when nothing the dashboard reads changed
+  // (sessions update on every streamed chunk).
+  const roadmapShellsRef = useRef<{ key: string; shells: RoadmapThreadShell[] }>({ key: '', shells: [] });
+  const roadmapThreadShells = useMemo(() => {
+    if (!showHome) return roadmapShellsRef.current.shells;
+    const shells: RoadmapThreadShell[] = [];
+    for (const s of sessions) {
+      if (s.originToolUseId) continue;
+      shells.push({
+        environmentId: LOCAL_ENVIRONMENT_ID,
+        id: s.id,
+        projectId: s.projectId,
+        title: s.title,
+        provider: s.provider,
+        model: s.model,
+        activity: sessionActivity(s, Boolean(pendingConfirmations[s.id]?.length)),
+        archived: Boolean(s.archived),
+        updatedAt: s.lastMessageAt || s.createdAt || 0,
+        ...(s.worktree
+          ? { worktreePath: s.worktree.path, branch: s.worktree.branch }
+          : s.cwd
+            ? { worktreePath: s.cwd }
+            : {}),
+      });
+    }
+    const key = JSON.stringify(shells);
+    if (key === roadmapShellsRef.current.key) return roadmapShellsRef.current.shells;
+    roadmapShellsRef.current = { key, shells };
+    return shells;
+  }, [showHome, sessions, pendingConfirmations]);
+  const roadmapProviders = useMemo<ReadonlySet<RoadmapProviderId> | null>(() => {
+    if (providerStatuses.length === 0 || codexSignedIn === null) return null;
+    const out = new Set<RoadmapProviderId>();
+    for (const st of providerStatuses) {
+      if (st.available && (st.provider === 'claude' || st.provider === 'antigravity')) out.add(st.provider);
+    }
+    if (codexSignedIn) out.add('codex');
+    return out;
+  }, [providerStatuses, codexSignedIn]);
+  const roadmapVoice = useMemo(() => resolveVoiceSettings(settings.voiceDictation), [settings.voiceDictation]);
+
+  // The PM pane's embedded chat: one session at a time, so its handlers read the id from a ref.
+  const embeddedChatIdRef = useRef<string | null>(null);
+  const embeddedSend = useStableHandler((prompt: string, overrides: SendOverrides) =>
+    embeddedChatIdRef.current ? handleSendMessageFor(embeddedChatIdRef.current, prompt, overrides) : Promise.resolve()
+  );
+  const embeddedQueue = useStableHandler((item: Omit<QueuedPromptItem, 'id'>) => {
+    if (embeddedChatIdRef.current) handleQueueMessageFor(embeddedChatIdRef.current, item);
+  });
+  const embeddedRemoveQueued = useStableHandler((qid: string) => {
+    if (embeddedChatIdRef.current) handleRemoveQueuedMessage(embeddedChatIdRef.current, qid);
+  });
+  const embeddedSendQueuedNow = useStableHandler((qid: string) => {
+    if (embeddedChatIdRef.current) void handleSendQueuedNow(embeddedChatIdRef.current, qid);
+  });
+  const embeddedClearQueue = useStableHandler(() => {
+    if (embeddedChatIdRef.current) handleClearQueue(embeddedChatIdRef.current);
+  });
+  const embeddedStop = useStableHandler(() => {
+    if (embeddedChatIdRef.current) void window.commandDeck.stopSession(embeddedChatIdRef.current);
+  });
+  const embeddedUpdateConfig = useStableHandler((patch: ConfigPatch) => {
+    if (embeddedChatIdRef.current) void handleUpdateSessionConfigFor(embeddedChatIdRef.current, patch);
+  });
+  const embeddedOpenFilePath = useStableHandler((fp: string) => {
+    const s = sessionsRef.current.find((x) => x.id === embeddedChatIdRef.current);
+    handleOpenFilePath(fp, s?.cwd || projectsRef.current.find((p) => p.id === s?.projectId)?.path);
+  });
+  const embeddedCompact = useStableHandler(async () => {
+    if (embeddedChatIdRef.current) await window.commandDeck.compactSession(embeddedChatIdRef.current);
+  });
+  const embeddedClear = useStableHandler(async () => {
+    if (!embeddedChatIdRef.current) return;
+    const updated = await window.commandDeck.clearSessionMessages(embeddedChatIdRef.current);
+    if (updated) setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+  });
+  const embeddedOpenInMain = useStableHandler((sid: string) => {
+    setActiveSessionId(sid);
+    setFocusedPane('primary');
+  });
+
+  const roadmapHost = useMemo<RoadmapHostValue>(
+    () => ({
+      projects: roadmapProjects,
+      threadShells: roadmapThreadShells,
+      availableProviders: roadmapProviders,
+      voice: roadmapVoice,
+      usageSummary,
+      refreshUsage: async () => {
+        const u = await window.commandDeck.getUsageAnalytics({
+          timeframe: '90d',
+          providerFilter: 'all',
+          projectFilter: 'all',
+          forceRefresh: true,
+        });
+        setUsageSummary(u);
+        writeCachedUsageSummary(u);
+      },
+      openSession: (sid) => {
+        setActiveSessionId(sid);
+        setFocusedPane('primary');
+      },
+      renderSessionChat: (sid, opts) => {
+        const sess = sessions.find((s) => s.id === sid);
+        if (!sess) return null;
+        embeddedChatIdRef.current = sid;
+        if (sess.messagesLoaded === false) queueMicrotask(() => ensureSessionLoaded(sid));
+        const proj = projects.find((p) => p.id === sess.projectId) || null;
+        return (
+          <ErrorBoundary label="PM chat" className="m-3 self-start flex-1">
+            <ChatCanvas
+              projects={projects}
+              selectedDraftProjectId={null}
+              onSelectDraftProject={noopSelectDraft}
+              project={proj}
+              session={sess}
+              parentSession={null}
+              childSessions={EMPTY_SESSIONS}
+              settings={settings}
+              wallpaperDataUrl={null}
+              providerStatuses={providerStatuses}
+              ollamaModels={ollamaModels}
+              queuedMessages={queuedBySession[sid] || EMPTY_QUEUE}
+              pendingConfirmation={pendingConfirmations[sid]?.[0] || null}
+              onRespondConfirmation={handleRespondConfirmation}
+              isSplitPane
+              isFocusedPane
+              loadFailed={Boolean(loadFailedIds[sid])}
+              onRetryLoad={ensureSessionLoaded}
+              onSelectSession={embeddedOpenInMain}
+              onSendMessage={embeddedSend}
+              onQueueMessage={embeddedQueue}
+              onRemoveQueuedMessage={embeddedRemoveQueued}
+              onSendQueuedNow={embeddedSendQueuedNow}
+              onClearQueue={embeddedClearQueue}
+              onStartNewFromDraft={stableStartNewFromDraft}
+              onStopSession={embeddedStop}
+              onUpdateConfig={embeddedUpdateConfig}
+              onRememberDefaults={rememberDefaults}
+              defaultDraftConfig={defaultDraftConfig}
+              onAddProject={stableAddProject}
+              onOpenImportClaude={openImportClaude}
+              onOpenThemes={openThemes}
+              onOpenFilePath={embeddedOpenFilePath}
+              onCompactSession={embeddedCompact}
+              onClearSession={embeddedClear}
+              onAnnotateImage={annotateImage}
+              onCompareImage={stableCompareImage}
+              externalPromptInsert={opts.promptInsert}
+              onPromptChange={opts.onPromptChange}
+              hideTopBar
+            />
+          </ErrorBoundary>
+        );
+      },
+      stageComposerText: (sid, text) => {
+        setActiveSessionId(sid);
+        setFocusedPane('primary');
+        setExternalPromptInsert({ text, nonce: Date.now() });
+      },
+      startSession: async (input) => {
+        const provider = input.provider as ProviderId;
+        const effort = input.effort as EffortLevel;
+        try {
+          const sess = await window.commandDeck.createSession({
+            projectId: input.projectId,
+            title: input.title,
+            provider,
+            model: input.model,
+            effort,
+            ...(provider === 'codex' ? { codexEffort: input.effort } : {}),
+            permissionMode: 'auto',
+          });
+          setSessions((prev) => (prev.some((s) => s.id === sess.id) ? prev : [sess, ...prev]));
+          const res = await window.commandDeck.sendMessage({
+            sessionId: sess.id,
+            prompt: input.prompt,
+            provider,
+            model: input.model,
+            effort,
+            permissionMode: 'auto',
+          });
+          if (!res.ok) console.warn('PM agent message failed', res.error);
+          return sess;
+        } catch (err) {
+          console.error('PM agent start failed', err);
+          return null;
+        }
+      },
+      setSessionModel: (sid, provider, model, effort) => {
+        void window.commandDeck
+          .updateSessionConfig(sid, {
+            provider,
+            model,
+            effort: effort as EffortLevel,
+            ...(provider === 'codex' ? { codexEffort: effort } : {}),
+          })
+          .then((updated) => {
+            if (updated) setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+          })
+          .catch(() => {});
+      },
+      kickOffDraft: async (input) => {
+        const res = await window.commandDeck.roadmapKickoff({
+          projectId: input.projectId,
+          title: input.title,
+          provider: input.provider,
+          model: input.model,
+          effort: input.effort,
+        });
+        if (!res.ok) {
+          console.error('Roadmap kickoff failed', res.error);
+          return null;
+        }
+        setActiveSessionId(res.sessionId);
+        setFocusedPane('primary');
+        setExternalPromptInsert({ text: input.prompt, nonce: Date.now() });
+        return { sessionId: res.sessionId };
+      },
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      roadmapProjects,
+      roadmapThreadShells,
+      roadmapProviders,
+      roadmapVoice,
+      usageSummary,
+      showHome ? sessions : null,
+      showHome ? queuedBySession : null,
+      showHome ? pendingConfirmations : null,
+      showHome ? loadFailedIds : null,
+      projects,
+      settings,
+      providerStatuses,
+      ollamaModels,
+      defaultDraftConfig,
+    ]
+  );
+
   // Dock panel
   const closeAllDockTabs = useCallback(() => {
     setDockTabs([]);
@@ -2092,35 +2360,16 @@ export default function App() {
           )}
           <button
             type="button"
-            onClick={handleOpenProjectManager}
-            className={`relative flex items-center gap-1.5 px-2 py-1 rounded border text-[12px] transition-colors ${
-              pmWindowOpen
+            onClick={handleOpenHome}
+            className={`flex items-center gap-1.5 px-2 py-1 rounded border text-[12px] transition-colors ${
+              showHome
                 ? 'bg-emerald-500/18 border-emerald-400/35 text-emerald-200 hover:bg-emerald-500/25'
-                : pmAttention.total > 0
-                  ? 'bg-amber-500/12 border-amber-400/35 text-amber-100 hover:bg-amber-500/20'
-                  : 'border-white/[0.07] bg-white/[0.03] text-slate-300 hover:bg-white/[0.08] hover:text-white'
+                : 'border-white/[0.07] bg-white/[0.03] text-slate-300 hover:bg-white/[0.08] hover:text-white'
             }`}
-            title={(() => {
-              if (pmAttention.total === 0) return 'Project Manager pop-out window (Ctrl+Shift+M)';
-              const allItems = Object.values(pmAttention.byProject).flat();
-              const decisions = allItems.filter((i) => i.kind === 'decision').length;
-              const playChecks = allItems.filter((i) => i.kind === 'play_check').length;
-              const merges = allItems.filter((i) => i.kind === 'merge_ready').length;
-              const parts = [
-                decisions ? `${decisions} decision${decisions === 1 ? '' : 's'}` : '',
-                playChecks ? `${playChecks} play check${playChecks === 1 ? '' : 's'}` : '',
-                merges ? `${merges} merge ready` : '',
-              ].filter(Boolean);
-              return `Project Manager (Ctrl+Shift+M) — ${parts.join(' · ')}`;
-            })()}
+            title="Home: roadmap dashboard (Ctrl+Shift+M)"
           >
-            <Briefcase className="w-3.5 h-3.5 text-emerald-300" />
-            <span>PM</span>
-            {pmAttention.total > 0 && (
-              <span className="min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-[#0b0e14] text-[10px] font-bold leading-4 text-center">
-                {pmAttention.total > 9 ? '9+' : pmAttention.total}
-              </span>
-            )}
+            <House className="w-3.5 h-3.5 text-emerald-300" />
+            <span>Home</span>
           </button>
           <button
             type="button"
@@ -2219,6 +2468,8 @@ export default function App() {
           onToggleProject={sidebarToggleProject}
           onReorderProjects={sidebarReorderProjects}
           onOpenNewSessionScreen={sidebarNewSessionScreen}
+          onOpenHome={handleOpenHome}
+          homeActive={showHome}
           onNewSession={sidebarNewSession}
           onDeleteSession={sidebarDeleteSession}
           onRenameSession={sidebarRenameSession}
@@ -2229,6 +2480,15 @@ export default function App() {
         <div className="flex-1 flex min-w-0 h-full overflow-hidden">
           <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
           <div className="flex-1 flex min-w-0 min-h-0 overflow-hidden">
+          {showHome ? (
+            <ErrorBoundary label="home" className="m-4 self-start flex-1">
+              <Suspense fallback={null}>
+                <RoadmapHostProvider value={roadmapHost}>
+                  <RoadmapPage />
+                </RoadmapHostProvider>
+              </Suspense>
+            </ErrorBoundary>
+          ) : (
           <ErrorBoundary label="chat pane" className="m-4 self-start flex-1">
             <ChatCanvas
               projects={projects}
@@ -2282,6 +2542,7 @@ export default function App() {
               externalPromptInsert={focusedPane === 'primary' ? externalPromptInsert : null}
             />
           </ErrorBoundary>
+          )}
 
           {secondarySession && (
             <div className="flex-1 flex min-w-0 h-full overflow-hidden border-l border-white/[0.1]">
@@ -2405,6 +2666,8 @@ export default function App() {
           )}
         </div>
 
+        {/* Home has its own right-hand PM pane, so the chat inspector stays hidden there */}
+        {!showHome && (
         <ErrorBoundary label="inspector panel" className="m-4 self-start w-[260px]">
           <InspectorPanel
             activeTab={inspectorTab}
@@ -2436,6 +2699,7 @@ export default function App() {
             onCommit={inspectorCommit}
           />
         </ErrorBoundary>
+        )}
       </div>
 
       {/* End-to-end pairing approval for Chud Code Mobile */}
@@ -2457,14 +2721,7 @@ export default function App() {
 
       {/* Approval cards for session tools (set_session_model, archive_session, start_session offers) */}
       <SessionApprovalCard
-        onOpenSession={(id) => {
-          const s = sessionsRef.current.find((x) => x.id === id);
-          if (s?.isProjectManager) {
-            void window.commandDeck.openProjectManager(s.projectId);
-          } else {
-            setActiveSessionId(id);
-          }
-        }}
+        onOpenSession={(id) => setActiveSessionId(id)}
       />
 
       {/* Settings / Themes Modal */}
@@ -2521,7 +2778,7 @@ export default function App() {
         onPreviewFile={(fp) => handleOpenFilePath(fp, activeProject?.path)}
         onToggleBrowser={handleToggleBrowser}
         onToggleFileBrowser={handleToggleFileBrowser}
-        onOpenProjectManager={handleOpenProjectManager}
+        onOpenHome={handleOpenHome}
         onOpenImageCompare={() => void handleOpenCompareModal()}
         onSelectSession={(sid, split) => {
           if (split) {
@@ -2533,8 +2790,7 @@ export default function App() {
           }
         }}
         onNewSessionInProject={(pid) => {
-          setDraftProjectId(pid);
-          setActiveSessionId(null);
+          openNewChatDraft(pid);
           setFocusedPane('primary');
         }}
         onToggleSplit={handleToggleSplit}
@@ -2570,8 +2826,7 @@ export default function App() {
           onCreated={(proj, warning) => {
             setNewProjectOpen(false);
             setProjects((prev) => (prev.some((p) => p.id === proj.id) ? prev : [proj, ...prev]));
-            setDraftProjectId(proj.id);
-            setActiveSessionId(null);
+            openNewChatDraft(proj.id);
             if (warning) window.alert(warning);
           }}
         />

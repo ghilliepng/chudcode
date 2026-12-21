@@ -16,6 +16,7 @@ import {
   Plus,
   Search,
   SquarePen,
+  House,
   Trash2,
   Undo2,
   X,
@@ -99,6 +100,9 @@ export interface ThreadsSidebarProps {
   onSelectSession: (sessionId: string) => void;
   onOpenSplitSession?: (sessionId: string) => void;
   onOpenNewSessionScreen: () => void;
+  /** Opens the Home (Roadmap) dashboard. */
+  onOpenHome?: () => void;
+  homeActive?: boolean;
   onNewSession: (projectId: string, parentId?: string) => void;
   onDeleteSession: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, title: string) => void;
@@ -225,6 +229,8 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
   onSelectSession,
   onOpenSplitSession,
   onOpenNewSessionScreen,
+  onOpenHome,
+  homeActive,
   onNewSession,
   onDeleteSession,
   onRenameSession,
@@ -303,13 +309,10 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
   // Nested sub-sessions map & descendant attention bubbling
   const { childrenByParent, descendantAttnByParent, descendantConfirmSet, runningKidsByParent } =
     useMemo(() => {
-      const pmIds = new Set<string>();
-      for (const s of sessions) if (s.isProjectManager) pmIds.add(s.id);
-
       const kids = new Map<string, Session[]>();
       for (const s of sessions) {
-        if (s.originToolUseId || s.archived || s.isProjectManager) continue;
-        if (s.parentId && !pmIds.has(s.parentId)) {
+        if (s.originToolUseId || s.archived) continue;
+        if (s.parentId) {
           const list = kids.get(s.parentId) || [];
           list.push(s);
           kids.set(s.parentId, list);
@@ -1323,6 +1326,20 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
                 onAddProject={onAddProject}
                 onNewProject={onNewProject}
               />
+            )}
+
+            {onOpenHome && (
+              <button
+                type="button"
+                onClick={onOpenHome}
+                title="Home: roadmap dashboard (Ctrl+Shift+M)"
+                aria-label="Home"
+                className={`h-7 w-7 inline-flex items-center justify-center rounded-md transition-colors ${
+                  homeActive ? 'bg-white/[0.11] text-white' : 'text-slate-300 hover:bg-white/[0.08] hover:text-white'
+                }`}
+              >
+                <House className="w-4 h-4" />
+              </button>
             )}
 
             <button

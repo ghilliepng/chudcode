@@ -29,7 +29,6 @@ function sidebarSignature(s: Session): readonly unknown[] {
     s.subagentRole,
     s.originToolUseId,
     (s as { archived?: boolean }).archived,
-    s.isProjectManager,
     isResumeScheduled(s.autoResume) ? s.autoResume!.at : 0,
     s.createdAt,
     sessionOrderKey(s),

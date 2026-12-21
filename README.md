@@ -14,4 +14,4 @@ Windows desktop control center for **Claude Code**, **Antigravity CLI (Gemini 4 
 4. Click **Add Project Folder** (or **Import existing sessions (Claude, GPT, Gemini)** on the home screen) to start working.
 
 ## License
-GNU General Public License v3.0 or later — see [LICENSE](LICENSE).
+GNU General Public License v3.0 or later — see [LICENSE](LICENSE). The Home dashboard is adapted from MIT-licensed code; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

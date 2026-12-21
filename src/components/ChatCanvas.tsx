@@ -265,10 +265,13 @@ interface Props {
   onCompareImage?: (src: string, name?: string) => void;
   externalAttachments?: ChatFileAttachment[];
   onConsumeExternalAttachments?: () => void;
-  externalPromptInsert?: { text: string; nonce: number } | null;
-  /** Hide the top session title bar (used inside the dedicated Project Manager pop-out window). */
+  /** Text added to the composer (appended, or replacing it when `replace` is set). */
+  externalPromptInsert?: { text: string; nonce: number; replace?: boolean } | null;
+  /** Called with the composer text whenever it changes (the Home dashboard's embedded PM chat). */
+  onPromptChange?: (text: string) => void;
+  /** Hide the top session title bar (used by the chat embedded in the Home dashboard's PM pane). */
   hideTopBar?: boolean;
-  /** Limit the model picker to Claude models (used by the Project Manager session). */
+  /** Limit the model picker to Claude models. */
   claudeOnly?: boolean;
   /** Custom empty-thread welcome content when the session has 0 messages. */
   emptyState?: React.ReactNode;
@@ -2030,6 +2033,7 @@ const ChatCanvasInner: React.FC<Props> = ({
   externalAttachments,
   onConsumeExternalAttachments,
   externalPromptInsert,
+  onPromptChange,
   hideTopBar,
   claudeOnly,
   emptyState,
@@ -2470,10 +2474,21 @@ const ChatCanvasInner: React.FC<Props> = ({
   }, [externalAttachments, onConsumeExternalAttachments]);
 
   useEffect(() => {
-    if (!externalPromptInsert?.text) return;
-    setPrompt((prev) => (prev ? `${prev}\n\n${externalPromptInsert.text}` : externalPromptInsert.text));
+    if (!externalPromptInsert) return;
+    if (externalPromptInsert.replace) {
+      setPrompt(externalPromptInsert.text);
+    } else {
+      if (!externalPromptInsert.text) return;
+      setPrompt((prev) => (prev ? `${prev}\n\n${externalPromptInsert.text}` : externalPromptInsert.text));
+    }
     requestAnimationFrame(() => textareaRef.current?.focus());
   }, [externalPromptInsert?.nonce]);
+
+  const onPromptChangeRef = useRef(onPromptChange);
+  onPromptChangeRef.current = onPromptChange;
+  useEffect(() => {
+    onPromptChangeRef.current?.(prompt);
+  }, [prompt]);
 
   const lastScrollTopRef = useRef(0);
   const contentRef = useRef<HTMLDivElement | null>(null);

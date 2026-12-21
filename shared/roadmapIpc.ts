@@ -1,0 +1,198 @@
+/**
+ * Renderer ↔ main contract for the Roadmap dashboard. The fork sent these over its WebSocket
+ * (projects.readFile / projects.writeFile with `roadmapStarts` and `expectedRoadmap`); here they are
+ * IPC calls, and every request is checked by `validateRoadmapWrite` before the main process acts.
+ */
+
+/** The fork's `roadmapStarts`: which tasks to (re)register for auto-start plus the host settings snapshot. */
+export interface RoadmapStartsSettings {
+  readonly ids: readonly string[];
+  /** CPU, GPU, RAM capacity in profile units. */
+  readonly capacity: readonly [number, number, number];
+  readonly windows: readonly {
+    readonly days: readonly number[];
+    readonly start: string;
+    readonly end: string;
+    readonly mode: 'exclusive' | 'light-only';
+  }[];
+  readonly quota: Readonly<Record<string, number>>;
+  readonly paceOnly?: boolean;
+  readonly paceDelta?: Readonly<Record<string, number>>;
+  readonly preferredModel?: string;
+  readonly paused?: boolean;
+}
+
+export interface RoadmapReadResult {
+  readonly exists: boolean;
+  readonly contents: string | null;
+}
+
+export interface RoadmapWriteRequest {
+  readonly projectId: string;
+  readonly contents: string;
+  /** The file as the dashboard last read it (null = it did not exist). The write fails if it changed. */
+  readonly expectedRoadmap: string | null;
+  readonly roadmapStarts?: RoadmapStartsSettings;
+}
+
+export type RoadmapWriteResult = { readonly ok: true } | { readonly ok: false; readonly error: string };
+
+/** Direct "Kick off": a worker session in a fresh worktree, its prompt left in the composer. */
+export interface RoadmapKickoffRequest {
+  readonly projectId: string;
+  readonly title: string;
+  readonly provider: 'claude' | 'codex' | 'antigravity';
+  readonly model: string;
+  readonly effort: string;
+}
+
+export type RoadmapKickoffResult =
+  | { readonly ok: true; readonly sessionId: string }
+  | { readonly ok: false; readonly error: string };
+
+/** Live host status for the dashboard (scheduler state and the last PC sample). */
+export interface RoadmapHostStatus {
+  readonly running: boolean;
+  readonly lastPassAt: number | null;
+  readonly lastError: string | null;
+  readonly policyPath: string | null;
+  readonly telemetry: {
+    readonly cpu: number;
+    readonly ram: number;
+    readonly diskGB: number;
+    readonly gpu: number | null;
+    readonly vramMB: number | null;
+    readonly processes: readonly string[];
+    readonly at: string;
+  } | null;
+}
+
+const MAX_ROADMAP_BYTES = 8 * 1024 * 1024;
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/;
+const MODEL_KEY_RE = /^[a-z][a-z0-9-]{0,39}$/;
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function finiteIn(v: unknown, min: number, max: number): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
+}
+
+function numberRecord(v: unknown, min: number, max: number): Record<string, number> | null {
+  if (!isRecord(v)) return null;
+  const out: Record<string, number> = {};
+  const entries = Object.entries(v);
+  if (entries.length > 32) return null;
+  for (const [k, n] of entries) {
+    if (!MODEL_KEY_RE.test(k) || !finiteIn(n, min, max)) return null;
+    out[k] = n;
+  }
+  return out;
+}
+
+function validateStarts(raw: unknown): RoadmapStartsSettings | string {
+  if (!isRecord(raw)) return 'roadmapStarts must be an object';
+  const ids = raw.ids;
+  if (!Array.isArray(ids) || ids.length > 500 || !ids.every((id) => typeof id === 'string' && ID_RE.test(id))) {
+    return 'roadmapStarts.ids must be task ids';
+  }
+  const cap = raw.capacity;
+  if (!Array.isArray(cap) || cap.length !== 3 || !cap.every((n) => finiteIn(n, 0, 1000))) {
+    return 'roadmapStarts.capacity must be three numbers';
+  }
+  const windows = raw.windows;
+  if (!Array.isArray(windows) || windows.length > 64) return 'roadmapStarts.windows must be a list';
+  const outWindows: RoadmapStartsSettings['windows'][number][] = [];
+  for (const w of windows) {
+    if (!isRecord(w)) return 'Invalid availability window';
+    const days = w.days;
+    if (
+      !Array.isArray(days) ||
+      days.length > 7 ||
+      !days.every((d) => typeof d === 'number' && Number.isInteger(d) && d >= 0 && d <= 6) ||
+      typeof w.start !== 'string' ||
+      typeof w.end !== 'string' ||
+      !TIME_RE.test(w.start) ||
+      !TIME_RE.test(w.end) ||
+      (w.mode !== 'exclusive' && w.mode !== 'light-only')
+    ) {
+      return 'Invalid availability window';
+    }
+    outWindows.push({ days: [...(days as number[])], start: w.start, end: w.end, mode: w.mode });
+  }
+  const quota = numberRecord(raw.quota, 0, 1000);
+  if (!quota) return 'roadmapStarts.quota must map model keys to numbers';
+  const out: {
+    ids: string[];
+    capacity: [number, number, number];
+    windows: RoadmapStartsSettings['windows'][number][];
+    quota: Record<string, number>;
+    paceOnly?: boolean;
+    paceDelta?: Record<string, number>;
+    preferredModel?: string;
+    paused?: boolean;
+  } = {
+    ids: [...(ids as string[])],
+    capacity: [cap[0] as number, cap[1] as number, cap[2] as number],
+    windows: outWindows,
+    quota,
+  };
+  if (raw.paceOnly !== undefined) {
+    if (typeof raw.paceOnly !== 'boolean') return 'paceOnly must be a boolean';
+    out.paceOnly = raw.paceOnly;
+  }
+  if (raw.paceDelta !== undefined) {
+    const pd = numberRecord(raw.paceDelta, -1000, 1000);
+    if (!pd) return 'paceDelta must map model keys to numbers';
+    out.paceDelta = pd;
+  }
+  if (raw.preferredModel !== undefined) {
+    if (typeof raw.preferredModel !== 'string' || !MODEL_KEY_RE.test(raw.preferredModel)) return 'Invalid preferredModel';
+    out.preferredModel = raw.preferredModel;
+  }
+  if (raw.paused !== undefined) {
+    if (typeof raw.paused !== 'boolean') return 'paused must be a boolean';
+    out.paused = raw.paused;
+  }
+  return out;
+}
+
+/** Checks a renderer write request field by field; returns the clean request or an error message. */
+export function validateRoadmapWrite(raw: unknown): RoadmapWriteRequest | string {
+  if (!isRecord(raw)) return 'Invalid request';
+  if (typeof raw.projectId !== 'string' || !raw.projectId || raw.projectId.length > 200) return 'Invalid project';
+  if (typeof raw.contents !== 'string' || raw.contents.length > MAX_ROADMAP_BYTES) return 'Invalid roadmap contents';
+  if (raw.expectedRoadmap !== null && (typeof raw.expectedRoadmap !== 'string' || raw.expectedRoadmap.length > MAX_ROADMAP_BYTES)) {
+    return 'Invalid expected roadmap';
+  }
+  let doc: unknown;
+  try {
+    doc = JSON.parse(raw.contents.replace(/^﻿/, ''));
+  } catch {
+    return 'Roadmap is not valid JSON';
+  }
+  if (!isRecord(doc) || doc.version !== 1 || !Array.isArray(doc.milestones)) return 'Invalid roadmap';
+  const out: { projectId: string; contents: string; expectedRoadmap: string | null; roadmapStarts?: RoadmapStartsSettings } = {
+    projectId: raw.projectId,
+    contents: raw.contents,
+    expectedRoadmap: raw.expectedRoadmap as string | null,
+  };
+  if (raw.roadmapStarts !== undefined) {
+    const starts = validateStarts(raw.roadmapStarts);
+    if (typeof starts === 'string') return starts;
+    out.roadmapStarts = starts;
+  }
+  return out;
+}
+
+export function validateRoadmapKickoff(raw: unknown): RoadmapKickoffRequest | string {
+  if (!isRecord(raw)) return 'Invalid request';
+  if (typeof raw.projectId !== 'string' || !raw.projectId || raw.projectId.length > 200) return 'Invalid project';
+  if (typeof raw.title !== 'string' || !raw.title.trim() || raw.title.length > 200) return 'Invalid title';
+  if (raw.provider !== 'claude' && raw.provider !== 'codex' && raw.provider !== 'antigravity') return 'Invalid provider';
+  if (typeof raw.model !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/.test(raw.model)) return 'Invalid model';
+  if (typeof raw.effort !== 'string' || !/^(low|medium|high|xhigh|max)$/.test(raw.effort)) return 'Invalid effort';
+  return { projectId: raw.projectId, title: raw.title.trim(), provider: raw.provider, model: raw.model, effort: raw.effort };
+}

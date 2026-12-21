@@ -1,6 +1,14 @@
 import type { VoiceDictationSettings, VoiceModelKey } from './voice';
 import type { CodexSkillInfo, CodexStatus } from './codex';
 import type { ModelCatalog } from './modelCatalog';
+import type {
+  RoadmapHostStatus,
+  RoadmapKickoffRequest,
+  RoadmapKickoffResult,
+  RoadmapReadResult,
+  RoadmapWriteRequest,
+  RoadmapWriteResult,
+} from './roadmapIpc';
 
 export type ProviderId = 'claude' | 'antigravity' | 'gemini' | 'ollama' | 'codex';
 
@@ -262,8 +270,6 @@ export interface Session {
   /** Hidden from the sidebar (archive_session); unarchive_session clears it. */
   archived?: boolean;
   archivedAt?: number;
-  /** Persistent Project Manager session for this project: hidden from sidebar, never archived or auto-closed. */
-  isProjectManager?: boolean;
   /** Working folder for this session's CLI process when it isn't the project folder (e.g. a git worktree). */
   cwd?: string;
   /** Set when Chud Code created a git worktree for this session (start_session use_worktree). */
@@ -294,7 +300,7 @@ export interface Session {
     timestamp: number;
     isError?: boolean;
   };
-  /** Compact tail excerpt of the last non-empty assistant reply (used by Project Manager summaries without disk reads). */
+  /** Compact tail excerpt of the last non-empty assistant reply (for summaries without disk reads). */
   lastAssistantPreview?: string;
   /** Normalised attachment paths referenced in this session's messages (for read allowlist checks). */
   attachmentPaths?: string[];
@@ -710,8 +716,6 @@ export interface AppSettings {
   openaiKeyFile?: string;
   /** Name of an environment variable holding the API key; wins over the file when set. */
   openaiKeyEnv?: string;
-  /** Saved pop-out Project Manager window state (bounds, pin-on-top, last picked project). */
-  pmWindow?: PmWindowSettings;
   customCliPaths: Partial<Record<ProviderId, string>>;
   budgets: Record<ProviderId, ProviderBudgetConfig>;
   pricing: Record<string, ModelPriceEntry>;
@@ -815,108 +819,6 @@ export interface SessionContextBreakdown {
   };
 }
 
-export interface PmWindowSettings {
-  alwaysOnTop?: boolean;
-  lastProjectId?: string;
-  bounds?: { x: number; y: number; width: number; height: number };
-}
-
-export type PmAttentionKind = 'decision' | 'play_check' | 'merge_ready';
-
-export interface PmAttentionItem {
-  id: string;
-  projectId: string;
-  projectName: string;
-  kind: PmAttentionKind;
-  title: string;
-  detail?: string;
-  sessionId?: string;
-  branch?: string;
-  timestamp?: number;
-}
-
-export interface PmAttentionSummary {
-  total: number;
-  byProject: Record<string, PmAttentionItem[]>;
-  updatedAt: number;
-}
-
-export interface PmGitBranchInfo {
-  name: string;
-  ahead: number;
-  behind: number;
-  subject: string;
-  relativeTime: string;
-}
-
-export interface PmGitState {
-  isRepo: boolean;
-  mainBranch: string;
-  currentBranch: string;
-  changedFilesCount: number;
-  changedFilesSample: GitChangedFile[];
-  mainCommits: GitCommitInfo[];
-  unmergedBranches: PmGitBranchInfo[];
-  worktrees: GitWorktreeInfo[];
-}
-
-export interface PmUsageBar {
-  id: string;
-  shortLabel: string;
-  label: string;
-  provider: 'claude' | 'fable' | 'gemini' | 'other';
-  leftPct: number;
-  usedPct: number;
-  resetText?: string;
-  estimated?: boolean;
-}
-
-export interface PmSessionDigestItem {
-  id: string;
-  title: string;
-  status: 'running' | 'idle' | 'error' | 'rate_limited' | 'needs_user';
-  stateDetail?: string;
-  model: string;
-  branch?: string;
-  lastActivityAt: number;
-}
-
-export interface PmStatusFileMeta {
-  relPath: string;
-  chars: number;
-  fullLength: number;
-  truncated: boolean;
-  mtimeMs: number;
-}
-
-export interface PmContextDigest {
-  projectId: string;
-  projectName: string;
-  refreshedAt: number;
-  statusFiles: string[];
-  statusFileMeta: PmStatusFileMeta[];
-  activeSessions: number;
-  runningSessions: number;
-  archivedSessions: number;
-  activeSessionList: PmSessionDigestItem[];
-  gitBranch?: string;
-  mainBranch?: string;
-  unmergedBranches: number;
-  unmergedBranchList: PmGitBranchInfo[];
-  mainCommits: { hash: string; subject: string; relativeTime: string }[];
-  worktrees: number;
-  changedFiles: number;
-  usageSummary: string[];
-  usageBars: PmUsageBar[];
-  attention: PmAttentionItem[];
-}
-
-export interface PmWindowState {
-  open: boolean;
-  alwaysOnTop: boolean;
-  projectId: string | null;
-}
-
 export interface StreamEventPayload {
   type:
     | 'state-sync'
@@ -936,9 +838,6 @@ export interface StreamEventPayload {
     | 'session-approval-requested'
     | 'session-approval-resolved'
     | 'idle-compact-status'
-    | 'pm-attention-updated'
-    | 'pm-select-project'
-    | 'pm-window-state'
     | 'main-focus-session'
     | 'codex-status';
   session?: Session;
@@ -959,8 +858,6 @@ export interface StreamEventPayload {
   remoteStatus?: RemoteControlStatus;
   sessionApproval?: SessionApprovalRequest;
   sessionApprovalId?: string;
-  pmAttention?: PmAttentionSummary;
-  pmWindowState?: PmWindowState;
   /** 'codex-status': Codex CLI path, version, sign-in, models and rate limits. */
   codexStatus?: CodexStatus;
 }
@@ -1298,12 +1195,13 @@ export interface CommandDeckAPI {
   clearSessionMessages: (sessionId: string) => Promise<Session | null>;
   getSessionApprovals: () => Promise<SessionApprovalRequest[]>;
   respondSessionApproval: (approvalId: string, approve: boolean) => Promise<{ ok: boolean }>;
-  openProjectManager: (projectId?: string) => Promise<PmWindowState>;
-  setPmAlwaysOnTop: (alwaysOnTop: boolean) => Promise<PmWindowState>;
-  getPmWindowState: () => Promise<PmWindowState>;
-  getOrCreatePmSession: (projectId: string) => Promise<Session | null>;
-  refreshPmContext: (projectId: string) => Promise<PmContextDigest | null>;
-  getPmAttention: () => Promise<PmAttentionSummary>;
+  /** Roadmap dashboard (Home): ROADMAP.json in a registered project's folder. */
+  roadmapRead: (projectId: string) => Promise<RoadmapReadResult>;
+  /** Writes ROADMAP.json if it still matches expectedRoadmap; with roadmapStarts, also records auto-start approvals. */
+  roadmapWrite: (req: RoadmapWriteRequest) => Promise<RoadmapWriteResult>;
+  /** Direct "Kick off": a worker session in its own worktree (nothing is sent). */
+  roadmapKickoff: (req: RoadmapKickoffRequest) => Promise<RoadmapKickoffResult>;
+  roadmapHostStatus: () => Promise<RoadmapHostStatus>;
   focusMainSession: (sessionId: string) => Promise<void>;
   relaunchApp: () => Promise<void>;
   onStreamEvent: (cb: (event: StreamEventPayload) => void) => () => void;

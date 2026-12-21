@@ -1,0 +1,166 @@
+/**
+ * Host policy, PC telemetry, admission control and local integration for the roadmap scheduler
+ * (ported from the fork's roadmapHost.ts). Git runs with the same hardening as the rest of Chud Code:
+ * a repository's own config cannot start a program (core.fsmonitor off, no terminal prompts).
+ */
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { cpus, freemem, totalmem } from 'node:os';
+import { statfs } from 'node:fs/promises';
+import { type Job, costs, type Profile } from '../../shared/roadmap';
+
+export const run = promisify(execFile);
+
+export async function git(cwd: string, ...args: string[]): Promise<string> {
+  return (
+    await run('git', ['-c', 'core.fsmonitor=false', ...args], {
+      cwd,
+      windowsHide: true,
+      timeout: 60000,
+      maxBuffer: 16 * 1024 * 1024,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    })
+  ).stdout.trim();
+}
+
+export interface Policy {
+  target: string;
+  priority: number;
+  mode: 'manual' | 'assisted' | 'autonomous';
+  gate?: string[];
+  push?: boolean;
+  cleanup?: boolean;
+  allowedTasks: string[];
+}
+
+export interface Config {
+  projects: Record<string, Policy>;
+  capacity: [number, number, number];
+  windows: { days: number[]; start: string; end: string; mode: 'exclusive' | 'light-only' }[];
+  quota: Record<string, number>;
+  paceOnly?: boolean;
+  paceDelta?: Record<string, number>;
+  preferredModel?: string;
+  paused?: boolean;
+  expiresAt: string;
+  maxCpu?: number;
+  maxGpu?: number;
+  maxRam?: number;
+  minDiskGB?: number;
+  minFreeVramMB?: number;
+}
+
+export interface Telemetry {
+  cpu: number;
+  ram: number;
+  diskGB: number;
+  gpu: number | null;
+  vramMB: number | null;
+  processes: string[];
+  at: string;
+}
+
+function sample() {
+  return cpus().reduce(
+    (a, c) => ({
+      idle: a.idle + c.times.idle,
+      total: a.total + Object.values(c.times).reduce((m, n) => m + n, 0),
+    }),
+    { idle: 0, total: 0 }
+  );
+}
+let last = sample();
+
+export async function telemetry(root: string): Promise<Telemetry> {
+  const s = sample(),
+    cpu = Math.round(100 * (1 - (s.idle - last.idle) / Math.max(1, s.total - last.total)));
+  last = s;
+  const disk = await statfs(root);
+  const probe = async (cmd: string, args: string[]) =>
+    run(cmd, args, { windowsHide: true, timeout: 4000 })
+      .then((r) => r.stdout)
+      .catch(() => '');
+  const gpu = (await probe('nvidia-smi', ['--query-gpu=utilization.gpu,memory.free', '--format=csv,noheader,nounits']))
+    .trim()
+    .split(/\r?\n/)
+    .map((row) => row.split(',').map(Number))
+    .filter((row) => row.length === 2 && row.every(Number.isFinite));
+  const processes = (
+    process.platform === 'win32' ? await probe('tasklist', ['/fo', 'csv', '/nh']) : await probe('ps', ['-A', '-o', 'comm='])
+  )
+    .split(/\r?\n/)
+    .map((line) => line.split(',')[0]?.replaceAll('"', '') ?? '')
+    .filter((n) => /^(unity|unrealeditor|blender|cl|clang|shadercompileworker|dotnet)(\.exe)?$/i.test(n));
+  return {
+    cpu,
+    ram: Math.round(100 * (1 - freemem() / totalmem())),
+    diskGB: Math.floor((disk.bavail * disk.bsize) / 1e9),
+    gpu: gpu.length ? Math.max(...gpu.map((r) => r[0]!)) : null,
+    vramMB: gpu.length ? Math.min(...gpu.map((r) => r[1]!)) : null,
+    processes: [...new Set(processes)],
+    at: new Date().toISOString(),
+  };
+}
+
+export function admission(cfg: Config, host: Telemetry, busy: Job[], profile: Profile, now = new Date()): string | null {
+  const time = now.toTimeString().slice(0, 5);
+  for (const w of cfg.windows) {
+    const overnight = w.start >= w.end;
+    const day = (now.getDay() + (overnight && time < w.end ? 6 : 0)) % 7;
+    if (
+      w.days.includes(day) &&
+      (overnight ? time >= w.start || time < w.end : time >= w.start && time < w.end) &&
+      (w.mode === 'exclusive' || profile !== 'light')
+    )
+      return w.mode;
+  }
+  if (host.cpu >= (cfg.maxCpu ?? 95) || host.ram >= (cfg.maxRam ?? 90) || host.diskGB < (cfg.minDiskGB ?? 10))
+    return 'Host under pressure';
+  if (
+    profile !== 'light' &&
+    ((host.gpu ?? (cfg.maxGpu === undefined ? 0 : 100)) >= (cfg.maxGpu ?? 95) || (host.vramMB ?? 0) < (cfg.minFreeVramMB ?? 0))
+  )
+    return 'GPU budget';
+  const cost = costs[profile];
+  if (
+    !cost ||
+    cost.some(
+      (v, i) => !(busy.reduce<number>((n, t) => n + costs[t.operation ?? t.resourceProfile][i]!, v) <= cfg.capacity[i]!)
+    )
+  )
+    return 'Capacity reserved';
+  return null;
+}
+
+export async function integrate(
+  root: string,
+  worker: string,
+  head: string,
+  policy: Policy,
+  revalidate: () => Promise<void>
+): Promise<void> {
+  if (!policy.gate?.length) throw Error('Configure a regression gate');
+  const check = async () => {
+    if ((await git(root, 'branch', '--show-current')) !== policy.target) throw Error('Check out the target branch first');
+    if (
+      (await git(worker, 'rev-parse', 'HEAD')) !== head ||
+      (await git(worker, 'status', '--porcelain')) ||
+      (await git(root, 'status', '--porcelain', '--', ':(exclude)ROADMAP.json'))
+    )
+      throw Error('Changed worktree or target');
+    await git(root, 'merge-base', '--is-ancestor', 'HEAD', head);
+    if (await git(root, 'diff', '--name-only', 'HEAD', head, '--', 'ROADMAP.json')) throw Error('Worker changed the shared roadmap');
+  };
+  await check();
+  await run(policy.gate[0]!, policy.gate.slice(1), {
+    cwd: worker,
+    windowsHide: true,
+    timeout: 3600000,
+    maxBuffer: 16777216,
+  });
+  await check();
+  await revalidate();
+  await git(root, 'merge', '--ff-only', head);
+  if ((await git(root, 'rev-parse', 'HEAD')) !== head) throw Error('Target moved');
+  if (policy.push) await git(root, 'push', 'origin', head + ':refs/heads/' + policy.target);
+}
