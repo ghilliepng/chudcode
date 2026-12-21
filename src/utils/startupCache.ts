@@ -1,4 +1,5 @@
 import { DEFAULT_SETTINGS, THEME_PRESETS } from '../../shared/pricing';
+import { deriveDashboardTokens } from './dashboardTheme';
 import type {
   AppSettings,
   BackdropStyle,
@@ -51,6 +52,9 @@ export function applyThemeCssVars(
   root.style.setProperty('--sidebar-bg', colors.sidebarBg);
   root.style.setProperty('--surface-bg', colors.surfaceBg);
   root.style.setProperty('--text-primary', colors.textPrimary);
+  for (const [name, value] of Object.entries(deriveDashboardTokens(colors))) {
+    root.style.setProperty(name, value);
+  }
   root.style.setProperty('--glass-blur', `${glassBlur}px`);
   root.style.setProperty('--glass-darkness', String(glassDarkness));
 }

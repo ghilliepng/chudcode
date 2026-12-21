@@ -252,7 +252,7 @@ function MapTaskNode({
       )}
       style={{
         borderLeftWidth: "3px",
-        borderLeftColor: pendingDecisions.length > 0 ? "#f59e0b" : live ? "#0ea5e9" : laneAccent,
+        borderLeftColor: pendingDecisions.length > 0 ? "#f59e0b" : live ? "var(--accent)" : laneAccent,
       }}
     >
       {/* Physical Left / Right Connection Ports for SVG Arrows */}
@@ -673,7 +673,7 @@ function ProjectDependencyCanvas({
       edge.highlighted && edge.depState !== "active" ? "text-primary" : "text-muted-foreground";
     const strokeColor =
       edge.depState === "active"
-        ? "#0ea5e9"
+        ? "var(--accent)"
         : edge.depState === "satisfied"
           ? "#10b981"
           : "currentColor";
@@ -744,7 +744,7 @@ function ProjectDependencyCanvas({
         markerHeight="6"
         orient="auto"
       >
-        <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0ea5e9" />
+        <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--accent)" />
       </marker>
       <marker
         id={`${markerPrefix}-${suffix}-dep-done`}

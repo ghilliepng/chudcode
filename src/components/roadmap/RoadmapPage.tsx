@@ -1339,7 +1339,7 @@ export function RoadmapPage() {
   const heroSideBySide = hasLivePace && !burndownCollapsed && !queueExpanded;
 
   return (
-    <div className="roadmap-root flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground">
+    <div className="roadmap-root flex h-full min-h-0 min-w-0 flex-1 flex-col bg-transparent text-foreground">
       <RoadmapToaster />
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* Clean Main Header: Project Switcher + 3 Tabs (Home / Inbox / Burndown) + Creative Actions */}

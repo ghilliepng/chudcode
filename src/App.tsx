@@ -45,6 +45,7 @@ import {
   writeCachedUsageSummary,
 } from './utils/startupCache';
 import { Sidebar } from './components/Sidebar';
+import { ThemeBackdrop } from './components/ThemeBackdrop';
 import { ChatCanvas, type QueuedPromptItem } from './components/ChatCanvas';
 import { InspectorPanel } from './components/InspectorPanel';
 import { NewProjectModal } from './components/NewProjectModal';
@@ -2481,13 +2482,18 @@ export default function App() {
           <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
           <div className="flex-1 flex min-w-0 min-h-0 overflow-hidden">
           {showHome ? (
-            <ErrorBoundary label="home" className="m-4 self-start flex-1">
-              <Suspense fallback={null}>
-                <RoadmapHostProvider value={roadmapHost}>
-                  <RoadmapPage />
-                </RoadmapHostProvider>
-              </Suspense>
-            </ErrorBoundary>
+            <div className="relative flex min-w-0 flex-1 flex-col">
+              <ThemeBackdrop settings={settings} wallpaperDataUrl={wallpaperDataUrl} wide />
+              <div className="relative z-10 flex min-h-0 flex-1 flex-col">
+                <ErrorBoundary label="home" className="m-4 self-start flex-1">
+                  <Suspense fallback={null}>
+                    <RoadmapHostProvider value={roadmapHost}>
+                      <RoadmapPage />
+                    </RoadmapHostProvider>
+                  </Suspense>
+                </ErrorBoundary>
+              </div>
+            </div>
           ) : (
           <ErrorBoundary label="chat pane" className="m-4 self-start flex-1">
             <ChatCanvas
