@@ -22,6 +22,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # History and tags, for the "changes since" list on the release page.
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -112,3 +115,29 @@ jobs:
           else
             gh release upload rolling app-bundle.zip update-manifest.json --clobber
           fi
+
+      # The updater only reads the two files above. This keeps the release page itself current:
+      # GitHub never changes a release's own date, so the title carries the commit and build time.
+      - name: Refresh the release page and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          short="${COMMIT_SHA:0:7}"
+          built="$(date -u '+%d %b %Y %H:%M UTC')"
+          base="$(git describe --tags --abbrev=0 --match 'v*' "$COMMIT_SHA" 2>/dev/null || true)"
+          {
+            echo "The newest build, made automatically from every push to main. Chud Code downloads it by itself on launch."
+            echo
+            echo "**For a fresh install, use the full Windows zip from the [latest version](https://github.com/$GITHUB_REPOSITORY/releases/latest).**"
+            echo
+            echo "Built $built from $COMMIT_SHA."
+            if [ -n "$base" ]; then
+              changes="$(git log --no-merges --max-count=50 --pretty='- %s (%h)' "$base..$COMMIT_SHA")"
+              echo
+              echo "### Changes since $base"
+              echo "${changes:-None yet.}"
+            fi
+          } > notes.md
+          gh release edit rolling --title "Auto-Update Channel (rolling): $short, $built" --notes-file notes.md --latest=false
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/rolling" -f sha="$COMMIT_SHA" -F force=true --silent

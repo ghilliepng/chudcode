@@ -1,0 +1,77 @@
+name: Publish Full Windows Release
+
+# Builds the full Windows download for a version. To release: set the version in package.json
+# (npm version <x.y.z> --no-git-tag-version), commit, then push a matching tag (v<x.y.z>).
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  windows-zip:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Check the tag matches package.json
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::Tag $TAG does not match package.json version $version"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build the app
+        run: npm run build:exe -- --full
+
+      - name: Check the packaged app
+        shell: pwsh
+        run: |
+          $app = 'release/Chud Code'
+          foreach ($f in 'Chud Code.exe', 'resources/app/dist/index.html', 'resources/app/dist-electron/main.cjs', 'resources/app/dist-electron/preload.cjs', 'resources/app/dist-mobile/index.html') {
+            if (-not (Test-Path "$app/$f")) { throw "Missing $f" }
+          }
+          $info = Get-Content "$app/resources/app/build-info.json" -Raw | ConvertFrom-Json
+          if ($info.commit -ne $env:GITHUB_SHA) { throw "Built from $($info.commit), expected $env:GITHUB_SHA" }
+          $exe = (Get-Item "$app/Chud Code.exe").VersionInfo
+          if ($exe.ProductName -ne 'Chud Code') { throw "The exe has no Chud Code icon or details ($($exe.ProductName))" }
+
+      - name: Zip and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip="Chud-Code-$TAG-win-x64.zip"
+          (cd release && 7z a -tzip -mx=7 "../$zip" "Chud Code" > /dev/null)
+          previous="$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_SHA^" 2>/dev/null || true)"
+          {
+            echo 'Extract the zip and run `Chud Code/Chud Code.exe`. It checks for newer builds on launch.'
+            if [ -n "$previous" ]; then
+              echo
+              echo "### Changes since $previous"
+              git log --no-merges --pretty='- %s (%h)' "$previous..$GITHUB_SHA"
+            fi
+          } > notes.md
+          gh release create "$TAG" "$zip" --verify-tag --latest --title "Chud Code $TAG" --notes-file notes.md
