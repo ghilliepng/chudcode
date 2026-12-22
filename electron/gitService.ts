@@ -180,9 +180,17 @@ export const MAX_GIT_CHANGED_FILES = 1000;
  * Parses `git status --porcelain=v2 --branch -z`. '.' (unchanged) maps to ' ', so the status shown is the
  * work-tree letter when set, else the index letter, exactly as with the old v1 output.
  */
-export function parseStatusV2(out: string): { branch: string; oid: string; changedFiles: GitChangedFile[] } {
+export function parseStatusV2(out: string): {
+  branch: string;
+  oid: string;
+  ahead?: number;
+  behind?: number;
+  changedFiles: GitChangedFile[];
+} {
   let branch = '';
   let oid = '';
+  let ahead: number | undefined;
+  let behind: number | undefined;
   const changedFiles: GitChangedFile[] = [];
   const parts = out.split('\0');
   for (let i = 0; i < parts.length; i++) {
@@ -192,6 +200,13 @@ export function parseStatusV2(out: string): { branch: string; oid: string; chang
     if (kind === '#') {
       if (entry.startsWith('# branch.head ')) branch = entry.slice(14).trim();
       else if (entry.startsWith('# branch.oid ')) oid = entry.slice(13).trim();
+      else if (entry.startsWith('# branch.ab ')) {
+        const m = /\+(\d+)\s+-(\d+)/.exec(entry.slice(12));
+        if (m) {
+          ahead = Number(m[1]);
+          behind = Number(m[2]);
+        }
+      }
       continue;
     }
     let xy = '';
@@ -227,7 +242,7 @@ export function parseStatusV2(out: string): { branch: string; oid: string; chang
       staged: indexStatus !== ' ' && indexStatus !== '?',
     });
   }
-  return { branch, oid, changedFiles };
+  return { branch, oid, ahead, behind, changedFiles };
 }
 
 export function parseWorktreeList(wtOut: string, projectPath: string): GitWorktreeInfo[] {
@@ -269,7 +284,7 @@ export async function getGitInfo(projectPath: string): Promise<GitInfo> {
       runGit(projectPath, ['worktree', 'list', '--porcelain']).catch(() => ''),
     ]);
 
-    const { branch, changedFiles } = parseStatusV2(statusOut);
+    const { branch, ahead, behind, changedFiles } = parseStatusV2(statusOut);
 
     const recentCommits: GitCommitInfo[] = logOut
       .split(/\r?\n/)
@@ -284,6 +299,8 @@ export async function getGitInfo(projectPath: string): Promise<GitInfo> {
       // A detached HEAD is reported as 'HEAD' (what `rev-parse --abbrev-ref` used to say).
       branch: !branch || branch === '(detached)' ? 'HEAD' : branch,
       headShort: recentCommits[0]?.hash || '',
+      ahead,
+      behind,
       worktrees: parseWorktreeList(wtOut, projectPath),
       changedFiles,
       recentCommits,

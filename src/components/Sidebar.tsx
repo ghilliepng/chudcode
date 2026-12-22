@@ -17,13 +17,30 @@ import {
   House,
   Pencil,
 } from 'lucide-react';
-import type { Project, ProjectGroup, ProviderId, ProviderStatus, Session, SessionTriagePatch } from '../../shared/types';
+import type { DotsState, Project, ProjectGroup, ProviderId, ProviderStatus, Session, SessionTriagePatch } from '../../shared/types';
 import { ProviderIcon } from './ProviderIcon';
 import { formatResumeTime, isResumeScheduled } from '../../shared/autoResume';
 import { sessionOrderKey } from '../../shared/sessionOrder';
 import { isSessionActivelyWorking } from '../../shared/threadList';
 import { InlineTitleInput } from './InlineTitleInput';
 import { ThreadsSidebar } from './sidebar/ThreadsSidebar';
+
+const SIDEBAR_WIDTH_STORAGE_KEY = 'chudcode.sidebarWidthPx';
+const SIDEBAR_DEFAULT_WIDTH = 312;
+const SIDEBAR_MIN_WIDTH = 248;
+const SIDEBAR_MAX_WIDTH = 440;
+
+function getInitialSidebarWidth(): number {
+  try {
+    const saved = Number(localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY));
+    if (Number.isFinite(saved) && saved >= SIDEBAR_MIN_WIDTH && saved <= SIDEBAR_MAX_WIDTH) {
+      return saved;
+    }
+  } catch {
+    // ignore
+  }
+  return SIDEBAR_DEFAULT_WIDTH;
+}
 
 interface Props {
   projects: Project[];
@@ -52,6 +69,14 @@ interface Props {
   /** Opens the Home (Roadmap) dashboard. */
   onOpenHome?: () => void;
   homeActive?: boolean;
+  /** Toggles the floating Raiden companion widget. */
+  onToggleRaiden?: () => void;
+  dotsOpen?: boolean;
+  dotsCallStatus?: DotsState['callStatus'];
+  dotsMounted?: boolean;
+  dotsEmbedFailed?: boolean;
+  dotsDotName?: string;
+  dotsTimerText?: string;
   onNewSession: (projectId: string, parentId?: string) => void;
   onDeleteSession: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, title: string) => void;
@@ -298,6 +323,13 @@ const SidebarInner: React.FC<Props> = ({
   onOpenNewSessionScreen,
   onOpenHome,
   homeActive,
+  onToggleRaiden,
+  dotsOpen,
+  dotsCallStatus,
+  dotsMounted,
+  dotsEmbedFailed,
+  dotsDotName,
+  dotsTimerText,
   onNewSession,
   onDeleteSession,
   onRenameSession,
@@ -306,6 +338,42 @@ const SidebarInner: React.FC<Props> = ({
   projectGroups = [],
   onUpdateProjectGroups,
 }) => {
+  const [widthPx, setWidthPx] = useState<number>(getInitialSidebarWidth);
+  const [resizing, setResizing] = useState(false);
+  const asideRef = useRef<HTMLElement | null>(null);
+  const dragStartRef = useRef<{ startX: number; startW: number } | null>(null);
+
+  useEffect(() => {
+    if (!resizing) return;
+    const onPointerMove = (e: PointerEvent) => {
+      const st = dragStartRef.current;
+      if (!st) return;
+      const maxAllowed = Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.floor(window.innerWidth * 0.38)));
+      const next = Math.max(SIDEBAR_MIN_WIDTH, Math.min(maxAllowed, st.startW + (e.clientX - st.startX)));
+      setWidthPx(next);
+    };
+    const onPointerUp = () => {
+      setResizing(false);
+      dragStartRef.current = null;
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+    };
+  }, [resizing]);
+
+  useEffect(() => {
+    if (!resizing) {
+      try {
+        localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(Math.round(widthPx)));
+      } catch {
+        // ignore
+      }
+    }
+  }, [resizing, widthPx]);
+
   const [query, setQuery] = useState('');
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [groupNameDraft, setGroupNameDraft] = useState('');
@@ -703,9 +771,23 @@ const SidebarInner: React.FC<Props> = ({
 
   return (
     <aside
-      style={{ backgroundColor: 'var(--sidebar-bg)' }}
-      className="w-[292px] shrink-0 h-full flex flex-col border-r border-white/[0.07] select-none"
+      ref={asideRef}
+      style={{
+        width: `${widthPx}px`,
+        maxWidth: 'min(440px, 38vw)',
+        minWidth: `${SIDEBAR_MIN_WIDTH}px`,
+        backgroundColor: 'var(--sidebar-bg)',
+      }}
+      className="relative shrink-0 h-full flex flex-col border-r border-white/[0.07] select-none"
     >
+      {/* Integrated Chud Code branding at top of sidebar (draggable window region) */}
+      <div className="h-10 shrink-0 flex items-center gap-2.5 px-3.5 titlebar-drag select-none">
+        <img src="./logo.png" alt="Chud Code" className="w-[22px] h-[22px] object-contain shrink-0" />
+        <span className="text-[14.5px] font-semibold tracking-tight text-slate-100 truncate">
+          Chud Code
+        </span>
+      </div>
+
       {sidebarMode !== 'projects' && onUpdateSessionTriage ? (
         <ThreadsSidebar
           projects={projects}
@@ -723,6 +805,13 @@ const SidebarInner: React.FC<Props> = ({
           onOpenNewSessionScreen={onOpenNewSessionScreen}
           onOpenHome={onOpenHome}
           homeActive={homeActive}
+          onToggleRaiden={onToggleRaiden}
+          dotsOpen={dotsOpen}
+          dotsCallStatus={dotsCallStatus}
+          dotsMounted={dotsMounted}
+          dotsEmbedFailed={dotsEmbedFailed}
+          dotsDotName={dotsDotName}
+          dotsTimerText={dotsTimerText}
           onNewSession={onNewSession}
           onDeleteSession={onDeleteSession}
           onRenameSession={onRenameSession}
@@ -731,7 +820,6 @@ const SidebarInner: React.FC<Props> = ({
           onMarkSessionUnread={onMarkSessionUnread}
           onAddProject={onAddProject}
           onNewProject={onNewProject}
-          onSwitchToProjectsMode={() => onSetSidebarMode?.('projects')}
         />
       ) : (
         <>
@@ -979,31 +1067,20 @@ const SidebarInner: React.FC<Props> = ({
         </>
       )}
 
-      {/* Bottom CLI Status Pill */}
-      <div className="p-2.5 border-t border-white/[0.07] bg-black/20">
-        <button
-          type="button"
-          onClick={() => onOpenSettings('clis')}
-          className="w-full flex items-center justify-between px-2 py-1.5 rounded-md bg-white/[0.04] hover:bg-white/[0.08] transition-colors text-[12px]"
-          title="Configure local CLIs"
-        >
-          <div className="flex items-center gap-2">
-            {providerStatuses.map((p) => (
-              <span key={p.provider} className="flex items-center gap-1">
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    p.available ? 'bg-emerald-400' : 'bg-slate-600'
-                  }`}
-                />
-                <span className={p.available ? 'text-slate-200' : 'text-slate-500'}>
-                  {p.provider === 'claude' ? 'Claude' : p.provider === 'ollama' ? 'Qwen' : p.provider === 'codex' ? 'GPT' : 'Gemini'}
-                </span>
-              </span>
-            ))}
-          </div>
-          <span className="text-[11px] text-slate-500">Local</span>
-        </button>
-      </div>
+      {/* Right-Edge Drag Resize Handle */}
+      <div
+        onPointerDown={(e) => {
+          e.preventDefault();
+          const renderedW = asideRef.current?.getBoundingClientRect().width || widthPx;
+          dragStartRef.current = { startX: e.clientX, startW: renderedW };
+          setResizing(true);
+        }}
+        onDoubleClick={() => setWidthPx(SIDEBAR_DEFAULT_WIDTH)}
+        title="Drag edge to resize sidebar (double-click to reset)"
+        className={`absolute right-0 inset-y-0 w-[5px] -mr-[2px] z-30 cursor-col-resize transition-colors ${
+          resizing ? 'bg-white/25' : 'hover:bg-white/15 bg-transparent'
+        }`}
+      />
     </aside>
   );
 };

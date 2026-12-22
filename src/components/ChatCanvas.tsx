@@ -271,8 +271,12 @@ interface Props {
   externalPromptInsert?: { text: string; nonce: number; replace?: boolean } | null;
   /** Called with the composer text whenever it changes (the Home dashboard's embedded PM chat). */
   onPromptChange?: (text: string) => void;
-  /** Hide the top session title bar (used by the chat embedded in the Home dashboard's PM pane). */
+  /** Hide the top session title bar (used when breadcrumb lives in the workspace header or Home PM pane). */
   hideTopBar?: boolean;
+  /** Skip rendering the internal ThemeBackdrop (used when the parent workspace renders the full-height backdrop). */
+  hideBackdrop?: boolean;
+  /** External counter to trigger the Kansei Dorifto overlay from the workspace menu. */
+  externalDriftTrigger?: number;
   /** Limit the model picker to Claude models. */
   claudeOnly?: boolean;
   /** Custom empty-thread welcome content when the session has 0 messages. */
@@ -2038,6 +2042,8 @@ const ChatCanvasInner: React.FC<Props> = ({
   externalPromptInsert,
   onPromptChange,
   hideTopBar,
+  hideBackdrop,
+  externalDriftTrigger,
   claudeOnly,
   emptyState,
 }) => {
@@ -2064,6 +2070,11 @@ const ChatCanvasInner: React.FC<Props> = ({
   const [pendingAttachments, setPendingAttachments] = useState<ChatFileAttachment[]>([]);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [driftCount, setDriftCount] = useState(0);
+  useEffect(() => {
+    if (externalDriftTrigger && externalDriftTrigger > 0) {
+      setDriftCount((c) => c + 1);
+    }
+  }, [externalDriftTrigger]);
   const [renamingTitle, setRenamingTitle] = useState(false);
   const sessionIdForRename = session?.id;
   useEffect(() => setRenamingTitle(false), [sessionIdForRename]);
@@ -2982,10 +2993,12 @@ const ChatCanvasInner: React.FC<Props> = ({
           ? 'backdrop-sunset-horizon'
           : '';
 
+  const skipBackdrop = Boolean(hideBackdrop || hideTopBar);
+
   return (
     <main
       onMouseDown={() => onFocusPane?.()}
-      className={`relative flex-1 min-w-0 h-full flex flex-col overflow-hidden ${hideTopBar ? '' : backdropClass} ${
+      className={`relative flex-1 min-w-0 h-full flex flex-col overflow-hidden ${skipBackdrop ? '' : backdropClass} ${
         isSplitPane
           ? isFocusedPane
             ? 'ring-1 ring-inset ring-white/[0.14]'
@@ -3035,22 +3048,21 @@ const ChatCanvasInner: React.FC<Props> = ({
         </div>
       )}
       {/* Static Backdrop + Pre-Blurred Feathered Frosted-Glass Column (zero live backdrop-filter readback) */}
-      {/* The Home PM pane (hideTopBar) already sits on Home's backdrop; a second one here drew a sharp darker band. */}
-      {!hideTopBar && <ThemeBackdrop settings={settings} wallpaperDataUrl={wallpaperDataUrl} />}
+      {!skipBackdrop && <ThemeBackdrop settings={settings} wallpaperDataUrl={wallpaperDataUrl} />}
 
       {/* Takumi's Panda AE86 Inertia Drift Overlay */}
       <KanseiDoriftoOverlay triggerId={driftCount} />
 
-      {/* Top Session Bar */}
+      {/* Lightweight split-pane header (single-pane mode uses the integrated workspace breadcrumb) */}
       {!hideTopBar && (
-      <div className="relative z-10 flex items-center justify-between gap-3 px-4 py-2 border-b border-white/[0.07] bg-black/50">
-        <div className="flex items-center gap-2 min-w-0 text-[14px]">
+      <div className="relative z-10 flex items-center justify-between gap-3 px-4 py-1.5 border-b border-white/[0.06] bg-black/20">
+        <div className="flex items-center gap-2 min-w-0 text-[13px]">
           {parentSession && (
             <>
               <button
                 type="button"
                 onClick={() => onSelectSession(parentSession.id)}
-                className="text-slate-400 hover:text-white truncate max-w-[180px]"
+                className="text-slate-400 hover:text-white truncate max-w-[160px]"
               >
                 {parentSession.title}
               </button>
@@ -3065,7 +3077,7 @@ const ChatCanvasInner: React.FC<Props> = ({
                 void window.commandDeck.renameSession(session.id, title).catch((err) => console.error('Rename failed', err));
               }}
               onCancel={() => setRenamingTitle(false)}
-              className="min-w-[160px] w-[min(420px,40vw)] bg-black/40 border border-cyan-400/50 rounded px-1.5 py-0 text-[14px] font-medium text-white outline-none focus:border-cyan-300"
+              className="min-w-[140px] w-[min(360px,35vw)] bg-black/40 border border-cyan-400/50 rounded px-1.5 py-0 text-[13px] font-medium text-white outline-none focus:border-cyan-300"
             />
           ) : (
             <span
@@ -3079,22 +3091,13 @@ const ChatCanvasInner: React.FC<Props> = ({
             </span>
           )}
           {session?.subagentRole && (
-            <span className="px-1.5 py-0.5 rounded bg-white/10 text-[11.5px] text-slate-300 shrink-0">
+            <span className="px-1.5 py-0.5 rounded bg-white/10 text-[11px] text-slate-300 shrink-0">
               {session.subagentRole}
             </span>
           )}
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setDriftCount((c) => c + 1)}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-black italic tracking-wider bg-white/[0.08] hover:bg-white/[0.16] text-white border border-white/[0.14] transition-all active:scale-95"
-            title="慣性ドリフト!! Send Takumi's Panda AE86 drifting across the screen"
-          >
-            <span className="inline-block w-2.5 h-2.5 rounded-sm bg-gradient-to-b from-white via-white to-neutral-900 border border-white/40 shrink-0" />
-            <span>KANSEI DORIFTO</span>
-          </button>
           {isSplitPane && onCloseSplitPane && (
             <button
               type="button"

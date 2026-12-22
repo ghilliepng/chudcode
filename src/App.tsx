@@ -6,15 +6,19 @@ import { FinishedToasts, type FinishedToastItem, type FinishedToastKind } from '
 import { addConfirmation, removeConfirmation } from '../shared/confirmationQueue';
 import {
   ArrowRightLeft,
+  BarChart3,
   Cat,
   Columns2,
+  Download,
   FolderTree,
   Globe,
   House,
+  MoreVertical,
   RotateCw,
   Search,
   Settings,
   Smartphone,
+  Sparkles,
   X,
 } from 'lucide-react';
 import type {
@@ -52,6 +56,7 @@ import { Sidebar } from './components/Sidebar';
 import { ThemeBackdrop } from './components/ThemeBackdrop';
 import { ChatCanvas, type QueuedPromptItem } from './components/ChatCanvas';
 import { InspectorPanel } from './components/InspectorPanel';
+import { InlineTitleInput } from './components/InlineTitleInput';
 import { NewProjectModal } from './components/NewProjectModal';
 import type { DockTab } from './components/DockPanel';
 import type { CompareImageItem } from './components/ImageCompareModal';
@@ -239,6 +244,10 @@ export default function App() {
   const usageRefreshAtRef = useRef(0);
   const [usageDashboardOpen, setUsageDashboardOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
+  const overflowMenuRef = useRef<HTMLDivElement | null>(null);
+  const [renamingBreadcrumb, setRenamingBreadcrumb] = useState(false);
+  const [driftTrigger, setDriftTrigger] = useState(0);
   const [fileBrowserOpen, setFileBrowserOpen] = useState<boolean>(() => {
     try {
       return localStorage.getItem('chudcode.fileBrowserOpen') === '1';
@@ -921,6 +930,7 @@ export default function App() {
     settingsTab ||
       usageDashboardOpen ||
       commandPaletteOpen ||
+      overflowMenuOpen ||
       newProjectOpen ||
       importClaudeOpen ||
       annotateTarget ||
@@ -2412,204 +2422,418 @@ export default function App() {
     setActiveSessionId(next.id);
   };
 
-  return (
-    <div className="h-screen w-screen flex flex-col overflow-hidden" style={{ backgroundColor: 'var(--bg-base)' }}>
-      {/* Custom Windows Titlebar */}
-      <header
-        style={{ backgroundColor: 'var(--sidebar-bg)' }}
-        className="h-9 shrink-0 flex items-center justify-between px-3 border-b border-white/[0.07] titlebar-drag select-none"
-      >
-        <div className="flex items-center gap-2 text-[13px] font-semibold tracking-tight text-slate-200">
-          <img src="./logo.png" alt="Chud Code" className="w-5 h-5 object-contain" />
-          <span>Chud Code</span>
-          <span className="text-[11px] font-normal px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-400">
-            Local
-          </span>
-        </div>
+  // Close contextual top-right overflow menu on outside click or Escape
+  useEffect(() => {
+    if (!overflowMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (overflowMenuRef.current && !overflowMenuRef.current.contains(e.target as Node)) {
+        setOverflowMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOverflowMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [overflowMenuOpen]);
 
-        <div className="flex items-center gap-1.5 pr-[136px] titlebar-no-drag">
-          {remoteStatus?.running && (
+  // Cancel inline breadcrumb rename when switching sessions
+  useEffect(() => {
+    setRenamingBreadcrumb(false);
+  }, [activeSession?.id, showHome]);
+
+  const activeParentSession =
+    focusedPane === 'secondary' && secondarySession ? secondaryParentSession : primaryParentSession;
+
+  const workspaceBackdropClass =
+    settings.backdropStyle === 'aurora-mesh'
+      ? 'backdrop-aurora-mesh'
+      : settings.backdropStyle === 'cyber-grid'
+        ? 'backdrop-cyber-grid'
+        : settings.backdropStyle === 'sunset-horizon'
+          ? 'backdrop-sunset-horizon'
+          : '';
+
+  const browserOpen = dockTabs.some((t) => t.kind === 'browser');
+
+  return (
+    <div className="h-screen w-screen flex overflow-hidden" style={{ backgroundColor: 'var(--bg-base)' }}>
+      {/* Full-Height Left Sidebar (integrated Chud Code branding at top + drag-resize) */}
+      <Sidebar
+        projects={projects}
+        sessions={sidebarSessions}
+        activeSessionId={activeSessionId}
+        splitSessionId={splitSessionId}
+        unreadBySession={unreadBySession}
+        pendingConfirmSessionIds={pendingConfirmSessionIds}
+        pendingConfirmKindBySession={pendingConfirmKindBySession}
+        providerStatuses={providerStatuses}
+        sidebarMode={settings.sidebarMode ?? 'threads'}
+        workingShelfEnabled={settings.workingShelfEnabled !== false}
+        scopedProjectIds={settings.sidebarProjectScopeIds ?? EMPTY_STRING_ARRAY}
+        onSetSidebarMode={sidebarSetMode}
+        onSetScopedProjectIds={sidebarSetScopedProjectIds}
+        onUpdateSessionTriage={sidebarUpdateSessionTriage}
+        onMarkSessionUnread={sidebarMarkSessionUnread}
+        onSelectSession={sidebarSelectSession}
+        onOpenSplitSession={sidebarOpenSplit}
+        onAddProject={stableAddProject}
+        onNewProject={openNewProject}
+        projectGroups={settings.projectGroups ?? EMPTY_PROJECT_GROUPS}
+        onUpdateProjectGroups={sidebarUpdateGroups}
+        onRemoveProject={sidebarRemoveProject}
+        onToggleProject={sidebarToggleProject}
+        onReorderProjects={sidebarReorderProjects}
+        onOpenNewSessionScreen={sidebarNewSessionScreen}
+        onOpenHome={handleOpenHome}
+        homeActive={showHome}
+        onToggleRaiden={handleToggleRaiden}
+        dotsOpen={dotsOpen}
+        dotsCallStatus={dotsState.callStatus}
+        dotsMounted={dotsState.mounted}
+        dotsEmbedFailed={dotsState.embedFailed}
+        dotsDotName={dotsState.dotName}
+        dotsTimerText={dotsState.timerText}
+        onNewSession={sidebarNewSession}
+        onDeleteSession={sidebarDeleteSession}
+        onRenameSession={sidebarRenameSession}
+        onToggleSessionCollapse={sidebarToggleSessionCollapse}
+        onOpenSettings={sidebarOpenSettings}
+      />
+
+      {/* Right Workspace Column: Seamless Backdrop + Integrated Breadcrumb Top Strip + Main Body */}
+      <div
+        className={`relative flex-1 flex flex-col min-w-0 h-full overflow-hidden ${workspaceBackdropClass}`}
+      >
+        {/* Continuous Wallpaper / Frosted Column extending cleanly behind the top breadcrumb & window controls */}
+        <ThemeBackdrop settings={settings} wallpaperDataUrl={wallpaperDataUrl} wide={showHome} />
+
+        {/* Integrated Workspace Top Strip (no separate full-width toolbar; native window controls stay on right) */}
+        <header className="relative z-30 h-10 shrink-0 flex items-center justify-between gap-3 pl-5 pr-[142px] titlebar-drag select-none">
+          {/* Project / Thread Breadcrumb */}
+          <div className="flex items-center gap-2 min-w-0 text-[13.5px] titlebar-no-drag">
+            {showHome ? (
+              <span className="font-medium text-slate-100 truncate">Home</span>
+            ) : (
+              <>
+                {activeProject && (
+                  <>
+                    <span
+                      className="text-slate-300/85 truncate max-w-[200px]"
+                      title={activeProject.path}
+                    >
+                      {activeProject.name}
+                    </span>
+                    <span className="text-slate-500/80 shrink-0">/</span>
+                  </>
+                )}
+                {activeParentSession && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (focusedPane === 'secondary' && secondarySession) {
+                          setSplitSessionId(activeParentSession.id);
+                        } else {
+                          setActiveSessionId(activeParentSession.id);
+                        }
+                      }}
+                      className="text-slate-300/85 hover:text-white truncate max-w-[180px] transition-colors"
+                      title={activeParentSession.title}
+                    >
+                      {activeParentSession.title}
+                    </button>
+                    <span className="text-slate-500/80 shrink-0">/</span>
+                  </>
+                )}
+                {activeSession && renamingBreadcrumb ? (
+                  <InlineTitleInput
+                    initial={activeSession.title}
+                    onCommit={(title) => {
+                      setRenamingBreadcrumb(false);
+                      void window.commandDeck
+                        .renameSession(activeSession.id, title)
+                        .catch((err) => console.error('Rename failed', err));
+                    }}
+                    onCancel={() => setRenamingBreadcrumb(false)}
+                    className="min-w-[160px] w-[min(420px,38vw)] bg-black/45 border border-sky-400/50 rounded px-1.5 py-0.5 text-[13.5px] font-medium text-white outline-none"
+                  />
+                ) : (
+                  <span
+                    className={`font-semibold text-white truncate ${activeSession ? 'cursor-text' : ''}`}
+                    title={activeSession ? `${activeSession.title} (double-click to rename)` : undefined}
+                    onDoubleClick={() => {
+                      if (activeSession) setRenamingBreadcrumb(true);
+                    }}
+                  >
+                    {activeSession ? activeSession.title : 'New session'}
+                  </span>
+                )}
+                {activeSession?.subagentRole && (
+                  <span className="px-1.5 py-0.5 rounded bg-white/10 text-[11px] text-slate-200 shrink-0">
+                    {activeSession.subagentRole}
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* Contextual Overflow Menu (displaced toolbar actions without removing functionality) */}
+          <div ref={overflowMenuRef} className="relative flex items-center gap-1 shrink-0 titlebar-no-drag">
             <button
               type="button"
-              onClick={() => setSettingsTab('remote')}
-              className="flex items-center gap-1.5 px-2 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-[11.5px] text-emerald-200 transition-colors"
-              title={`Remote Control active (${remoteStatus.activeUrl || ''}) — click to manage`}
+              onClick={() => setOverflowMenuOpen((o) => !o)}
+              aria-label="Workspace actions menu"
+              aria-expanded={overflowMenuOpen}
+              title="Workspace actions, commands & settings"
+              className={`relative h-7 w-7 inline-flex items-center justify-center rounded-md transition-colors ${
+                overflowMenuOpen
+                  ? 'bg-white/[0.14] text-white'
+                  : 'text-slate-300/85 hover:bg-white/[0.1] hover:text-white'
+              }`}
             >
-              <Smartphone className="w-3 h-3 text-emerald-300" />
-              <span>
-                Remote
-                {remoteStatus.clients.length > 0
-                  ? ` · ${remoteStatus.clients.length}`
-                  : remoteStatus.mode === 'tunnel' && remoteStatus.tunnelState === 'connected'
-                    ? ' · Tunnel'
-                    : ' · LAN'}
-              </span>
+              <MoreVertical className="w-4 h-4" />
+              {remoteStatus?.running && (
+                <span
+                  className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-emerald-400"
+                  title="Remote Control active"
+                />
+              )}
             </button>
-          )}
-          <button
-            type="button"
-            onClick={handleToggleRaiden}
-            className={`flex items-center gap-1.5 px-2 py-1 rounded border text-[12px] transition-colors ${
-              dotsOpen
-                ? 'bg-violet-500/22 border-violet-400/45 text-violet-100 hover:bg-violet-500/30'
-                : dotsState.callStatus === 'active'
-                  ? 'bg-emerald-500/12 border-emerald-400/30 text-emerald-100 hover:bg-emerald-500/20'
-                  : 'border-white/[0.07] bg-white/[0.03] text-slate-300 hover:bg-white/[0.08] hover:text-white'
-            }`}
-            title={
-              dotsState.embedFailed
-                ? 'Raiden (ChatGPT Dots) — opens in browser app window (Ctrl+Shift+D)'
-                : dotsState.callStatus === 'active'
-                  ? dotsOpen
-                    ? 'Raiden · Call active — click to hide floating widget (call stays live, Ctrl+Shift+D)'
-                    : 'Raiden · Call active in background — click to show floating widget (Ctrl+Shift+D)'
-                  : dotsOpen
-                    ? 'Hide floating Raiden widget (keeps session alive, Ctrl+Shift+D)'
-                    : 'Open floating Raiden widget (Ctrl+Shift+D)'
-            }
-          >
-            <Cat className="w-3.5 h-3.5 text-violet-300" />
-            <span>{dotsState.dotName || 'Raiden'}</span>
-            {dotsState.callStatus === 'active' && dotsState.timerText && !dotsOpen && (
-              <span className="text-[11px] text-emerald-200/90 tabular-nums">{dotsState.timerText}</span>
+
+            {overflowMenuOpen && (
+              <div
+                role="menu"
+                className="floating-theme-card absolute right-0 top-full mt-1.5 z-50 w-64 rounded-xl border py-1.5 text-[12.5px] text-slate-200"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOverflowMenuOpen(false);
+                    setCommandPaletteOpen(true);
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
+                >
+                  <span className="flex items-center gap-2">
+                    <Search className="w-3.5 h-3.5 text-slate-400" />
+                    <span>Commands</span>
+                  </span>
+                  <kbd className="text-[10.5px] font-mono text-slate-500">Ctrl+K</kbd>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOverflowMenuOpen(false);
+                    handleOpenHome();
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
+                >
+                  <span className="flex items-center gap-2">
+                    <House className="w-3.5 h-3.5 text-slate-400" />
+                    <span>Home (Roadmap)</span>
+                  </span>
+                  <kbd className="text-[10.5px] font-mono text-slate-500">Ctrl+Shift+M</kbd>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOverflowMenuOpen(false);
+                    handleToggleRaiden();
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <Cat className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span className="truncate">{dotsState.dotName || 'Raiden'}</span>
+                    {dotsState.callStatus === 'active' && (
+                      <span className="text-[10.5px] text-emerald-300 tabular-nums shrink-0">
+                        {dotsState.timerText || 'Live'}
+                      </span>
+                    )}
+                  </span>
+                  <kbd className="text-[10.5px] font-mono text-slate-500 shrink-0">Ctrl+Shift+D</kbd>
+                </button>
+
+                <div className="my-1 border-t border-white/[0.08]" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOverflowMenuOpen(false);
+                    handleToggleFileBrowser();
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
+                >
+                  <span className="flex items-center gap-2">
+                    <FolderTree
+                      className={`w-3.5 h-3.5 ${fileBrowserOpen ? 'text-amber-300' : 'text-slate-400'}`}
+                    />
+                    <span>{fileBrowserOpen ? 'Hide File Browser' : 'File Browser'}</span>
+                  </span>
+                  <kbd className="text-[10.5px] font-mono text-slate-500">Ctrl+Shift+E</kbd>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOverflowMenuOpen(false);
+                    handleToggleBrowser();
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
+                >
+                  <span className="flex items-center gap-2">
+                    <Globe className={`w-3.5 h-3.5 ${browserOpen ? 'text-sky-300' : 'text-slate-400'}`} />
+                    <span>{browserOpen ? 'Toggle In-App Browser' : 'In-App Browser'}</span>
+                  </span>
+                  <kbd className="text-[10.5px] font-mono text-slate-500">Ctrl+B</kbd>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOverflowMenuOpen(false);
+                    handleToggleSplit();
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
+                >
+                  <span className="flex items-center gap-2">
+                    <Columns2
+                      className={`w-3.5 h-3.5 ${splitSessionId ? 'text-cyan-300' : 'text-slate-400'}`}
+                    />
+                    <span>{splitSessionId ? 'Close Split View' : 'Split View'}</span>
+                  </span>
+                  <span className="text-[10.5px] font-mono text-slate-500">/split</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOverflowMenuOpen(false);
+                    setUsageDashboardOpen(true);
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
+                >
+                  <span className="flex items-center gap-2">
+                    <BarChart3 className="w-3.5 h-3.5 text-slate-400" />
+                    <span>Usage &amp; Limits</span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOverflowMenuOpen(false);
+                    setSettingsTab('remote');
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <Smartphone
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        remoteStatus?.running ? 'text-emerald-300' : 'text-slate-400'
+                      }`}
+                    />
+                    <span className="truncate">Remote Control</span>
+                  </span>
+                  {remoteStatus?.running && (
+                    <span className="text-[10.5px] text-emerald-300 shrink-0">
+                      {remoteStatus.clients.length > 0
+                        ? `${remoteStatus.clients.length} connected`
+                        : remoteStatus.mode === 'tunnel' && remoteStatus.tunnelState === 'connected'
+                          ? 'Tunnel'
+                          : 'LAN'}
+                    </span>
+                  )}
+                </button>
+
+                {!showHome && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOverflowMenuOpen(false);
+                      setDriftTrigger((c) => c + 1);
+                    }}
+                    className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Sparkles className="w-3.5 h-3.5 text-slate-400" />
+                      <span>Kansei Dorifto</span>
+                    </span>
+                  </button>
+                )}
+
+                <div className="my-1 border-t border-white/[0.08]" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOverflowMenuOpen(false);
+                    setSettingsTab('themes');
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
+                >
+                  <span className="flex items-center gap-2">
+                    <Settings className="w-3.5 h-3.5 text-slate-400" />
+                    <span>Settings</span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOverflowMenuOpen(false);
+                    setImportClaudeOpen(true);
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
+                >
+                  <span className="flex items-center gap-2">
+                    <Download className="w-3.5 h-3.5 text-slate-400" />
+                    <span>Import Local Chats</span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOverflowMenuOpen(false);
+                    void window.commandDeck.relaunchApp();
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
+                >
+                  <span className="flex items-center gap-2">
+                    <RotateCw className="w-3.5 h-3.5 text-slate-400" />
+                    <span>Relaunch Chud Code</span>
+                  </span>
+                  <kbd className="text-[10.5px] font-mono text-slate-500">Ctrl+Shift+R</kbd>
+                </button>
+              </div>
             )}
-            {dotsState.callStatus === 'active' ? (
-              <span
-                className="w-1.5 h-1.5 rounded-full bg-emerald-400"
-                title="Call active"
-              />
-            ) : dotsState.mounted && !dotsOpen && !dotsState.embedFailed ? (
-              <span
-                className="w-1.5 h-1.5 rounded-full bg-violet-400/75"
-                title="Raiden session active in background"
-              />
-            ) : null}
-          </button>
-          <button
-            type="button"
-            onClick={handleOpenHome}
-            className={`flex items-center gap-1.5 px-2 py-1 rounded border text-[12px] transition-colors ${
-              showHome
-                ? 'bg-emerald-500/18 border-emerald-400/35 text-emerald-200 hover:bg-emerald-500/25'
-                : 'border-white/[0.07] bg-white/[0.03] text-slate-300 hover:bg-white/[0.08] hover:text-white'
-            }`}
-            title="Home: roadmap dashboard (Ctrl+Shift+M)"
-          >
-            <House className="w-3.5 h-3.5 text-emerald-300" />
-            <span>Home</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setCommandPaletteOpen(true)}
-            className="flex items-center gap-1.5 px-2 py-1 rounded hover:bg-white/[0.08] text-[12px] text-slate-400 hover:text-slate-200 border border-white/[0.07] bg-white/[0.03]"
-            title="Command Palette (Ctrl+K)"
-          >
-            <Search className="w-3 h-3" />
-            <span>Commands</span>
-            <kbd className="text-[10.5px] font-mono text-slate-500 ml-1">Ctrl+K</kbd>
-          </button>
-          <button
-            type="button"
-            onClick={handleToggleFileBrowser}
-            className={`p-1.5 rounded hover:bg-white/[0.08] transition-colors ${
-              fileBrowserOpen ? 'text-amber-300 bg-white/[0.08]' : 'text-slate-400 hover:text-slate-200'
-            }`}
-            title={
-              fileBrowserOpen
-                ? 'Hide project file browser (Ctrl+Shift+E)'
-                : 'Open project file browser (Ctrl+Shift+E)'
-            }
-          >
-            <FolderTree className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={handleToggleBrowser}
-            className={`p-1.5 rounded hover:bg-white/[0.08] transition-colors ${
-              dockTabs.some((t) => t.kind === 'browser')
-                ? 'text-sky-300 bg-white/[0.08]'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-            title={
-              dockTabs.some((t) => t.kind === 'browser')
-                ? 'Toggle in-app browser (Ctrl+B)'
-                : 'Open in-app browser (Ctrl+B)'
-            }
-          >
-            <Globe className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={handleToggleSplit}
-            className={`p-1.5 rounded hover:bg-white/[0.08] transition-colors ${
-              splitSessionId ? 'text-cyan-300 bg-white/[0.08]' : 'text-slate-400 hover:text-slate-200'
-            }`}
-            title={splitSessionId ? 'Close split view (/split)' : 'Side-by-side split view (/split)'}
-          >
-            <Columns2 className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => void window.commandDeck.relaunchApp()}
-            className="p-1.5 rounded hover:bg-white/[0.08] text-slate-400 hover:text-emerald-300 transition-colors"
-            title="Relaunch Chud Code (Ctrl+Shift+R)"
-          >
-            <RotateCw className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setSettingsTab('themes')}
-            className="flex items-center gap-1.5 px-2 py-1 rounded hover:bg-white/[0.08] text-[12.5px] text-slate-300"
-          >
-            <Settings className="w-3.5 h-3.5" />
-            <span>Settings</span>
-          </button>
-        </div>
-      </header>
+          </div>
+        </header>
 
-      {/* Main 3-Pane Workspace (supports side-by-side Split View!) */}
-      <div className="flex-1 flex min-h-0 overflow-hidden">
-        <Sidebar
-          projects={projects}
-          sessions={sidebarSessions}
-          activeSessionId={activeSessionId}
-          splitSessionId={splitSessionId}
-          unreadBySession={unreadBySession}
-          pendingConfirmSessionIds={pendingConfirmSessionIds}
-          pendingConfirmKindBySession={pendingConfirmKindBySession}
-          providerStatuses={providerStatuses}
-          sidebarMode={settings.sidebarMode ?? 'threads'}
-          workingShelfEnabled={settings.workingShelfEnabled !== false}
-          scopedProjectIds={settings.sidebarProjectScopeIds ?? EMPTY_STRING_ARRAY}
-          onSetSidebarMode={sidebarSetMode}
-          onSetScopedProjectIds={sidebarSetScopedProjectIds}
-          onUpdateSessionTriage={sidebarUpdateSessionTriage}
-          onMarkSessionUnread={sidebarMarkSessionUnread}
-          onSelectSession={sidebarSelectSession}
-          onOpenSplitSession={sidebarOpenSplit}
-          onAddProject={stableAddProject}
-          onNewProject={openNewProject}
-          projectGroups={settings.projectGroups ?? EMPTY_PROJECT_GROUPS}
-          onUpdateProjectGroups={sidebarUpdateGroups}
-          onRemoveProject={sidebarRemoveProject}
-          onToggleProject={sidebarToggleProject}
-          onReorderProjects={sidebarReorderProjects}
-          onOpenNewSessionScreen={sidebarNewSessionScreen}
-          onOpenHome={handleOpenHome}
-          homeActive={showHome}
-          onNewSession={sidebarNewSession}
-          onDeleteSession={sidebarDeleteSession}
-          onRenameSession={sidebarRenameSession}
-          onToggleSessionCollapse={sidebarToggleSessionCollapse}
-          onOpenSettings={sidebarOpenSettings}
-        />
-
-        <div className="flex-1 flex min-w-0 h-full overflow-hidden">
-          <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
-          <div className="flex-1 flex min-w-0 min-h-0 overflow-hidden">
+        {/* Main Workspace Body (supports Home, single/split Chat + floating status card, FileBrowser, DockPanel) */}
+        <div className="relative z-10 flex-1 flex min-w-0 min-h-0 overflow-hidden">
+          <div className="relative flex-1 flex min-w-0 h-full overflow-hidden">
           {showHome ? (
             <div className="relative flex min-w-0 flex-1 flex-col">
-              <ThemeBackdrop settings={settings} wallpaperDataUrl={wallpaperDataUrl} wide />
               <div className="relative z-10 flex min-h-0 flex-1 flex-col">
                 <ErrorBoundary label="home" className="m-4 self-start flex-1">
                   <Suspense fallback={null}>
@@ -2621,120 +2845,158 @@ export default function App() {
               </div>
             </div>
           ) : (
-          <ErrorBoundary label="chat pane" className="m-4 self-start flex-1">
-            <ChatCanvas
-              projects={projects}
-              selectedDraftProjectId={draftProjectId}
-              onSelectDraftProject={setDraftProjectId}
-              project={primaryProject}
-              session={primarySession}
-              parentSession={primaryParentSession}
-              childSessions={primaryChildSessions}
-              settings={settings}
-              wallpaperDataUrl={wallpaperDataUrl}
-              providerStatuses={providerStatuses}
-              ollamaModels={ollamaModels}
-              queuedMessages={primarySession ? queuedBySession[primarySession.id] || EMPTY_QUEUE : EMPTY_QUEUE}
-              pendingConfirmation={primarySession ? pendingConfirmations[primarySession.id]?.[0] || null : null}
-              onRespondConfirmation={handleRespondConfirmation}
-              contextSkills={contextBreakdown?.details.skills}
-              isSplitPane={Boolean(secondarySession)}
-              isFocusedPane={focusedPane === 'primary'}
-              loadFailed={Boolean(primarySession && loadFailedIds[primarySession.id])}
-              onRetryLoad={ensureSessionLoaded}
-              onFocusPane={focusPrimaryPane}
-              onSelectSession={selectSessionPrimary}
-              onSendMessage={primarySendMessage}
-              onQueueMessage={primaryQueueMessage}
-              onRemoveQueuedMessage={primaryRemoveQueued}
-              onSendQueuedNow={primarySendQueuedNow}
-              onClearQueue={primaryClearQueue}
-              onStartNewFromDraft={stableStartNewFromDraft}
-              onStopSession={primaryStop}
-              onUpdateConfig={primaryUpdateConfig}
-              onRememberDefaults={rememberDefaults}
-              defaultDraftConfig={defaultDraftConfig}
-              onAddProject={stableAddProject}
-              onNewProject={openNewProject}
-              onOpenImportClaude={openImportClaude}
-              onOpenThemes={openThemes}
-              onOpenFilePath={primaryOpenFilePath}
-              onOpenDiffFilePath={primaryOpenDiffFilePath}
-              onQuickHandoff={primaryQuickHandoff}
-              onOpenHandoffModal={primaryOpenHandoff}
-              onCompactSession={primaryCompact}
-              onClearSession={primaryClear}
-              onToggleSplit={stableToggleSplit}
-              onToggleBrowser={stableToggleBrowser}
-              onRelaunchApp={relaunchApp}
-              onAnnotateImage={annotateImage}
-              onCompareImage={stableCompareImage}
-              externalAttachments={focusedPane === 'primary' ? externalAttachments : undefined}
-              onConsumeExternalAttachments={consumeExternalAttachments}
-              externalPromptInsert={focusedPane === 'primary' ? externalPromptInsert : null}
-            />
-          </ErrorBoundary>
-          )}
-
-          {secondarySession && (
-            <div className="flex-1 flex min-w-0 h-full overflow-hidden border-l border-white/[0.1]">
-              <ErrorBoundary label="split chat pane" className="m-4 self-start flex-1">
+            <>
+              <ErrorBoundary label="chat pane" className="m-4 self-start flex-1">
                 <ChatCanvas
                   projects={projects}
                   selectedDraftProjectId={draftProjectId}
                   onSelectDraftProject={setDraftProjectId}
-                  project={secondaryProject}
-                  session={secondarySession}
-                  parentSession={secondaryParentSession}
-                  childSessions={secondaryChildSessions}
+                  project={primaryProject}
+                  session={primarySession}
+                  parentSession={primaryParentSession}
+                  childSessions={primaryChildSessions}
                   settings={settings}
                   wallpaperDataUrl={wallpaperDataUrl}
                   providerStatuses={providerStatuses}
                   ollamaModels={ollamaModels}
-                  queuedMessages={queuedBySession[secondarySession.id] || EMPTY_QUEUE}
-                  pendingConfirmation={pendingConfirmations[secondarySession.id]?.[0] || null}
+                  queuedMessages={primarySession ? queuedBySession[primarySession.id] || EMPTY_QUEUE : EMPTY_QUEUE}
+                  pendingConfirmation={primarySession ? pendingConfirmations[primarySession.id]?.[0] || null : null}
                   onRespondConfirmation={handleRespondConfirmation}
                   contextSkills={contextBreakdown?.details.skills}
-                  isSplitPane
-                  isFocusedPane={focusedPane === 'secondary'}
-                  loadFailed={Boolean(secondarySession && loadFailedIds[secondarySession.id])}
+                  isSplitPane={Boolean(secondarySession)}
+                  isFocusedPane={focusedPane === 'primary'}
+                  loadFailed={Boolean(primarySession && loadFailedIds[primarySession.id])}
                   onRetryLoad={ensureSessionLoaded}
-                  onFocusPane={focusSecondaryPane}
-                  onCloseSplitPane={closeSplitPane}
-                  onSelectSession={selectSessionSecondary}
-                  onSendMessage={secondarySendMessage}
-                  onQueueMessage={secondaryQueueMessage}
-                  onRemoveQueuedMessage={secondaryRemoveQueued}
-                  onSendQueuedNow={secondarySendQueuedNow}
-                  onClearQueue={secondaryClearQueue}
+                  onFocusPane={focusPrimaryPane}
+                  onSelectSession={selectSessionPrimary}
+                  onSendMessage={primarySendMessage}
+                  onQueueMessage={primaryQueueMessage}
+                  onRemoveQueuedMessage={primaryRemoveQueued}
+                  onSendQueuedNow={primarySendQueuedNow}
+                  onClearQueue={primaryClearQueue}
                   onStartNewFromDraft={stableStartNewFromDraft}
-                  onStopSession={secondaryStop}
-                  onUpdateConfig={secondaryUpdateConfig}
+                  onStopSession={primaryStop}
+                  onUpdateConfig={primaryUpdateConfig}
                   onRememberDefaults={rememberDefaults}
                   defaultDraftConfig={defaultDraftConfig}
                   onAddProject={stableAddProject}
                   onNewProject={openNewProject}
                   onOpenImportClaude={openImportClaude}
                   onOpenThemes={openThemes}
-                  onOpenFilePath={secondaryOpenFilePath}
-                  onOpenDiffFilePath={secondaryOpenDiffFilePath}
-                  onQuickHandoff={secondaryQuickHandoff}
-                  onOpenHandoffModal={secondaryOpenHandoff}
-                  onCompactSession={secondaryCompact}
-                  onClearSession={secondaryClear}
+                  onOpenFilePath={primaryOpenFilePath}
+                  onOpenDiffFilePath={primaryOpenDiffFilePath}
+                  onQuickHandoff={primaryQuickHandoff}
+                  onOpenHandoffModal={primaryOpenHandoff}
+                  onCompactSession={primaryCompact}
+                  onClearSession={primaryClear}
                   onToggleSplit={stableToggleSplit}
                   onToggleBrowser={stableToggleBrowser}
                   onRelaunchApp={relaunchApp}
                   onAnnotateImage={annotateImage}
                   onCompareImage={stableCompareImage}
-                  externalAttachments={focusedPane === 'secondary' ? externalAttachments : undefined}
+                  externalAttachments={focusedPane === 'primary' ? externalAttachments : undefined}
                   onConsumeExternalAttachments={consumeExternalAttachments}
-                  externalPromptInsert={focusedPane === 'secondary' ? externalPromptInsert : null}
+                  externalPromptInsert={focusedPane === 'primary' ? externalPromptInsert : null}
+                  hideTopBar={!secondarySession}
+                  hideBackdrop
+                  externalDriftTrigger={driftTrigger}
                 />
               </ErrorBoundary>
-            </div>
+
+              {secondarySession && (
+                <div className="flex-1 flex min-w-0 h-full overflow-hidden border-l border-white/[0.1]">
+                  <ErrorBoundary label="split chat pane" className="m-4 self-start flex-1">
+                    <ChatCanvas
+                      projects={projects}
+                      selectedDraftProjectId={draftProjectId}
+                      onSelectDraftProject={setDraftProjectId}
+                      project={secondaryProject}
+                      session={secondarySession}
+                      parentSession={secondaryParentSession}
+                      childSessions={secondaryChildSessions}
+                      settings={settings}
+                      wallpaperDataUrl={wallpaperDataUrl}
+                      providerStatuses={providerStatuses}
+                      ollamaModels={ollamaModels}
+                      queuedMessages={queuedBySession[secondarySession.id] || EMPTY_QUEUE}
+                      pendingConfirmation={pendingConfirmations[secondarySession.id]?.[0] || null}
+                      onRespondConfirmation={handleRespondConfirmation}
+                      contextSkills={contextBreakdown?.details.skills}
+                      isSplitPane
+                      isFocusedPane={focusedPane === 'secondary'}
+                      loadFailed={Boolean(secondarySession && loadFailedIds[secondarySession.id])}
+                      onRetryLoad={ensureSessionLoaded}
+                      onFocusPane={focusSecondaryPane}
+                      onCloseSplitPane={closeSplitPane}
+                      onSelectSession={selectSessionSecondary}
+                      onSendMessage={secondarySendMessage}
+                      onQueueMessage={secondaryQueueMessage}
+                      onRemoveQueuedMessage={secondaryRemoveQueued}
+                      onSendQueuedNow={secondarySendQueuedNow}
+                      onClearQueue={secondaryClearQueue}
+                      onStartNewFromDraft={stableStartNewFromDraft}
+                      onStopSession={secondaryStop}
+                      onUpdateConfig={secondaryUpdateConfig}
+                      onRememberDefaults={rememberDefaults}
+                      defaultDraftConfig={defaultDraftConfig}
+                      onAddProject={stableAddProject}
+                      onNewProject={openNewProject}
+                      onOpenImportClaude={openImportClaude}
+                      onOpenThemes={openThemes}
+                      onOpenFilePath={secondaryOpenFilePath}
+                      onOpenDiffFilePath={secondaryOpenDiffFilePath}
+                      onQuickHandoff={secondaryQuickHandoff}
+                      onOpenHandoffModal={secondaryOpenHandoff}
+                      onCompactSession={secondaryCompact}
+                      onClearSession={secondaryClear}
+                      onToggleSplit={stableToggleSplit}
+                      onToggleBrowser={stableToggleBrowser}
+                      onRelaunchApp={relaunchApp}
+                      onAnnotateImage={annotateImage}
+                      onCompareImage={stableCompareImage}
+                      externalAttachments={focusedPane === 'secondary' ? externalAttachments : undefined}
+                      onConsumeExternalAttachments={consumeExternalAttachments}
+                      externalPromptInsert={focusedPane === 'secondary' ? externalPromptInsert : null}
+                      hideBackdrop
+                    />
+                  </ErrorBoundary>
+                </div>
+              )}
+
+              {/* Compact Floating Status Card (replaces permanent full-height right sidebar) */}
+              <ErrorBoundary label="inspector panel" className="absolute top-2.5 right-4 z-30">
+                <InspectorPanel
+                  activeTab={inspectorTab}
+                  onTabChange={setInspectorTab}
+                  project={activeProject}
+                  session={activeSession}
+                  gitInfo={gitInfo}
+                  connectors={connectors}
+                  ledger={ledger}
+                  usageSummary={usageSummary}
+                  contextBreakdown={contextBreakdown}
+                  contextLoading={contextLoading}
+                  settings={settings}
+                  requestedDiffFile={requestedDiffFile}
+                  onRefreshGit={inspectorRefreshGit}
+                  onRefreshContext={inspectorRefreshContext}
+                  onUpdateSettings={stableUpdateSettings}
+                  onCompactSession={inspectorCompact}
+                  onOpenFolderInExplorer={openFolderInExplorer}
+                  fileBrowserOpen={fileBrowserOpen}
+                  onToggleFileBrowser={handleToggleFileBrowser}
+                  onAddWorktreeAsProject={stableAddWorktree}
+                  onOpenUsageDashboard={openUsageDashboard}
+                  remoteClientCount={remoteStatus?.clients.length || 0}
+                  onOpenRemoteSettings={openRemoteSettings}
+                  onToggleRemoteControl={toggleRemoteControl}
+                  onToggleWhiplashClip={toggleWhiplashClip}
+                  onGetDiff={inspectorGetDiff}
+                  onCommit={inspectorCommit}
+                />
+              </ErrorBoundary>
+            </>
           )}
-          </div>
           </div>
 
           {fileBrowserOpen && (
@@ -2797,41 +3059,6 @@ export default function App() {
             </ErrorBoundary>
           )}
         </div>
-
-        {/* Home has its own right-hand PM pane, so the chat inspector stays hidden there */}
-        {!showHome && (
-        <ErrorBoundary label="inspector panel" className="m-4 self-start w-[260px]">
-          <InspectorPanel
-            activeTab={inspectorTab}
-            onTabChange={setInspectorTab}
-            project={activeProject}
-            session={activeSession}
-            gitInfo={gitInfo}
-            connectors={connectors}
-            ledger={ledger}
-            usageSummary={usageSummary}
-            contextBreakdown={contextBreakdown}
-            contextLoading={contextLoading}
-            settings={settings}
-            requestedDiffFile={requestedDiffFile}
-            onRefreshGit={inspectorRefreshGit}
-            onRefreshContext={inspectorRefreshContext}
-            onUpdateSettings={stableUpdateSettings}
-            onCompactSession={inspectorCompact}
-            onOpenFolderInExplorer={openFolderInExplorer}
-            fileBrowserOpen={fileBrowserOpen}
-            onToggleFileBrowser={handleToggleFileBrowser}
-            onAddWorktreeAsProject={stableAddWorktree}
-            onOpenUsageDashboard={openUsageDashboard}
-            remoteClientCount={remoteStatus?.clients.length || 0}
-            onOpenRemoteSettings={openRemoteSettings}
-            onToggleRemoteControl={toggleRemoteControl}
-            onToggleWhiplashClip={toggleWhiplashClip}
-            onGetDiff={inspectorGetDiff}
-            onCommit={inspectorCommit}
-          />
-        </ErrorBoundary>
-        )}
       </div>
 
       {/* Draggable floating Raiden companion widget (never replaces the coding workspace) */}

@@ -777,6 +777,8 @@ export interface GitInfo {
   isRepo: boolean;
   branch: string;
   headShort: string;
+  ahead?: number;
+  behind?: number;
   worktrees: GitWorktreeInfo[];
   changedFiles: GitChangedFile[];
   recentCommits: GitCommitInfo[];

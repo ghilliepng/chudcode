@@ -1,13 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AlarmClockOff,
+  Cat,
   Check,
   ChevronDown,
   CircleDashed,
   Clock,
   Columns2,
   Folder,
-  FolderTree,
   GitBranch,
   MailOpen,
   Pencil,
@@ -21,7 +21,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import type { Project, Session, SessionTriagePatch } from '../../../shared/types';
+import type { DotsState, Project, Session, SessionTriagePatch } from '../../../shared/types';
 import {
   activeOrderKeyAt,
   canSnooze,
@@ -103,6 +103,14 @@ export interface ThreadsSidebarProps {
   /** Opens the Home (Roadmap) dashboard. */
   onOpenHome?: () => void;
   homeActive?: boolean;
+  /** Toggles the floating Raiden companion widget. */
+  onToggleRaiden?: () => void;
+  dotsOpen?: boolean;
+  dotsCallStatus?: DotsState['callStatus'];
+  dotsMounted?: boolean;
+  dotsEmbedFailed?: boolean;
+  dotsDotName?: string;
+  dotsTimerText?: string;
   onNewSession: (projectId: string, parentId?: string) => void;
   onDeleteSession: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, title: string) => void;
@@ -111,7 +119,6 @@ export interface ThreadsSidebarProps {
   onMarkSessionUnread?: (sessionId: string) => void;
   onAddProject: () => void;
   onNewProject?: () => void;
-  onSwitchToProjectsMode: () => void;
 }
 
 const CollapsibleShelfHeader: React.FC<{
@@ -231,6 +238,13 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
   onOpenNewSessionScreen,
   onOpenHome,
   homeActive,
+  onToggleRaiden,
+  dotsOpen,
+  dotsCallStatus,
+  dotsMounted,
+  dotsEmbedFailed,
+  dotsDotName,
+  dotsTimerText,
   onNewSession,
   onDeleteSession,
   onRenameSession,
@@ -239,7 +253,6 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
   onMarkSessionUnread,
   onAddProject,
   onNewProject,
-  onSwitchToProjectsMode,
 }) => {
   const [query, setQuery] = useState('');
   const [searchHighlightIdx, setSearchHighlightIdx] = useState(0);
@@ -1263,10 +1276,22 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
     partition.activeThreads.length === 0 &&
     !dragState;
 
+  const raidenName = dotsDotName || 'Raiden';
+  const raidenCallActive = dotsCallStatus === 'active';
+  const raidenTitle = dotsEmbedFailed
+    ? `${raidenName} (ChatGPT Dots) — opens in browser app window (Ctrl+Shift+D)`
+    : raidenCallActive
+      ? dotsOpen
+        ? `${raidenName} · Call active${dotsTimerText ? ` (${dotsTimerText})` : ''} — click to hide floating widget (Ctrl+Shift+D)`
+        : `${raidenName} · Call active in background${dotsTimerText ? ` (${dotsTimerText})` : ''} — click to show floating widget (Ctrl+Shift+D)`
+      : dotsOpen
+        ? `Hide floating ${raidenName} widget (keeps session alive, Ctrl+Shift+D)`
+        : `Open floating ${raidenName} widget (Ctrl+Shift+D)`;
+
   return (
     <div className="flex-1 flex flex-col min-h-0">
-      {/* Header bar (1:1 with t3code SidebarThreadHeader) */}
-      <div className="px-2 pt-2.5 pb-2 border-b border-white/[0.06]">
+      {/* Header bar: Search + 4 action slots (Project picker, Home, New thread, Raiden shortcut) */}
+      <div className="px-2.5 pt-1 pb-2 border-b border-white/[0.06]">
         <div className="flex items-center gap-1">
           <div className="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-md bg-white/[0.04] border border-white/[0.07] px-2 text-slate-300 focus-within:border-white/20 focus-within:bg-white/[0.06]">
             <Search className="w-3.5 h-3.5 shrink-0 text-slate-500" />
@@ -1312,21 +1337,19 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5">
-            {projects.length > 0 && (
-              <ProjectScopeMenu
-                projects={projects}
-                scopedProjectIds={activeScopedIds}
-                onSetScopeIds={onSetScopedProjectIds}
-                onToggleScopeId={(id) => {
-                  const has = activeScopedIds.includes(id);
-                  onSetScopedProjectIds(
-                    has ? activeScopedIds.filter((x) => x !== id) : [...activeScopedIds, id]
-                  );
-                }}
-                onAddProject={onAddProject}
-                onNewProject={onNewProject}
-              />
-            )}
+            <ProjectScopeMenu
+              projects={projects}
+              scopedProjectIds={activeScopedIds}
+              onSetScopeIds={onSetScopedProjectIds}
+              onToggleScopeId={(id) => {
+                const has = activeScopedIds.includes(id);
+                onSetScopedProjectIds(
+                  has ? activeScopedIds.filter((x) => x !== id) : [...activeScopedIds, id]
+                );
+              }}
+              onAddProject={onAddProject}
+              onNewProject={onNewProject}
+            />
 
             {onOpenHome && (
               <button
@@ -1352,15 +1375,36 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
               <SquarePen className="w-4 h-4" />
             </button>
 
-            <button
-              type="button"
-              onClick={onSwitchToProjectsMode}
-              title="Switch to Projects folder view"
-              aria-label="Switch to Projects folder view"
-              className="h-7 w-7 inline-flex items-center justify-center rounded-md text-slate-400 hover:bg-white/[0.08] hover:text-white transition-colors"
-            >
-              <FolderTree className="w-3.5 h-3.5" />
-            </button>
+            {onToggleRaiden && (
+              <button
+                type="button"
+                onClick={onToggleRaiden}
+                title={raidenTitle}
+                aria-label={raidenName}
+                aria-pressed={Boolean(dotsOpen)}
+                className={`relative h-7 w-7 inline-flex items-center justify-center rounded-md transition-colors ${
+                  dotsOpen
+                    ? 'bg-white/[0.12] text-white'
+                    : raidenCallActive
+                      ? 'bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                      : 'text-slate-300 hover:bg-white/[0.08] hover:text-white'
+                }`}
+              >
+                <Cat className="w-4 h-4" />
+                {raidenCallActive ? (
+                  <span
+                    className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-emerald-400"
+                    title="Call active"
+                  />
+                ) : dotsMounted && !dotsOpen && !dotsEmbedFailed ? (
+                  <span
+                    style={{ backgroundColor: 'var(--accent)' }}
+                    className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full opacity-85"
+                    title={`${raidenName} session active in background`}
+                  />
+                ) : null}
+              </button>
+            )}
           </div>
         </div>
 

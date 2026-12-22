@@ -33,12 +33,12 @@ export function ThemeBackdrop({ settings, wallpaperDataUrl, wide }: ThemeBackdro
           />
         )}
 
-        {/* Subtle top & bottom vignette over backdrop */}
+        {/* Subtle neutral top & bottom vignette over backdrop */}
         <div
           className="absolute inset-0"
           style={{
             background:
-              'linear-gradient(180deg, rgba(8,10,16,0.45) 0%, transparent 18%, transparent 82%, rgba(8,10,16,0.65) 100%)',
+              'linear-gradient(180deg, rgba(0,0,0,0.34) 0%, transparent 16%, transparent 82%, rgba(0,0,0,0.52) 100%)',
           }}
         />
 
@@ -62,7 +62,7 @@ export function ThemeBackdrop({ settings, wallpaperDataUrl, wide }: ThemeBackdro
                 className="absolute inset-0"
                 style={{
                   background:
-                    'linear-gradient(180deg, rgba(8,10,16,0.45) 0%, transparent 18%, transparent 82%, rgba(8,10,16,0.65) 100%)',
+                    'linear-gradient(180deg, rgba(0,0,0,0.34) 0%, transparent 16%, transparent 82%, rgba(0,0,0,0.52) 100%)',
                 }}
               />
             </>

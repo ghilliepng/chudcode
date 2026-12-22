@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  ChevronsDownUp,
   ExternalLink,
   Home,
   Loader2,
@@ -28,8 +29,8 @@ interface Props {
 const POS_STORAGE_KEY = 'chudcode.dotsFloatingPos';
 const SIZE_STORAGE_KEY = 'chudcode.dotsFloatingExpandedSize';
 
-const COMPACT_WIDTH = 304;
-const COMPACT_APPROX_HEIGHT = 148;
+const COMPACT_WIDTH = 258;
+const COMPACT_APPROX_HEIGHT = 136;
 const DEFAULT_EXPANDED_SIZE = { width: 460, height: 640 };
 const MIN_EXPANDED_W = 360;
 const MAX_EXPANDED_W = 760;
@@ -116,8 +117,16 @@ function loadInitialPos(width: number, height: number): Pos {
   } catch {
     // ignore
   }
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1480;
-  return clampPos({ x: vw - width - 18, y: TITLEBAR_TOP_MIN + 8 }, width, height);
+  const savedSidebarW = (() => {
+    try {
+      const w = Number(localStorage.getItem('chudcode.sidebarWidthPx'));
+      if (Number.isFinite(w) && w >= 240 && w <= 460) return w;
+    } catch {
+      // ignore
+    }
+    return 312;
+  })();
+  return clampPos({ x: savedSidebarW + 20, y: TITLEBAR_TOP_MIN + 10 }, width, height);
 }
 
 /** Animated transparent Raiden cat using row 0 (7 idle frames, 192×208 cells) of the supplied sprite sheet. */
@@ -167,6 +176,11 @@ export const DotsFloatingWidget: React.FC<Props> = ({
   onHide,
 }) => {
   const [expandedSize, setExpandedSize] = useState<Size>(loadInitialSize);
+  const [maximized, setMaximized] = useState(false);
+  const [viewport, setViewport] = useState<Size>(() => ({
+    width: typeof window !== 'undefined' ? window.innerWidth : 1480,
+    height: typeof window !== 'undefined' ? window.innerHeight : 940,
+  }));
   const activeWidth = expanded ? expandedSize.width : COMPACT_WIDTH;
   const activeHeight = expanded ? expandedSize.height : COMPACT_APPROX_HEIGHT;
 
@@ -176,6 +190,11 @@ export const DotsFloatingWidget: React.FC<Props> = ({
   const [pendingAction, setPendingAction] = useState<DotsCallAction | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Reset temporary maximize when collapsing back to the compact call card
+  useEffect(() => {
+    if (!expanded && maximized) setMaximized(false);
+  }, [expanded, maximized]);
 
   const hostRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
@@ -194,6 +213,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
   // Re-clamp position and expanded size whenever mode changes or app window resizes
   useEffect(() => {
     const reclamp = () => {
+      setViewport({ width: window.innerWidth, height: window.innerHeight });
       setExpandedSize((prev) => clampExpandedSize(prev));
       setPos((prev) =>
         clampPos(
@@ -286,7 +306,19 @@ export const DotsFloatingWidget: React.FC<Props> = ({
       ro?.disconnect();
       window.removeEventListener('resize', schedule);
     };
-  }, [expanded, occluded, dotsState.embedFailed, pos.x, pos.y, expandedSize.width, expandedSize.height, onStateChange]);
+  }, [
+    expanded,
+    maximized,
+    occluded,
+    dotsState.embedFailed,
+    pos.x,
+    pos.y,
+    expandedSize.width,
+    expandedSize.height,
+    viewport.width,
+    viewport.height,
+    onStateChange,
+  ]);
 
   const flashNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -345,6 +377,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
 
   const onDragPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button')) return;
+    if (expanded && maximized) return;
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     dragRef.current = { startX: e.clientX, startY: e.clientY, origX: pos.x, origY: pos.y };
@@ -428,7 +461,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
               : 'Open view';
 
   if (!expanded) {
-    // Compact floating call card closely matching the official ChatGPT desktop Dot call card
+    // Compact floating call card matching the active theme surface of the floating status card
     return (
       <div
         style={{
@@ -436,7 +469,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
           top: `${pos.y}px`,
           width: `${COMPACT_WIDTH}px`,
         }}
-        className="fixed z-40 flex flex-col rounded-[22px] border border-white/[0.08] bg-[#212121]/98 shadow-[0_14px_40px_rgba(0,0,0,0.58)] overflow-hidden select-none"
+        className="floating-theme-card fixed z-40 flex flex-col rounded-[20px] border overflow-hidden select-none"
       >
         {notice && (
           <div className="px-3.5 py-1.5 bg-amber-500/12 border-b border-amber-400/20 text-[11px] text-amber-200 leading-snug">
@@ -450,7 +483,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
           onPointerMove={onDragPointerMove}
           onPointerUp={onDragPointerUp}
           onPointerCancel={onDragPointerUp}
-          className={`px-4 pt-3.5 pb-3 flex items-start justify-between gap-2 ${
+          className={`px-3.5 pt-3 pb-2.5 flex items-start justify-between gap-2 ${
             dragging ? 'cursor-grabbing' : 'cursor-grab'
           }`}
         >
@@ -464,10 +497,10 @@ export const DotsFloatingWidget: React.FC<Props> = ({
               <RaidenSpriteAvatar label={dotName} size="card" />
             </button>
             <div className="min-w-0">
-              <div className="text-[15.5px] font-semibold tracking-[-0.01em] text-[#f3f4f6] leading-[20px] truncate">
+              <div className="text-[15.5px] font-semibold tracking-[-0.01em] text-white leading-[20px] truncate">
                 {dotName}
               </div>
-              <div className="mt-0.5 text-[13.5px] font-normal text-[#9b9b9b] tabular-nums leading-[18px] h-[18px] truncate">
+              <div className="mt-0.5 text-[13.5px] font-normal text-slate-400 tabular-nums leading-[18px] h-[18px] truncate">
                 {subtitleText}
               </div>
             </div>
@@ -477,7 +510,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
             <button
               type="button"
               onClick={() => onSetExpanded(true)}
-              className="p-1.5 rounded-lg text-[#8e8e8e] hover:text-white hover:bg-white/[0.08] transition-colors"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] transition-colors"
               title="Expand to conversation & profile"
             >
               <Maximize2 className="w-3.5 h-3.5" />
@@ -485,7 +518,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
             <button
               type="button"
               onClick={onHide}
-              className="p-1.5 rounded-lg text-[#8e8e8e] hover:text-white hover:bg-white/[0.08] transition-colors"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] transition-colors"
               title="Hide widget (keeps session & active call alive)"
             >
               <X className="w-3.5 h-3.5" />
@@ -494,13 +527,13 @@ export const DotsFloatingWidget: React.FC<Props> = ({
         </div>
 
         {/* Bottom Pill Action Row */}
-        <div className="px-4 pb-4">
+        <div className="px-3.5 pb-3.5">
           {dotsState.embedFailed ? (
             <div className="flex items-center gap-2.5">
               <button
                 type="button"
                 onClick={() => void handleOpenExternalApp()}
-                className="flex-1 h-[42px] rounded-full bg-[#303030] hover:bg-[#3b3b3b] text-[13px] font-medium text-[#f3f4f6] flex items-center justify-center gap-1.5 transition-colors"
+                className="floating-theme-pill-btn flex-1 h-[42px] rounded-full text-[13px] font-medium flex items-center justify-center gap-1.5 transition-colors"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 <span>Browser App</span>
@@ -508,7 +541,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
               <button
                 type="button"
                 onClick={handleRetryEmbed}
-                className="h-[42px] px-4 rounded-full bg-[#303030] hover:bg-[#3b3b3b] text-[13px] text-[#d1d5db] transition-colors"
+                className="floating-theme-pill-btn h-[42px] px-4 rounded-full text-[13px] transition-colors"
               >
                 Retry
               </button>
@@ -519,7 +552,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
                 type="button"
                 disabled={pendingAction !== null || !dotsState.controls.canMute}
                 onClick={() => void handleCallAction('toggle-mute')}
-                className="flex-1 h-[42px] rounded-full bg-[#303030] hover:bg-[#3b3b3b] text-[#f3f4f6] flex items-center justify-center transition-colors disabled:opacity-60"
+                className="floating-theme-pill-btn flex-1 h-[42px] rounded-full flex items-center justify-center transition-colors disabled:opacity-60"
                 aria-label={dotsState.muted ? 'Unmute microphone' : 'Mute microphone'}
                 title={
                   pendingAction === 'toggle-mute'
@@ -530,7 +563,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
                 }
               >
                 {pendingAction === 'toggle-mute' ? (
-                  <Loader2 className="w-[18px] h-[18px] animate-spin text-[#d1d5db]" />
+                  <Loader2 className="w-[18px] h-[18px] animate-spin text-slate-200" />
                 ) : dotsState.muted ? (
                   <MicOff className="w-[18px] h-[18px]" />
                 ) : (
@@ -558,12 +591,12 @@ export const DotsFloatingWidget: React.FC<Props> = ({
               type="button"
               disabled={pendingAction !== null}
               onClick={() => void handleCallAction('start')}
-              className="w-full h-[42px] rounded-full bg-[#303030] hover:bg-[#3b3b3b] text-[#f3f4f6] flex items-center justify-center gap-2 text-[13.5px] font-medium transition-colors disabled:opacity-60"
+              className="floating-theme-pill-btn w-full h-[42px] rounded-full flex items-center justify-center gap-2 text-[13.5px] font-medium transition-colors disabled:opacity-60"
               title={`Call ${dotName}`}
             >
               {pendingAction === 'start' ? (
                 <>
-                  <Loader2 className="w-4 h-4 animate-spin text-[#d1d5db]" />
+                  <Loader2 className="w-4 h-4 animate-spin text-slate-200" />
                   <span>Calling…</span>
                 </>
               ) : (
@@ -577,14 +610,14 @@ export const DotsFloatingWidget: React.FC<Props> = ({
             <button
               type="button"
               onClick={() => onSetExpanded(true)}
-              className="w-full h-[42px] rounded-full bg-[#303030] hover:bg-[#3b3b3b] text-[#f3f4f6] flex items-center justify-center gap-2 text-[13px] font-medium transition-colors"
+              className="floating-theme-pill-btn w-full h-[42px] rounded-full flex items-center justify-center gap-2 text-[13px] font-medium transition-colors"
               title="Open the official ChatGPT Dots interface for sign-in, permissions, or controls"
             >
               {needsOfficialUi ? (
                 <span>{!dotsState.onDotsPage ? 'Sign in to Raiden' : 'Open Official View'}</span>
               ) : (
                 <>
-                  <Loader2 className="w-4 h-4 animate-spin text-[#9b9b9b]" />
+                  <Loader2 className="w-4 h-4 animate-spin text-slate-400" />
                   <span>Connecting…</span>
                 </>
               )}
@@ -596,31 +629,45 @@ export const DotsFloatingWidget: React.FC<Props> = ({
   }
 
   // Expanded floating window hosting the official ChatGPT Dots WebContentsView
-  return (
-    <div
-      style={{
+  // Supports temporary maximize/restore for viewing large attachments without altering saved size/position.
+  const expandedBoxStyle = maximized
+    ? {
+        left: `${EDGE_MARGIN}px`,
+        top: `${TITLEBAR_TOP_MIN}px`,
+        width: `${Math.max(MIN_EXPANDED_W, viewport.width - EDGE_MARGIN * 2)}px`,
+        height: `${Math.max(MIN_EXPANDED_H, viewport.height - TITLEBAR_TOP_MIN - EDGE_MARGIN)}px`,
+      }
+    : {
         left: `${pos.x}px`,
         top: `${pos.y}px`,
         width: `${expandedSize.width}px`,
         height: `${expandedSize.height}px`,
-      }}
-      className="fixed z-40 flex flex-col rounded-[20px] border border-white/[0.1] bg-[#212121]/98 shadow-[0_18px_48px_rgba(0,0,0,0.62)] overflow-hidden select-none"
+      };
+
+  return (
+    <div
+      style={expandedBoxStyle}
+      className="floating-theme-card fixed z-40 flex flex-col rounded-[18px] border overflow-hidden select-none"
     >
-      {/* Draggable Expanded Header */}
+      {/* Draggable Expanded Header (double-click to toggle temporary maximize/restore) */}
       <div
         onPointerDown={onDragPointerDown}
         onPointerMove={onDragPointerMove}
         onPointerUp={onDragPointerUp}
         onPointerCancel={onDragPointerUp}
-        className={`h-9 shrink-0 px-3 flex items-center justify-between gap-2 border-b border-white/[0.08] bg-[#1a1a1a] ${
-          dragging ? 'cursor-grabbing' : 'cursor-grab'
+        onDoubleClick={(e) => {
+          if ((e.target as HTMLElement).closest('button')) return;
+          setMaximized((m) => !m);
+        }}
+        className={`floating-theme-subsurface h-9 shrink-0 px-3 flex items-center justify-between gap-2 border-b ${
+          maximized ? 'cursor-default' : dragging ? 'cursor-grabbing' : 'cursor-grab'
         }`}
       >
         <div className="flex items-center gap-2 min-w-0">
           <RaidenSpriteAvatar label={dotName} size="header" />
-          <span className="text-[12.5px] font-semibold text-[#f3f4f6] truncate">{dotName}</span>
+          <span className="text-[12.5px] font-semibold text-white truncate">{dotName}</span>
           {isCallActive && verifiedTimerDisplay && (
-            <span className="text-[12px] text-[#9b9b9b] tabular-nums shrink-0">{verifiedTimerDisplay}</span>
+            <span className="text-[12px] text-slate-400 tabular-nums shrink-0">{verifiedTimerDisplay}</span>
           )}
         </div>
 
@@ -629,7 +676,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
             <button
               type="button"
               onClick={() => void window.commandDeck.dotsGoBack()}
-              className="p-1.5 rounded-md hover:bg-white/[0.08] text-[#9b9b9b] hover:text-white transition-colors"
+              className="p-1.5 rounded-md hover:bg-white/[0.08] text-slate-400 hover:text-white transition-colors"
               title="Back"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
@@ -638,7 +685,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
           <button
             type="button"
             onClick={() => void window.commandDeck.dotsReload().then(onStateChange)}
-            className="p-1.5 rounded-md hover:bg-white/[0.08] text-[#9b9b9b] hover:text-white transition-colors"
+            className="p-1.5 rounded-md hover:bg-white/[0.08] text-slate-400 hover:text-white transition-colors"
             title="Reload official Dots view"
           >
             <RotateCw className="w-3 h-3" />
@@ -646,23 +693,36 @@ export const DotsFloatingWidget: React.FC<Props> = ({
           <button
             type="button"
             onClick={() => void window.commandDeck.dotsNavigateHome().then(onStateChange)}
-            className="p-1.5 rounded-md hover:bg-white/[0.08] text-[#9b9b9b] hover:text-white transition-colors"
+            className="p-1.5 rounded-md hover:bg-white/[0.08] text-slate-400 hover:text-white transition-colors"
             title="Go to chatgpt.com/dots"
           >
             <Home className="w-3 h-3" />
           </button>
           <button
             type="button"
-            onClick={() => onSetExpanded(false)}
-            className="p-1.5 rounded-md hover:bg-white/[0.1] text-[#d1d5db] hover:text-white transition-colors"
-            title="Collapse to compact call card"
+            onClick={() => setMaximized((m) => !m)}
+            className="p-1.5 rounded-md hover:bg-white/[0.1] text-slate-300 hover:text-white transition-colors"
+            title={maximized ? 'Restore expanded window size' : 'Maximize expanded window to view large attachments'}
+            aria-label={maximized ? 'Restore expanded window size' : 'Maximize expanded window'}
           >
-            <Minimize2 className="w-3.5 h-3.5" />
+            {maximized ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMaximized(false);
+              onSetExpanded(false);
+            }}
+            className="p-1.5 rounded-md hover:bg-white/[0.1] text-slate-300 hover:text-white transition-colors"
+            title="Collapse to compact call card"
+            aria-label="Collapse to compact call card"
+          >
+            <ChevronsDownUp className="w-3.5 h-3.5" />
           </button>
           <button
             type="button"
             onClick={() => void handleOpenExternalApp()}
-            className="p-1.5 rounded-md hover:bg-white/[0.1] text-[#9b9b9b] hover:text-white transition-colors"
+            className="p-1.5 rounded-md hover:bg-white/[0.1] text-slate-400 hover:text-white transition-colors"
             title="Open or focus ChatGPT Dots in external browser app window"
           >
             <ExternalLink className="w-3 h-3" />
@@ -670,7 +730,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
           <button
             type="button"
             onClick={onHide}
-            className="p-1.5 rounded-md hover:bg-white/[0.12] text-[#9b9b9b] hover:text-white transition-colors"
+            className="p-1.5 rounded-md hover:bg-white/[0.12] text-slate-400 hover:text-white transition-colors"
             title="Hide Raiden widget (keeps session & active call alive)"
           >
             <X className="w-3.5 h-3.5" />
@@ -684,7 +744,10 @@ export const DotsFloatingWidget: React.FC<Props> = ({
         </div>
       )}
 
-      <div className="relative flex-1 min-h-0 flex flex-col bg-[#0e1015]">
+      <div
+        style={{ backgroundColor: 'color-mix(in srgb, var(--bg-base) 92%, #000)' }}
+        className="relative flex-1 min-h-0 flex flex-col"
+      >
         <div ref={hostRef} className="relative flex-1 min-h-0 flex items-center justify-center">
           {dotsState.embedFailed ? (
             <div className="max-w-xs mx-4 rounded-xl border border-amber-400/25 bg-white/[0.03] p-4 text-center space-y-3">
@@ -701,7 +764,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
                 <button
                   type="button"
                   onClick={() => void handleOpenExternalApp()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#303030] hover:bg-[#3b3b3b] text-[12px] text-white font-medium transition-colors"
+                  className="floating-theme-pill-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[12px] font-medium transition-colors"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
                   <span>Open Browser App</span>
@@ -722,26 +785,28 @@ export const DotsFloatingWidget: React.FC<Props> = ({
             </div>
           ) : !dotsState.visible ? (
             <div className="flex items-center gap-2 text-[12px] text-slate-400">
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#9b9b9b]" />
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400" />
               <span>Loading Raiden…</span>
             </div>
           ) : null}
         </div>
 
-        {/* Bottom-right resize handle */}
-        <div
-          onPointerDown={onResizePointerDown}
-          onPointerMove={onResizePointerMove}
-          onPointerUp={onResizePointerUp}
-          onPointerCancel={onResizePointerUp}
-          onDoubleClick={() => setExpandedSize(clampExpandedSize(DEFAULT_EXPANDED_SIZE))}
-          title="Drag to resize (double-click to reset)"
-          className={`h-3.5 shrink-0 flex items-center justify-end pr-1.5 bg-[#1a1a1a] border-t border-white/[0.06] cursor-nwse-resize ${
-            resizing ? 'text-white' : 'text-slate-600 hover:text-slate-400'
-          }`}
-        >
-          <span className="text-[10px] leading-none">◢</span>
-        </div>
+        {/* Bottom-right resize handle (hidden while temporarily maximized) */}
+        {!maximized && (
+          <div
+            onPointerDown={onResizePointerDown}
+            onPointerMove={onResizePointerMove}
+            onPointerUp={onResizePointerUp}
+            onPointerCancel={onResizePointerUp}
+            onDoubleClick={() => setExpandedSize(clampExpandedSize(DEFAULT_EXPANDED_SIZE))}
+            title="Drag to resize (double-click to reset)"
+            className={`floating-theme-subsurface h-3.5 shrink-0 flex items-center justify-end pr-1.5 border-t cursor-nwse-resize ${
+              resizing ? 'text-white' : 'text-slate-500 hover:text-slate-300'
+            }`}
+          >
+            <span className="text-[10px] leading-none">◢</span>
+          </div>
+        )}
       </div>
     </div>
   );

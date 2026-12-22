@@ -654,11 +654,20 @@ function getActiveBgBase(): string {
   return THEME_PRESETS[s.themePreset]?.colors.bgBase || '#0b0e14';
 }
 
+function getActiveTitleBarSymbolColor(): string {
+  const s = store.getSettings();
+  const c =
+    s.themePreset === 'custom'
+      ? s.customTheme?.textPrimary
+      : THEME_PRESETS[s.themePreset]?.colors.textPrimary;
+  return c || '#cbd5e1';
+}
+
 function syncTitleBarOverlay(): void {
   const overlay = {
-    color: getActiveSidebarBg(),
-    symbolColor: '#cbd5e1',
-    height: 35,
+    color: '#00000000',
+    symbolColor: getActiveTitleBarSymbolColor(),
+    height: 38,
   };
   for (const win of [mainWindow]) {
     if (!win || win.isDestroyed()) continue;
@@ -773,7 +782,6 @@ function createWindow(): void {
   ];
   const iconPath = iconCandidates.find((p) => fs.existsSync(p));
   const windowIcon = iconPath ? nativeImage.createFromPath(iconPath) : undefined;
-  const sidebarBg = getActiveSidebarBg();
   const bgBase = getActiveBgBase();
 
   mainWindow = new BrowserWindow({
@@ -786,9 +794,9 @@ function createWindow(): void {
     icon: windowIcon,
     titleBarStyle: 'hidden',
     titleBarOverlay: {
-      color: sidebarBg,
-      symbolColor: '#cbd5e1',
-      height: 35,
+      color: '#00000000',
+      symbolColor: getActiveTitleBarSymbolColor(),
+      height: 38,
     },
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
