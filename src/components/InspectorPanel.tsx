@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  BarChart3,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -86,7 +87,7 @@ const CONTEXT_COLORS: Record<ContextCategoryRow['id'], string> = {
 };
 
 const COLLAPSED_STORAGE_KEY = 'chudcode.statusCardCollapsed';
-const NARROW_AUTO_COLLAPSE_WIDTH = 1180;
+const NARROW_AUTO_COLLAPSE_WIDTH = 1320;
 
 function readInitialCollapsed(): boolean {
   try {
@@ -627,27 +628,28 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
   const behindCount = gitInfo?.behind ?? 0;
   const changedCount = gitInfo?.changedFiles.length ?? 0;
   const isWideExpanded = openDrawer === 'git' || openDrawer === 'context';
+  const isResting = openDrawer === null && expandedProvider === null;
 
   // Minimized floating pill (useful on narrow windows or when user collapses the card)
   if (collapsed) {
     return (
-      <div className="absolute top-2.5 right-3.5 z-30 select-none">
+      <div className="absolute top-3 right-4 z-30 select-none">
         <button
           type="button"
           onClick={toggleCollapsed}
-          className="floating-theme-card flex items-center gap-2 rounded-full border px-3 py-1.5 text-[12px] hover:brightness-110 transition-all"
+          className="floating-theme-card flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-[12.5px] hover:brightness-110 transition-all"
           title="Expand status card"
         >
           <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
-          <span className="font-medium truncate max-w-[110px]">
+          <span className="font-medium truncate max-w-[120px]">
             {project ? project.name : 'Environment'}
           </span>
           {gitInfo?.isRepo && (
-            <span className="text-slate-400 font-mono text-[11px] truncate max-w-[80px]">
+            <span className="text-slate-400 font-mono text-[11.5px] truncate max-w-[85px]">
               {gitInfo.branch}
             </span>
           )}
-          <span className="text-slate-400 tabular-nums text-[11.5px]">
+          <span className="text-slate-300 tabular-nums text-[12px]">
             {ctxPct}%
           </span>
           <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
@@ -659,11 +661,15 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
   return (
     <aside
       aria-label="Workspace status"
-      className={`floating-theme-card absolute top-2.5 right-3.5 z-30 flex flex-col rounded-[14px] border overflow-hidden select-none transition-[width] duration-150 max-w-[calc(100%-24px)] max-h-[calc(100%-24px)] ${
-        isWideExpanded ? 'w-[308px]' : 'w-[248px]'
+      className={`floating-theme-card absolute top-3 right-4 z-30 flex flex-col rounded-[16px] border overflow-hidden select-none max-w-[calc(100%-24px)] max-h-[calc(100%-24px)] ${
+        isWideExpanded ? 'w-[clamp(320px,20vw,448px)]' : 'w-[clamp(272px,17vw,416px)]'
       }`}
     >
-      <div className="overflow-y-auto px-3 py-2.5 space-y-2.5 text-[12.5px]">
+      <div
+        className={`overflow-y-auto px-4 py-3 flex flex-col text-[13px] ${
+          isResting ? 'min-h-[min(39vh,420px)] justify-between gap-2' : 'space-y-2.5'
+        }`}
+      >
         {/* Environment Header + Current Project & Branch */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2">
@@ -673,62 +679,62 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
               className="flex items-center gap-2 min-w-0 text-left text-slate-200 hover:text-white transition-colors"
               title="Toggle environment, remote control, connectors & tools"
             >
-              <Monitor className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <span className="text-[12.5px] font-medium truncate">Environment</span>
+              <Monitor className="w-4 h-4 text-slate-400 shrink-0" />
+              <span className="text-[13.5px] font-medium truncate">Environment</span>
               {settings.remoteControl?.enabled && (
                 <Smartphone
-                  className="w-3 h-3 text-emerald-400 shrink-0"
+                  className="w-3.5 h-3.5 text-emerald-400 shrink-0"
                   aria-label="Remote Control active"
                 />
               )}
               {openDrawer === 'environment' && (
-                <ChevronUp className="w-3 h-3 text-slate-400 shrink-0" />
+                <ChevronUp className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               )}
             </button>
 
             <button
               type="button"
               onClick={toggleCollapsed}
-              className="p-0.5 rounded hover:bg-white/10 text-slate-400 hover:text-white transition-colors shrink-0"
+              className="p-1 rounded-md hover:bg-white/10 text-slate-400 hover:text-white transition-colors shrink-0"
               title="Collapse status card"
               aria-label="Collapse status card"
             >
-              <ChevronDown className="w-3.5 h-3.5" />
+              <ChevronDown className="w-4 h-4" />
             </button>
           </div>
 
-          <div className="flex items-center justify-between gap-2 text-[12.5px]">
+          <div className="flex items-center justify-between gap-2 text-[13px]">
             {project ? (
               <button
                 type="button"
                 onClick={() => onOpenFolderInExplorer(project.path)}
-                className="flex items-center gap-1.5 min-w-0 text-slate-200 hover:text-white text-left transition-colors"
+                className="flex items-center gap-2 min-w-0 text-slate-100 hover:text-white text-left transition-colors"
                 title={`Open ${project.path} in Explorer`}
               >
-                <FolderOpen className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <FolderOpen className="w-4 h-4 text-slate-400 shrink-0" />
                 <span className="truncate font-medium">{project.name}</span>
               </button>
             ) : (
-              <span className="flex items-center gap-1.5 min-w-0 text-slate-400">
-                <FolderOpen className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <span className="flex items-center gap-2 min-w-0 text-slate-400">
+                <FolderOpen className="w-4 h-4 text-slate-500 shrink-0" />
                 <span className="truncate">No folder</span>
               </span>
             )}
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-2 shrink-0">
               {gitInfo?.isRepo && (
                 <button
                   type="button"
                   onClick={() => toggleDrawer('git')}
-                  className="flex items-center gap-1 text-slate-300 hover:text-white transition-colors max-w-[100px]"
+                  className="flex items-center gap-1.5 text-slate-200 hover:text-white transition-colors max-w-[116px]"
                   title={`Branch: ${gitInfo.branch}${gitInfo.headShort ? ` (${gitInfo.headShort})` : ''} — click for Git actions`}
                 >
-                  <GitBranch className="w-3 h-3 shrink-0" style={{ color: 'var(--accent)' }} />
-                  <span className="font-mono text-[11.5px] truncate">{gitInfo.branch}</span>
+                  <GitBranch className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+                  <span className="font-mono text-[12px] truncate">{gitInfo.branch}</span>
                 </button>
               )}
               <span
-                className={`w-2 h-2 rounded-full shrink-0 ${
+                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
                   session?.status === 'running'
                     ? 'bg-sky-400 animate-pulse'
                     : 'bg-emerald-400'
@@ -901,10 +907,10 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
           <button
             type="button"
             onClick={() => toggleDrawer('git')}
-            className={`flex items-center gap-1.5 min-w-0 rounded-md px-1.5 py-1 -ml-1.5 transition-colors ${
+            className={`flex items-center gap-2 min-w-0 rounded-lg px-2 py-1 -ml-2 transition-colors ${
               openDrawer === 'git'
                 ? 'bg-white/[0.11] text-white'
-                : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'
+                : 'text-slate-200 hover:bg-white/[0.06] hover:text-white'
             }`}
             title={
               gitInfo?.isRepo
@@ -912,38 +918,38 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                 : 'Git status'
             }
           >
-            <GitCommit className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-            <span className="font-medium text-[12px]">Git</span>
+            <GitCommit className="w-4 h-4 text-slate-400 shrink-0" />
+            <span className="font-medium text-[13px]">Git</span>
             {gitInfo?.isRepo ? (
-              <span className="flex items-center gap-1 font-mono text-[11px] text-slate-400 tabular-nums">
+              <span className="flex items-center gap-1.5 font-mono text-[12px] text-slate-300 tabular-nums">
                 <span className="inline-flex items-center gap-0.5" style={{ color: aheadCount > 0 ? 'var(--accent-secondary)' : undefined }}>
-                  <ArrowUp className="w-2.5 h-2.5" />
+                  <ArrowUp className="w-3 h-3" />
                   {aheadCount}
                 </span>
                 <span className="inline-flex items-center gap-0.5" style={{ color: behindCount > 0 ? 'var(--accent-secondary)' : undefined }}>
-                  <ArrowDown className="w-2.5 h-2.5" />
+                  <ArrowDown className="w-3 h-3" />
                   {behindCount}
                 </span>
                 {changedCount > 0 && (
-                  <span className="ml-0.5 px-1 rounded bg-amber-500/15 text-amber-300 text-[10px]">
+                  <span className="ml-0.5 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10.5px] leading-none">
                     {changedCount}
                   </span>
                 )}
               </span>
             ) : (
-              <span className="text-[11px] text-slate-500">—</span>
+              <span className="text-[12px] text-slate-500">—</span>
             )}
           </button>
 
           <button
             type="button"
             onClick={() => toggleDrawer('context')}
-            className={`px-2 py-0.5 rounded-md border text-[11.5px] font-medium tabular-nums shrink-0 transition-colors ${
+            className={`px-2.5 py-1 rounded-lg border text-[12px] font-medium tabular-nums shrink-0 transition-colors ${
               openDrawer === 'context'
                 ? 'bg-white/[0.14] border-white/25 text-white'
                 : displayContext.overThreshold
                   ? 'bg-amber-500/15 border-amber-400/35 text-amber-200 hover:bg-amber-500/25'
-                  : 'bg-white/[0.05] border-white/[0.1] text-slate-200 hover:bg-white/[0.1] hover:text-white'
+                  : 'bg-white/[0.06] border-white/[0.11] text-slate-100 hover:bg-white/[0.12] hover:text-white'
             }`}
             title={`${formatCtxTokens(displayContext.breakdown.usedTokens)} / ${formatCtxTokens(displayContext.breakdown.maxTokens)} tokens used — click for context breakdown & compaction`}
           >
@@ -1514,7 +1520,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
         )}
 
         {/* Provider Usage Bars: Claude, Gemini, GPT (Codex) — two real bars each */}
-        <div className="pt-2 border-t border-white/[0.08] space-y-3">
+        <div className="pt-2 border-t border-white/[0.08] space-y-2">
           {providerUsageBlocks.map((block) => {
             const isExpanded = expandedProvider === block.provider;
             const detailSlots = [...block.primarySlots, ...block.extraSlots];
@@ -1525,25 +1531,25 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                   onClick={() =>
                     setExpandedProvider((cur) => (cur === block.provider ? null : block.provider))
                   }
-                  className="group w-full text-left space-y-1.5 rounded-lg -mx-1 px-1 py-0.5 hover:bg-white/[0.04] transition-colors"
-                  title={`Click for ${block.title} reset times, additional limits & full usage`}
+                  className="group w-full text-left space-y-1 rounded-lg px-1 py-0.5 hover:bg-white/[0.04] transition-colors"
+                  title={`Click for ${block.title} reset times, token counts & additional limits`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5 text-[12.5px] font-semibold text-white">
+                  <div className="flex items-center justify-between gap-2 leading-tight">
+                    <span className="flex items-center gap-1.5 text-[13px] font-semibold text-white">
                       <span>{block.title}</span>
                       {block.rateLimitMessage && (
                         <AlertTriangle
-                          className="w-3 h-3 text-amber-400 shrink-0"
+                          className="w-3.5 h-3.5 text-amber-400 shrink-0"
                           aria-label={block.rateLimitMessage}
                         />
                       )}
                     </span>
-                    <span className="text-[10.5px] text-slate-500 opacity-0 group-hover:opacity-100 transition-opacity">
+                    <span className="text-[11px] text-slate-400 opacity-0 group-hover:opacity-100 transition-opacity">
                       {isExpanded ? 'Hide' : 'Details'}
                     </span>
                   </div>
 
-                  <div className="space-y-1.5">
+                  <div className="space-y-1">
                     {block.primarySlots.map((slot) => {
                       const pctRounded = slot.pctUsed !== null ? Math.round(slot.pctUsed) : null;
                       const resetText =
@@ -1560,13 +1566,13 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                       return (
                         <div
                           key={slot.id}
-                          className="flex items-center gap-2.5 text-[12px]"
+                          className="flex items-center gap-3 text-[12.5px] leading-tight"
                           title={tooltip}
                         >
-                          <span className="w-[46px] shrink-0 text-slate-400 text-[11.5px]">
+                          <span className="w-[52px] shrink-0 text-slate-300/90 text-[12.5px]">
                             {slot.label}
                           </span>
-                          <div className="flex-1 h-[5px] rounded-full bg-white/[0.1] overflow-hidden">
+                          <div className="flex-1 h-[6px] rounded-full bg-white/[0.11] overflow-hidden">
                             <div
                               className="h-full rounded-full transition-all duration-300"
                               style={{
@@ -1581,7 +1587,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                               }}
                             />
                           </div>
-                          <span className="w-[32px] shrink-0 text-right font-mono tabular-nums text-[11.5px] text-slate-200">
+                          <span className="w-[36px] shrink-0 text-right font-mono tabular-nums text-[12.5px] font-medium text-slate-100">
                             {pctRounded !== null ? `${pctRounded}%` : '—'}
                           </span>
                         </div>
@@ -1590,20 +1596,12 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                   </div>
                 </button>
 
-                {/* Expanded Provider Details: reset times, tokens, extra limits, rate limits & Full Usage link */}
+                {/* Expanded Provider Details: reset times, tokens, extra limits & rate limits */}
                 {isExpanded && (
                   <div className="rounded-lg bg-black/25 border border-white/[0.08] p-2.5 space-y-2 text-[11.5px]">
-                    <div className="flex items-center justify-between gap-2 text-slate-400">
-                      <span className="truncate">{block.planSubtitle || block.title}</span>
-                      <button
-                        type="button"
-                        onClick={onOpenUsageDashboard}
-                        style={{ color: 'var(--accent)' }}
-                        className="shrink-0 hover:underline font-medium"
-                      >
-                        Full Usage →
-                      </button>
-                    </div>
+                    {block.planSubtitle && (
+                      <div className="text-slate-400 truncate">{block.planSubtitle}</div>
+                    )}
 
                     {block.rateLimitMessage && (
                       <div className="p-1.5 rounded-md bg-amber-500/15 border border-amber-400/30 text-[11px] text-amber-200 flex items-start gap-1.5">
@@ -1646,6 +1644,22 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
               </div>
             );
           })}
+        </div>
+
+        {/* Full Usage & Limits Dashboard Link */}
+        <div className="pt-2 border-t border-white/[0.08]">
+          <button
+            type="button"
+            onClick={onOpenUsageDashboard}
+            className="group w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.07] hover:border-white/[0.14] text-[12.5px] font-medium text-slate-200 hover:text-white transition-colors"
+            title="Open full Usage & Limits view (reset times, token counts & extra limits)"
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <BarChart3 className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+              <span className="truncate">View Full Usage &amp; Limits</span>
+            </span>
+            <ChevronRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-white transition-colors shrink-0" />
+          </button>
         </div>
       </div>
     </aside>

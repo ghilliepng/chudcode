@@ -3138,9 +3138,10 @@ const ChatCanvasInner: React.FC<Props> = ({
         onKeyDown={(e) => {
           if (['PageUp', 'Home', 'ArrowUp'].includes(e.key)) stopFollowingByUser();
         }}
-        className="relative z-10 flex-1 overflow-y-auto"
+        style={{ scrollbarGutter: 'stable both-edges' }}
+        className="relative z-10 flex-1 overflow-y-auto px-6"
       >
-        <div ref={contentRef} className="min-h-full max-w-[820px] mx-auto px-10 py-6">
+        <div ref={contentRef} className="min-h-full chat-column-width py-6">
           {!session ? (
             <div className="min-h-[68vh] flex flex-col items-center justify-center">
               {/* Clean selection card with Chud + "Nothing Ever compiles" board perched on top-left */}
@@ -3523,7 +3524,7 @@ const ChatCanvasInner: React.FC<Props> = ({
 
         {/* Queued follow-up messages strip while agent is running */}
         {queuedMessages.length > 0 && (
-          <div className="max-w-[740px] mx-auto mb-2 rounded-xl border border-white/[0.11] bg-[#0a0d13]/90 px-3 py-2 space-y-1.5">
+          <div className="chat-column-width mb-2 rounded-xl border border-white/[0.11] bg-[#0a0d13]/90 px-3 py-2 space-y-1.5">
             <div className="flex items-center justify-between text-[11.5px] text-slate-400">
               <span className="flex items-center gap-1.5 font-medium text-sky-300">
                 <ListPlus className="w-3.5 h-3.5" />
@@ -3580,7 +3581,7 @@ const ChatCanvasInner: React.FC<Props> = ({
 
         <div
           style={{ backgroundColor: 'color-mix(in srgb, var(--surface-bg) 92%, #000)' }}
-          className="relative max-w-[740px] mx-auto rounded-2xl border border-white/[0.12] shadow-2xl"
+          className="relative chat-column-width rounded-2xl border border-white/[0.12] shadow-2xl"
         >
           {/* Live @file / $skill / /command autocomplete popover */}
           {activeTrigger && mentionSuggestions.length > 0 && (

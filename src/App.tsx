@@ -6,7 +6,6 @@ import { FinishedToasts, type FinishedToastItem, type FinishedToastKind } from '
 import { addConfirmation, removeConfirmation } from '../shared/confirmationQueue';
 import {
   ArrowRightLeft,
-  BarChart3,
   Cat,
   Columns2,
   Download,
@@ -2582,14 +2581,66 @@ export default function App() {
             )}
           </div>
 
-          {/* Contextual Overflow Menu (displaced toolbar actions without removing functionality) */}
-          <div ref={overflowMenuRef} className="relative flex items-center gap-1 shrink-0 titlebar-no-drag">
+          {/* Quick Icon Controls (File Browser, In-App Browser, Settings) + Contextual Overflow Menu */}
+          <div ref={overflowMenuRef} className="relative flex items-center gap-0.5 shrink-0 titlebar-no-drag">
+            <button
+              type="button"
+              onClick={handleToggleFileBrowser}
+              aria-label={fileBrowserOpen ? 'Hide project file browser' : 'Open project file browser'}
+              aria-pressed={fileBrowserOpen}
+              className={`h-7 w-7 inline-flex items-center justify-center rounded-md transition-colors ${
+                fileBrowserOpen
+                  ? 'text-amber-300 bg-white/[0.12]'
+                  : 'text-slate-300/80 hover:bg-white/[0.1] hover:text-white'
+              }`}
+              title={
+                fileBrowserOpen
+                  ? 'Hide project file browser (Ctrl+Shift+E)'
+                  : 'Open project file browser (Ctrl+Shift+E)'
+              }
+            >
+              <FolderTree className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleBrowser}
+              aria-label={browserOpen ? 'Toggle in-app browser' : 'Open in-app browser'}
+              aria-pressed={browserOpen}
+              className={`h-7 w-7 inline-flex items-center justify-center rounded-md transition-colors ${
+                browserOpen
+                  ? 'text-sky-300 bg-white/[0.12]'
+                  : 'text-slate-300/80 hover:bg-white/[0.1] hover:text-white'
+              }`}
+              title={
+                browserOpen
+                  ? 'Toggle in-app browser (Ctrl+B)'
+                  : 'Open in-app browser (Ctrl+B)'
+              }
+            >
+              <Globe className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSettingsTab('themes')}
+              aria-label="Settings"
+              className={`h-7 w-7 inline-flex items-center justify-center rounded-md transition-colors ${
+                settingsTab
+                  ? 'text-white bg-white/[0.14]'
+                  : 'text-slate-300/80 hover:bg-white/[0.1] hover:text-white'
+              }`}
+              title="Settings"
+            >
+              <Settings className="w-3.5 h-3.5" />
+            </button>
+
             <button
               type="button"
               onClick={() => setOverflowMenuOpen((o) => !o)}
               aria-label="Workspace actions menu"
               aria-expanded={overflowMenuOpen}
-              title="Workspace actions, commands & settings"
+              title="More workspace actions"
               className={`relative h-7 w-7 inline-flex items-center justify-center rounded-md transition-colors ${
                 overflowMenuOpen
                   ? 'bg-white/[0.14] text-white'
@@ -2670,40 +2721,6 @@ export default function App() {
                   role="menuitem"
                   onClick={() => {
                     setOverflowMenuOpen(false);
-                    handleToggleFileBrowser();
-                  }}
-                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
-                >
-                  <span className="flex items-center gap-2">
-                    <FolderTree
-                      className={`w-3.5 h-3.5 ${fileBrowserOpen ? 'text-amber-300' : 'text-slate-400'}`}
-                    />
-                    <span>{fileBrowserOpen ? 'Hide File Browser' : 'File Browser'}</span>
-                  </span>
-                  <kbd className="text-[10.5px] font-mono text-slate-500">Ctrl+Shift+E</kbd>
-                </button>
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setOverflowMenuOpen(false);
-                    handleToggleBrowser();
-                  }}
-                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
-                >
-                  <span className="flex items-center gap-2">
-                    <Globe className={`w-3.5 h-3.5 ${browserOpen ? 'text-sky-300' : 'text-slate-400'}`} />
-                    <span>{browserOpen ? 'Toggle In-App Browser' : 'In-App Browser'}</span>
-                  </span>
-                  <kbd className="text-[10.5px] font-mono text-slate-500">Ctrl+B</kbd>
-                </button>
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setOverflowMenuOpen(false);
                     handleToggleSplit();
                   }}
                   className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
@@ -2715,21 +2732,6 @@ export default function App() {
                     <span>{splitSessionId ? 'Close Split View' : 'Split View'}</span>
                   </span>
                   <span className="text-[10.5px] font-mono text-slate-500">/split</span>
-                </button>
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setOverflowMenuOpen(false);
-                    setUsageDashboardOpen(true);
-                  }}
-                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
-                >
-                  <span className="flex items-center gap-2">
-                    <BarChart3 className="w-3.5 h-3.5 text-slate-400" />
-                    <span>Usage &amp; Limits</span>
-                  </span>
                 </button>
 
                 <button
@@ -2778,21 +2780,6 @@ export default function App() {
                 )}
 
                 <div className="my-1 border-t border-white/[0.08]" />
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setOverflowMenuOpen(false);
-                    setSettingsTab('themes');
-                  }}
-                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
-                >
-                  <span className="flex items-center gap-2">
-                    <Settings className="w-3.5 h-3.5 text-slate-400" />
-                    <span>Settings</span>
-                  </span>
-                </button>
 
                 <button
                   type="button"

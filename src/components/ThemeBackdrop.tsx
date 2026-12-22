@@ -44,7 +44,7 @@ export function ThemeBackdrop({ settings, wallpaperDataUrl, wide }: ThemeBackdro
 
         {/* Continuous top-to-bottom feathered frosted-glass column extending wide past text and composer (Claude Code style) */}
         <div
-          className={`absolute inset-y-0 left-1/2 -translate-x-1/2 w-full overflow-hidden chat-glass-mask z-[1] ${wide ? '' : 'max-w-[1100px]'}`}
+          className={`absolute inset-y-0 left-1/2 -translate-x-1/2 w-full overflow-hidden chat-glass-mask z-[1] ${wide ? '' : 'max-w-[clamp(920px,56vw,1460px)]'}`}
         >
           {settings.backdropStyle === 'image' && wallpaperUrl && settings.glassBlur > 0 && (
             <>

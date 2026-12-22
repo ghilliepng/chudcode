@@ -170,6 +170,14 @@ body,
   background-color: color-mix(in srgb, var(--text-primary) 19%, var(--surface-bg));
 }
 
+/* Conversation text column & composer width (~41–42% of wide desktop viewport, shrinking smoothly on narrow/split panes) */
+.chat-column-width {
+  width: 100%;
+  max-width: clamp(600px, 41.5vw, 1100px);
+  margin-left: auto;
+  margin-right: auto;
+}
+
 /* Skip layout/paint for offscreen chat turns and sidebar rows */
 .chat-turn-item {
   content-visibility: auto;
