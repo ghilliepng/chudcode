@@ -599,6 +599,24 @@ export function countDocumentTasks(doc: ProjectRoadmapDocument): {
   return { total, todo, inProgress, done };
 }
 
+/**
+ * The review step of a kicked-off task. The scheduler starts reviewers only for tasks it launched
+ * itself (queue, Start now), so here the task's own chat has to get the review done.
+ */
+function kickoffReviewStep(task: RoadmapTask): string {
+  if (task.verifier === NO_VERIFIER)
+    return "4. Before finishing, do a thorough self-review of your diff, tests and acceptance criteria.";
+  const reviewer = ROADMAP_MODELS[task.verifier];
+  const bothClaude =
+    reviewer.instanceId === "claude" && ROADMAP_MODELS[task.model].instanceId === "claude";
+  // A Claude chat can't start a session on a higher Claude model than its own (Sonnet -> Opus), but a
+  // helper subagent can run on any. Other pairs need a session, in this worktree so it sees the commit.
+  const how = bothClaude
+    ? `a fresh helper subagent on ${reviewer.plainLabel} (Agent tool, model "${task.verifier.replace("claude-", "")}")`
+    : `a fresh session on ${reviewer.plainLabel} (start_session with model "${reviewer.model}" and use_worktree false; it is the one session you may start)`;
+  return `4. Required: once your work is committed, have it reviewed by ${how}. It changes nothing: it checks the diff and test results against every acceptance criterion. Wait for its findings, fix what is wrong, and have the fixes checked again. Do not write the report in step 5 before the review passes, and say in your final report who reviewed the work and what they found. If the review can't be run, say so plainly instead of reporting the work as reviewed.`;
+}
+
 export function buildTaskKickoffPrompt(
   task: RoadmapTask,
   milestoneTitle?: string,
@@ -626,7 +644,7 @@ export function buildTaskKickoffPrompt(
     "1. You are already in your own git worktree and branch, cut from the project's current commit. Work only there. If the repository has a conventions or operating guide (such as CLAUDE.md, AGENTS.md or CONTRIBUTING.md), read it before editing.",
     "2. Keep changes scoped, clean, and consistent with the repository's existing conventions.",
     "3. Run the relevant repository checks (build, tests and lint, as the project defines them) and inspect fresh screenshots for visual changes.",
-    "4. Before finishing, review your own diff against the acceptance criteria.",
+    kickoffReviewStep(task),
     "5. Leave " +
       roadmapPath +
       " unchanged. Commit and write JSON {commit,criteria:[{criterion,evidence,passed}],remainingIssues:[],artifacts:[]} to the path from git rev-parse --git-path t3-report.json. Use full HEAD and exact criteria. Attach test and visual evidence.",

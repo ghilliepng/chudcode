@@ -110,6 +110,9 @@ describe("roadmapDashboard.logic", () => {
     assert.ok(!(kickoff).includes("gh pr create"));
     assert.ok((kickoff).includes("C:\\Projects\\SampleApp\\ROADMAP.json"));
 
+    // Kick off gets no reviewer from the scheduler, so its own chat must have the review done.
+    assert.match(kickoff, /4\. Required: .*start_session with model "gemini-4-neon" and use_worktree false/);
+
     const pmPrompt = buildPmRolePrompt({
       isPortfolio: false,
       projectName: "SampleApp",
@@ -204,6 +207,12 @@ describe("design decisions, session-note ingestion, sorting and pace gate", () =
     assert.equal(autoStartIssue(answered), null);
     assert.ok((buildTaskKickoffPrompt(answered)).includes("Owner Decisions:"));
     assert.ok((buildTaskKickoffPrompt(answered)).includes("Amber, 80ms fade"));
+
+    const kickoff = (model: RoadmapTask["model"], verifier: RoadmapTask["verifier"]) =>
+      buildTaskKickoffPrompt({ ...baseTask, model, verifier });
+    assert.match(kickoff("claude-sonnet", "claude-opus"), /helper subagent on Claude Opus 5\.6 \(Agent tool, model "opus"\)/);
+    assert.match(kickoff("gemini", "claude-opus"), /start_session with model "claude-opus-5-6"/);
+    assert.match(kickoff("claude-opus", "none"), /thorough self-review/);
   });
 
   test("builds session-note and voice-discussion prompts", () => {
