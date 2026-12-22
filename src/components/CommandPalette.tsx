@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRightLeft,
   BarChart3,
+  Cat,
+  ExternalLink,
   House,
   Columns2,
   Download,
@@ -46,6 +48,8 @@ interface Props {
   onToggleBrowser: () => void;
   onToggleFileBrowser?: () => void;
   onOpenHome?: () => void;
+  onOpenDots?: () => void;
+  onOpenDotsExternal?: () => void;
   onOpenImageCompare?: () => void;
   onPreviewFile?: (filePath: string) => void;
   projectFiles?: string[];
@@ -75,6 +79,8 @@ const CommandPaletteInner: React.FC<Props> = ({
   onToggleBrowser,
   onToggleFileBrowser,
   onOpenHome,
+  onOpenDots,
+  onOpenDotsExternal,
   onOpenImageCompare,
   onPreviewFile,
   projectFiles = [],
@@ -143,6 +149,31 @@ const CommandPaletteInner: React.FC<Props> = ({
               shortcut: 'Ctrl+Shift+M',
               icon: <House className="w-4 h-4 text-emerald-300" />,
               onSelect: () => onOpenHome(),
+            },
+          ]
+        : []),
+      ...(onOpenDots
+        ? [
+            {
+              id: 'act:dots',
+              group: 'Actions' as const,
+              label: 'Toggle Floating Raiden Widget (ChatGPT Dots)',
+              subtitle: 'Show or hide the draggable Raiden call widget without leaving your coding workspace',
+              shortcut: 'Ctrl+Shift+D',
+              icon: <Cat className="w-4 h-4 text-violet-300" />,
+              onSelect: () => onOpenDots(),
+            },
+          ]
+        : []),
+      ...(onOpenDotsExternal
+        ? [
+            {
+              id: 'act:dots-external',
+              group: 'Actions' as const,
+              label: 'Open Raiden in Browser App Window',
+              subtitle: 'Launch or focus chatgpt.com/dots in a Chrome/Edge app window',
+              icon: <ExternalLink className="w-4 h-4 text-violet-300" />,
+              onSelect: () => onOpenDotsExternal(),
             },
           ]
         : []),

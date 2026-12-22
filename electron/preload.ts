@@ -149,6 +149,19 @@ const api: CommandDeckAPI = {
   getAutoUpdateStatus: () => ipcRenderer.invoke('update:status'),
   checkForUpdates: () => ipcRenderer.invoke('update:check'),
   restartAndUpdate: () => ipcRenderer.invoke('update:restart'),
+  dotsGetState: () => ipcRenderer.invoke('dots:state'),
+  dotsSetLayout: (
+    visible: boolean,
+    bounds?: { x: number; y: number; width: number; height: number },
+    opts?: { widgetActive?: boolean }
+  ) => ipcRenderer.invoke('dots:set-layout', visible, bounds, opts),
+  dotsFocus: () => ipcRenderer.invoke('dots:focus'),
+  dotsNavigateHome: () => ipcRenderer.invoke('dots:home'),
+  dotsReload: () => ipcRenderer.invoke('dots:reload'),
+  dotsGoBack: () => ipcRenderer.invoke('dots:back'),
+  dotsGoForward: () => ipcRenderer.invoke('dots:forward'),
+  dotsCallAction: (action) => ipcRenderer.invoke('dots:call-action', action),
+  dotsOpenExternalApp: () => ipcRenderer.invoke('dots:open-external-app'),
   onStreamEvent: (cb: (event: StreamEventPayload) => void) => {
     const listener = (_evt: Electron.IpcRendererEvent, payload: StreamEventPayload) => cb(payload);
     ipcRenderer.on('stream:event', listener);

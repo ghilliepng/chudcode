@@ -6,6 +6,7 @@ import { FinishedToasts, type FinishedToastItem, type FinishedToastKind } from '
 import { addConfirmation, removeConfirmation } from '../shared/confirmationQueue';
 import {
   ArrowRightLeft,
+  Cat,
   Columns2,
   FolderTree,
   Globe,
@@ -22,6 +23,7 @@ import type {
   ChatFileAttachment,
   ConfirmationDecision,
   ConnectorInfo,
+  DotsState,
   EffortLevel,
   GitInfo,
   PendingConfirmationRequest,
@@ -107,6 +109,9 @@ const RoadmapPage = lazyChunk(() =>
 );
 const BrowserPane = lazyChunk(() =>
   import('./components/BrowserPane').then((m) => ({ default: m.BrowserPane }))
+);
+const DotsFloatingWidget = lazyChunk(() =>
+  import('./components/DotsFloatingWidget').then((m) => ({ default: m.DotsFloatingWidget }))
 );
 
 const EMPTY_QUEUE: QueuedPromptItem[] = [];
@@ -244,6 +249,27 @@ export default function App() {
   const [dockTabs, setDockTabs] = useState<DockTab[]>([]);
   const [activeDockTabId, setActiveDockTabId] = useState<string | null>(null);
   const [browserAgentAction, setBrowserAgentAction] = useState('');
+  const [dotsOpen, setDotsOpen] = useState(false);
+  const [dotsExpanded, setDotsExpanded] = useState(false);
+  const [dotsState, setDotsState] = useState<DotsState>({
+    mounted: false,
+    visible: false,
+    loading: false,
+    audible: false,
+    onDotsPage: false,
+    dotName: 'Raiden',
+    callStatus: 'unknown',
+    muted: false,
+    timerText: '',
+    controls: { canStart: false, canMute: false, canEnd: false },
+    url: 'https://chatgpt.com/dots',
+    title: 'Raiden · ChatGPT Dots',
+    canGoBack: false,
+    canGoForward: false,
+    embedFailed: false,
+  });
+  const dotsStateRef = useRef(dotsState);
+  dotsStateRef.current = dotsState;
   // When an agent opens the in-app browser and the user has no browser tab open, the page loads in
   // this off-screen pane instead of taking over the dock. null = not created yet.
   const [agentBrowserMounted, setAgentBrowserMounted] = useState(false);
@@ -376,6 +402,33 @@ export default function App() {
     setHomeOpen(true);
     setFocusedPane('primary');
   });
+  /** Toggles the floating Raiden companion widget; if embedded loading failed, uses the managed browser app window. */
+  const handleToggleRaiden = useStableHandler(() => {
+    if (dotsStateRef.current.embedFailed) {
+      void window.commandDeck.dotsOpenExternalApp().catch(() => {});
+      return;
+    }
+    if (dotsOpen) {
+      setDotsOpen(false);
+      return;
+    }
+    setDotsOpen(true);
+  });
+  const handleOpenDotsExternal = useStableHandler(() => {
+    void window.commandDeck.dotsOpenExternalApp().catch(() => {});
+  });
+  const handleCloseDots = useStableHandler(() => {
+    setDotsOpen(false);
+  });
+  // Keep the WebContentsView hidden (while keeping Raiden + voice calls alive!) whenever the floating widget is hidden.
+  useEffect(() => {
+    if (!dotsOpen) {
+      void window.commandDeck
+        .dotsSetLayout(false, undefined, { widgetActive: false })
+        .then(setDotsState)
+        .catch(() => {});
+    }
+  }, [dotsOpen]);
   /** Leaving a chat goes back to Home; only the explicit new-chat paths show the draft composer. */
   const openNewChatDraft = useCallback((projectId: string | null) => {
     setDraftProjectId(projectId);
@@ -409,6 +462,9 @@ export default function App() {
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'm') {
         e.preventDefault();
         handleOpenHome();
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        handleToggleRaiden();
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'r') {
         e.preventDefault();
         void window.commandDeck.relaunchApp();
@@ -416,7 +472,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleToggleBrowser, handleToggleFileBrowser, handleOpenHome]);
+  }, [handleToggleBrowser, handleToggleFileBrowser, handleOpenHome, handleToggleRaiden]);
 
   // Apply active CSS theme variables live & persist lightweight startup appearance cache
   useEffect(() => {
@@ -736,6 +792,8 @@ export default function App() {
         if (!dockTabsRef.current.some((t) => t.kind === 'browser')) setAgentBrowserMounted(true);
       } else if (ev.type === 'browser-activity') {
         setBrowserAgentAction(ev.browserAction || '');
+      } else if (ev.type === 'dots-state' && ev.dotsState) {
+        setDotsState(ev.dotsState);
       }
     });
 
@@ -859,6 +917,17 @@ export default function App() {
   const activeSession = focusedPane === 'secondary' && secondarySession ? secondarySession : primarySession;
   /** Home (the Roadmap dashboard) fills the primary pane while no chat is open there. */
   const showHome = homeOpen && !activeSessionId;
+  const dotsOccluded = Boolean(
+    settingsTab ||
+      usageDashboardOpen ||
+      commandPaletteOpen ||
+      newProjectOpen ||
+      importClaudeOpen ||
+      annotateTarget ||
+      compareModal ||
+      handoffOpen ||
+      remoteStatus?.pairRequests?.length
+  );
   activeSessionIdRef.current = activeSession?.id || null;
 
   const primaryProject = useMemo(() => {
@@ -2379,6 +2448,45 @@ export default function App() {
           )}
           <button
             type="button"
+            onClick={handleToggleRaiden}
+            className={`flex items-center gap-1.5 px-2 py-1 rounded border text-[12px] transition-colors ${
+              dotsOpen
+                ? 'bg-violet-500/22 border-violet-400/45 text-violet-100 hover:bg-violet-500/30'
+                : dotsState.callStatus === 'active'
+                  ? 'bg-emerald-500/12 border-emerald-400/30 text-emerald-100 hover:bg-emerald-500/20'
+                  : 'border-white/[0.07] bg-white/[0.03] text-slate-300 hover:bg-white/[0.08] hover:text-white'
+            }`}
+            title={
+              dotsState.embedFailed
+                ? 'Raiden (ChatGPT Dots) — opens in browser app window (Ctrl+Shift+D)'
+                : dotsState.callStatus === 'active'
+                  ? dotsOpen
+                    ? 'Raiden · Call active — click to hide floating widget (call stays live, Ctrl+Shift+D)'
+                    : 'Raiden · Call active in background — click to show floating widget (Ctrl+Shift+D)'
+                  : dotsOpen
+                    ? 'Hide floating Raiden widget (keeps session alive, Ctrl+Shift+D)'
+                    : 'Open floating Raiden widget (Ctrl+Shift+D)'
+            }
+          >
+            <Cat className="w-3.5 h-3.5 text-violet-300" />
+            <span>{dotsState.dotName || 'Raiden'}</span>
+            {dotsState.callStatus === 'active' && dotsState.timerText && !dotsOpen && (
+              <span className="text-[11px] text-emerald-200/90 tabular-nums">{dotsState.timerText}</span>
+            )}
+            {dotsState.callStatus === 'active' ? (
+              <span
+                className="w-1.5 h-1.5 rounded-full bg-emerald-400"
+                title="Call active"
+              />
+            ) : dotsState.mounted && !dotsOpen && !dotsState.embedFailed ? (
+              <span
+                className="w-1.5 h-1.5 rounded-full bg-violet-400/75"
+                title="Raiden session active in background"
+              />
+            ) : null}
+          </button>
+          <button
+            type="button"
             onClick={handleOpenHome}
             className={`flex items-center gap-1.5 px-2 py-1 rounded border text-[12px] transition-colors ${
               showHome
@@ -2726,6 +2834,22 @@ export default function App() {
         )}
       </div>
 
+      {/* Draggable floating Raiden companion widget (never replaces the coding workspace) */}
+      {dotsOpen && (
+        <ErrorBoundary label="raiden widget" className="fixed top-12 right-4 z-40" onDismiss={handleCloseDots}>
+          <Suspense fallback={null}>
+            <DotsFloatingWidget
+              dotsState={dotsState}
+              expanded={dotsExpanded}
+              occluded={dotsOccluded}
+              onStateChange={setDotsState}
+              onSetExpanded={setDotsExpanded}
+              onHide={handleCloseDots}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
+
       {/* End-to-end pairing approval for Chud Code Mobile */}
       {remoteStatus?.pairRequests?.length ? (
         <RemotePairPrompt requests={remoteStatus.pairRequests} onStatus={setRemoteStatus} />
@@ -2744,11 +2868,18 @@ export default function App() {
       ) : null}
 
       {/* After a restart: chats it cut off, to resume in one click */}
-      <InterruptedChatsCard projects={projects} onOpenSession={(id) => setActiveSessionId(id)} />
+      <InterruptedChatsCard
+        projects={projects}
+        onOpenSession={(id) => {
+          setActiveSessionId(id);
+        }}
+      />
 
       {/* Approval cards for session tools (set_session_model, archive_session, start_session offers) */}
       <SessionApprovalCard
-        onOpenSession={(id) => setActiveSessionId(id)}
+        onOpenSession={(id) => {
+          setActiveSessionId(id);
+        }}
       />
 
       {/* Settings / Themes Modal */}
@@ -2806,6 +2937,8 @@ export default function App() {
         onToggleBrowser={handleToggleBrowser}
         onToggleFileBrowser={handleToggleFileBrowser}
         onOpenHome={handleOpenHome}
+        onOpenDots={handleToggleRaiden}
+        onOpenDotsExternal={handleOpenDotsExternal}
         onOpenImageCompare={() => void handleOpenCompareModal()}
         onSelectSession={(sid, split) => {
           if (split) {

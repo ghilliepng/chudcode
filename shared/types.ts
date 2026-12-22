@@ -894,12 +894,14 @@ export interface StreamEventPayload {
     | 'main-focus-session'
     | 'codex-status'
     | 'auto-update-status'
-    | 'interrupted-chats';
+    | 'interrupted-chats'
+    | 'dots-state';
   session?: Session;
   /** 'interrupted-chats': what the last close cut off and has not been resumed yet. */
   interruptedChats?: InterruptedChats;
   idleCompactStatus?: IdleCompactStatus;
   autoUpdateStatus?: AutoUpdateStatus;
+  dotsState?: DotsState;
   entry?: UsageLedgerEntry;
   provider?: ProviderId;
   rateLimitMessage?: string;
@@ -1124,6 +1126,55 @@ export interface ClaudeMcpServerInfo {
   shared: boolean;
 }
 
+export type DotsCallAction = 'start' | 'toggle-mute' | 'end';
+
+export type DotsCallStatus = 'idle' | 'active' | 'unknown';
+
+export interface DotsBridgeControls {
+  canStart: boolean;
+  canMute: boolean;
+  canEnd: boolean;
+}
+
+export interface DotsBridgeActionResult {
+  ok: boolean;
+  action: DotsCallAction;
+  reason?: string;
+  message: string;
+  fallbackToOfficial?: boolean;
+  clickToDomMs?: number;
+  bridgeTotalMs?: number;
+  state: DotsState;
+}
+
+export interface DotsState {
+  mounted: boolean;
+  visible: boolean;
+  loading: boolean;
+  audible: boolean;
+  onDotsPage: boolean;
+  dotName: string;
+  callStatus: DotsCallStatus;
+  muted: boolean;
+  timerText: string;
+  /** Epoch ms anchored only when callStatus === 'active' is verified (reconciled with official timer). */
+  callStartedAt?: number;
+  controls: DotsBridgeControls;
+  url: string;
+  title: string;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  embedFailed: boolean;
+  errorMessage?: string;
+}
+
+export interface DotsFallbackResult {
+  ok: boolean;
+  mode: 'focused' | 'app-window' | 'default-browser';
+  browser?: 'Chrome' | 'Edge';
+  error?: string;
+}
+
 export interface CommandDeckAPI {
   getInitialState: () => Promise<AppStateSnapshot>;
   getProviderStatuses: (force?: boolean) => Promise<ProviderStatus[]>;
@@ -1273,5 +1324,18 @@ export interface CommandDeckAPI {
   getAutoUpdateStatus: () => Promise<AutoUpdateStatus>;
   checkForUpdates: () => Promise<AutoUpdateStatus>;
   restartAndUpdate: () => Promise<boolean>;
+  dotsGetState: () => Promise<DotsState>;
+  dotsSetLayout: (
+    visible: boolean,
+    bounds?: { x: number; y: number; width: number; height: number },
+    opts?: { widgetActive?: boolean }
+  ) => Promise<DotsState>;
+  dotsFocus: () => Promise<void>;
+  dotsNavigateHome: () => Promise<DotsState>;
+  dotsReload: () => Promise<DotsState>;
+  dotsGoBack: () => Promise<void>;
+  dotsGoForward: () => Promise<void>;
+  dotsCallAction: (action: DotsCallAction) => Promise<DotsBridgeActionResult>;
+  dotsOpenExternalApp: () => Promise<DotsFallbackResult>;
   onStreamEvent: (cb: (event: StreamEventPayload) => void) => () => void;
 }

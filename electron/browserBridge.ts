@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { webContents, type WebContents } from 'electron';
+import { session as electronSession, webContents, type WebContents } from 'electron';
+import { DOTS_PARTITION } from './dotsPolicy';
 import type { ChatFileAttachment, StreamEventPayload } from '../shared/types';
 
 function tokensEqual(a: string, b: string): boolean {
@@ -134,10 +135,11 @@ export class BrowserBridgeService {
 
   registerGuest(webContentsId: number | null): void {
     if (webContentsId !== null) {
-      // Only an actual <webview> guest may be driven by agent tools (never the app window itself).
+      // Only an actual <webview> guest may be driven by agent tools (never the app window or Dots view).
       try {
         const cand = typeof webContentsId === 'number' ? webContents.fromId(webContentsId) : null;
         if (!cand || cand.isDestroyed() || cand.getType() !== 'webview') return;
+        if (cand.session === electronSession.fromPartition(DOTS_PARTITION)) return;
       } catch {
         return;
       }

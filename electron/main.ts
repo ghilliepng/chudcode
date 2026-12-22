@@ -32,6 +32,7 @@ import { CodexService } from './codexService';
 import { ModelCatalogService } from './modelCatalog';
 import { codexLimitsForAutoResume } from '../shared/codex';
 import { BrowserBridgeService } from './browserBridge';
+import { DotsService } from './dotsService';
 import { DiscordRpcService } from './discordRpc';
 import { RemoteControlService } from './remoteServer';
 import { SessionMgmtService } from './sessionMgmt';
@@ -317,6 +318,11 @@ initCrashLogger(() => ({
 const analytics = new UsageAnalyticsService(store, broadcast);
 const contextInspector = new ContextInspectorService(store, broadcast);
 const browserBridge = new BrowserBridgeService(store.getDataDir(), broadcast);
+const dotsService = new DotsService({
+  getMainWindow: () => mainWindow,
+  onStateChange: (dotsState) => broadcast({ type: 'dots-state', dotsState }),
+  log: (msg) => logEvent('dots', msg),
+});
 const runner = new CliRunner(store, broadcast, browserBridge);
 // GPT sessions: Codex CLI status, models and ChatGPT-plan rate limits (codexService.ts).
 const codexService = new CodexService({
@@ -852,6 +858,7 @@ function createWindow(): void {
   mainWindow.on('focus', syncWindowVisibility);
 
   mainWindow.on('closed', () => {
+    dotsService.dispose();
     mainWindow = null;
   });
 }
@@ -2012,10 +2019,30 @@ function registerIpcHandlers(): void {
   });
   handle('interrupted:resume', (_e, ids: unknown) => restartResume?.resume(sessionIds(ids)));
   handle('interrupted:dismiss', (_e, ids: unknown) => restartResume?.dismiss(sessionIds(ids)));
+  handle('dots:state', () => dotsService.getState());
+  handle('dots:set-layout', (_e, visible: unknown, bounds: unknown, opts: unknown) => {
+    const safeOpts =
+      opts && typeof opts === 'object'
+        ? {
+            widgetActive: typeof (opts as Record<string, unknown>).widgetActive === 'boolean'
+              ? Boolean((opts as Record<string, unknown>).widgetActive)
+              : undefined,
+          }
+        : undefined;
+    return dotsService.setLayout(Boolean(visible), bounds, safeOpts);
+  });
+  handle('dots:focus', () => dotsService.focus());
+  handle('dots:home', () => dotsService.navigateHome());
+  handle('dots:reload', () => dotsService.reload());
+  handle('dots:back', () => dotsService.goBack());
+  handle('dots:forward', () => dotsService.goForward());
+  handle('dots:call-action', (_e, action: unknown) => dotsService.dispatchCallAction(action));
+  handle('dots:open-external-app', () => dotsService.openExternalAppWindow());
   handle('app:relaunch', () => {
     logEvent('app:relaunch', 'requested from the app (Relaunch button / Ctrl+Shift+R / command palette)');
     void remoteServer?.stop();
     browserBridge.stop();
+    dotsService.dispose();
     discordRpc.disconnect(true);
     autoResume?.stop();
     roadmap?.stop();
@@ -2128,6 +2155,8 @@ app.whenReady().then(() => {
   const browserSess = electronSession.fromPartition('persist:chudbrowser');
   browserSess.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   browserSess.setPermissionCheckHandler(() => false);
+  // Dedicated ChatGPT Dots session (persist:chud-dots): origin-restricted audio/speaker/clipboard/notifications only.
+  dotsService.configureSession();
   // App window: chat HTML can hold <img src="file://host/..."> (or //host, /\host, which a file://
   // page resolves the same way): never let such a request reach SMB, which sends the NTLM hash.
   // 'file://*/*' matches every file URL, with or without a host (Chromium normalises them).
@@ -2196,6 +2225,7 @@ app.whenReady().then(() => {
 app.on('before-quit', () => {
   void remoteServer?.stop();
   browserBridge.stop();
+  dotsService.dispose();
   discordRpc.disconnect(true);
   autoResume?.stop();
   roadmap?.stop();
