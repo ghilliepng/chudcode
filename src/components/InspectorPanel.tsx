@@ -95,7 +95,7 @@ const PROVIDER_USAGE_BAR_COLORS: Record<'claude' | 'antigravity' | 'codex', stri
   codex: '#22c55e', // GPT green
 };
 const USAGE_BAR_CRITICAL_PCT = 85;
-const USAGE_BAR_CRITICAL_COLOR = '#ef4444';
+const USAGE_BAR_CRITICAL_COLOR = '#dc143c'; // True crimson red (avoids warm orange cast next to Claude)
 
 function resolveUsageBarColor(
   provider: 'claude' | 'antigravity' | 'codex',
@@ -1606,7 +1606,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                           </div>
                           <span
                             className={`w-[34px] shrink-0 text-right font-mono tabular-nums text-[12.5px] font-medium ${
-                              isCritical ? 'text-red-400' : 'text-slate-100'
+                              isCritical ? 'text-[#ff3b5c]' : 'text-slate-100'
                             }`}
                           >
                             {pctRounded !== null ? `${pctRounded}%` : '—'}
@@ -1641,7 +1641,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                             <span className="text-slate-300 truncate">{slot.label}</span>
                             <span
                               className={`font-mono tabular-nums shrink-0 ${
-                                isCritical ? 'text-red-400 font-medium' : 'text-slate-200'
+                                isCritical ? 'text-[#ff3b5c] font-medium' : 'text-slate-200'
                               }`}
                             >
                               {slot.pctUsed !== null ? `${Math.round(slot.pctUsed)}% used` : '—'}
