@@ -89,6 +89,24 @@ const CONTEXT_COLORS: Record<ContextCategoryRow['id'], string> = {
 const COLLAPSED_STORAGE_KEY = 'chudcode.statusCardCollapsed';
 const NARROW_AUTO_COLLAPSE_WIDTH = 1320;
 
+const PROVIDER_USAGE_BAR_COLORS: Record<'claude' | 'antigravity' | 'codex', string> = {
+  claude: '#d97757', // Claude orange (matches ProviderIcon / UsageDashboardModal)
+  antigravity: '#38bdf8', // Gemini blue (matches ProviderIcon)
+  codex: '#22c55e', // GPT green
+};
+const USAGE_BAR_CRITICAL_PCT = 85;
+const USAGE_BAR_CRITICAL_COLOR = '#ef4444';
+
+function resolveUsageBarColor(
+  provider: 'claude' | 'antigravity' | 'codex',
+  pctUsed: number | null
+): string {
+  if (pctUsed !== null && pctUsed >= USAGE_BAR_CRITICAL_PCT) {
+    return USAGE_BAR_CRITICAL_COLOR;
+  }
+  return PROVIDER_USAGE_BAR_COLORS[provider];
+}
+
 function readInitialCollapsed(): boolean {
   try {
     const saved = localStorage.getItem(COLLAPSED_STORAGE_KEY);
@@ -1563,6 +1581,8 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                       const tooltip = `${block.title} · ${slot.label}: ${
                         pctRounded !== null ? `${pctRounded}% used` : 'unavailable'
                       }${slot.usedTokens > 0 ? ` (${formatTokens(slot.usedTokens)} tok)` : ''} · ${resetText}`;
+                      const isCritical = slot.pctUsed !== null && slot.pctUsed >= USAGE_BAR_CRITICAL_PCT;
+                      const barColor = resolveUsageBarColor(block.provider, slot.pctUsed);
                       return (
                         <div
                           key={slot.id}
@@ -1580,14 +1600,15 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                                   slot.pctUsed !== null
                                     ? `${Math.max(slot.pctUsed > 0 ? 2 : 0, Math.min(100, slot.pctUsed))}%`
                                     : '0%',
-                                backgroundColor:
-                                  slot.pctUsed !== null && slot.pctUsed >= 95
-                                    ? '#f43f5e'
-                                    : 'var(--accent)',
+                                backgroundColor: barColor,
                               }}
                             />
                           </div>
-                          <span className="w-[34px] shrink-0 text-right font-mono tabular-nums text-[12.5px] font-medium text-slate-100">
+                          <span
+                            className={`w-[34px] shrink-0 text-right font-mono tabular-nums text-[12.5px] font-medium ${
+                              isCritical ? 'text-red-400' : 'text-slate-100'
+                            }`}
+                          >
                             {pctRounded !== null ? `${pctRounded}%` : '—'}
                           </span>
                         </div>
@@ -1611,11 +1632,18 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                     )}
 
                     <div className="space-y-1.5">
-                      {detailSlots.map((slot) => (
+                      {detailSlots.map((slot) => {
+                        const isCritical =
+                          slot.pctUsed !== null && slot.pctUsed >= USAGE_BAR_CRITICAL_PCT;
+                        return (
                         <div key={`detail:${slot.id}`} className="space-y-0.5">
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-slate-300 truncate">{slot.label}</span>
-                            <span className="font-mono text-slate-200 tabular-nums shrink-0">
+                            <span
+                              className={`font-mono tabular-nums shrink-0 ${
+                                isCritical ? 'text-red-400 font-medium' : 'text-slate-200'
+                              }`}
+                            >
                               {slot.pctUsed !== null ? `${Math.round(slot.pctUsed)}% used` : '—'}
                             </span>
                           </div>
@@ -1637,7 +1665,8 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                             )}
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
