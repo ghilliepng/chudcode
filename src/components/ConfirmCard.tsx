@@ -77,7 +77,7 @@ export const ConfirmCard: React.FC<Props> = ({ request, onRespond }) => {
     });
 
     return (
-      <div className="max-w-[740px] mx-auto mb-2.5 rounded-2xl border border-amber-400/35 bg-[#12151f]/95 shadow-2xl backdrop-blur-xl overflow-hidden">
+      <div className="chat-column-width mb-2.5 rounded-2xl border border-amber-400/35 bg-[#12151f]/95 shadow-2xl backdrop-blur-xl overflow-hidden">
         <div className="px-4 py-2.5 border-b border-white/[0.08] bg-amber-500/[0.08] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <HelpCircle className="w-4 h-4 text-amber-400 shrink-0" />
@@ -178,7 +178,7 @@ export const ConfirmCard: React.FC<Props> = ({ request, onRespond }) => {
   // Plan Approval Card (ExitPlanMode)
   if (request.kind === 'plan') {
     return (
-      <div className="max-w-[740px] mx-auto mb-2.5 rounded-2xl border border-sky-400/35 bg-[#12151f]/95 shadow-2xl backdrop-blur-xl overflow-hidden">
+      <div className="chat-column-width mb-2.5 rounded-2xl border border-sky-400/35 bg-[#12151f]/95 shadow-2xl backdrop-blur-xl overflow-hidden">
         <div className="px-4 py-2.5 border-b border-white/[0.08] bg-sky-500/[0.08] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <ClipboardCheck className="w-4 h-4 text-sky-400 shrink-0" />
@@ -252,7 +252,7 @@ export const ConfirmCard: React.FC<Props> = ({ request, onRespond }) => {
         : ShieldAlert;
 
   return (
-    <div className="max-w-[740px] mx-auto mb-2.5 rounded-2xl border border-amber-400/35 bg-[#12151f]/95 shadow-2xl backdrop-blur-xl overflow-hidden">
+    <div className="chat-column-width mb-2.5 rounded-2xl border border-amber-400/35 bg-[#12151f]/95 shadow-2xl backdrop-blur-xl overflow-hidden">
       {/* Header */}
       <div className="px-4 py-2.5 border-b border-white/[0.08] bg-amber-500/[0.08] flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
