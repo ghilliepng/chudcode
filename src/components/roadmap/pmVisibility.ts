@@ -127,6 +127,19 @@ export function visibleChats<T extends { environmentId: string; id: string }>(
     ? threads.filter((t) => !hidden.has(JSON.stringify([t.environmentId, t.id])))
     : threads;
 }
+
+/** PM chats to leave out of the sidebar: all of them, except those with sub-sessions to show under them. */
+export function hiddenPmChats(
+  refs: PmMap,
+  sessions: readonly { parentId?: string; archived?: boolean; originToolUseId?: string }[],
+): Set<string> {
+  const hidden = new Set(Object.values(refs).map((r) => r.threadId));
+  if (hidden.size > 0)
+    for (const s of sessions)
+      if (s.parentId && !s.archived && !s.originToolUseId) hidden.delete(s.parentId);
+  return hidden;
+}
+
 export function replacePm(
   refs: PmMap,
   scope: string,

@@ -37,6 +37,16 @@ export function staleCodexConfigOverrides(toml: string, exists: (p: string) => b
   return out;
 }
 
+/** The MCP server names among those overrides (`-c mcp_servers.<name>.enabled=false`). */
+export function staleCodexServerNames(overrides: string[]): string[] {
+  const names: string[] = [];
+  for (const o of overrides) {
+    const m = /^mcp_servers\.([A-Za-z0-9_-]+)\.enabled=false$/.exec(o);
+    if (m) names.push(m[1]);
+  }
+  return names;
+}
+
 /** Reads the real config; any problem means no overrides. */
 export function staleCodexOverrides(env: NodeJS.ProcessEnv = process.env): string[] {
   try {

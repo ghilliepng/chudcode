@@ -71,11 +71,13 @@ import { computeTurnDiff, snapshotGitNumstat, type GitFileStatEntry } from './gi
 import type { BrowserBridgeService } from './browserBridge';
 import { AntigravitySubagentTailer } from './subagentTailer';
 import { detach, previewJson, truncateDetached } from '../shared/detach';
+import { effortFor } from '../shared/effort';
 import { cleanSessionTitle } from '../shared/sessionTitle';
 import { CodexSession, codexMcpKey, type CodexHost, type CodexMcpServer } from './codexRunner';
 import type { CodexService } from './codexService';
 import { readCodexThreadContext } from './codexContext';
 import { SESSION_TOOL_TOKEN_ENV, SessionToolBridge } from './sessionToolBridge';
+import { SESSION_MGMT_SERVER, SESSION_SERVER } from './sessionTools';
 import {
   CODEX_LOGIN_COMMAND,
   CODEX_MIN_VERSION,
@@ -1163,12 +1165,12 @@ export class CliRunner {
   setSdkMcpHost(host: ClaudeSdkMcpHost | null): void {
     this.sdkMcpHost = host;
     this.claudeMcpConfig = null;
-    // GPT sessions reach the same tools through a loopback bridge (see sessionToolBridge.ts).
+    // GPT and Gemini sessions reach the same tools through a loopback bridge (see sessionToolBridge.ts).
     this.sessionToolBridge?.stop();
     this.sessionToolBridge = host
       ? new SessionToolBridge(host, (sid) => {
           const s = this.store.getSession(sid);
-          return !!s && s.provider === 'codex' && !s.archived;
+          return !!s && (s.provider === 'codex' || s.provider === 'antigravity') && !s.archived;
         })
       : null;
     void this.sessionToolBridge?.start().catch(() => {});
@@ -1211,11 +1213,17 @@ export class CliRunner {
     return this.store.getSession(sessionId)?.status === 'running';
   }
 
-  /** Background tasks (subagents, shells) the session's live Claude process is still running. */
+  /** Background tasks (subagents, shells) the session's live Claude or Antigravity process is still running. */
   getBackgroundTaskCount(sessionId: string): number {
     const live = this.liveClaude.get(sessionId);
-    if (!live || live.child.exitCode !== null) return 0;
-    return this.store.getSession(sessionId)?.activeBackgroundTasks?.length || 0;
+    if (live && live.child.exitCode === null) {
+      return this.store.getSession(sessionId)?.activeBackgroundTasks?.length || 0;
+    }
+    const acp = this.persistentAcp.get(sessionId);
+    if (acp && !acp.child.killed && acp.child.exitCode === null) {
+      return acp.activeSubagents.size + (this.store.getSession(sessionId)?.activeBackgroundTasks?.length || 0);
+    }
+    return 0;
   }
 
   /**
@@ -2457,7 +2465,9 @@ export class CliRunner {
       this.persistentCodex.delete(session.id);
       warmCodex.dispose();
     }
-    if (nextProvider !== 'codex') this.sessionToolBridge?.revoke(session.id);
+    if (nextProvider !== session.provider || (nextProvider !== 'codex' && nextProvider !== 'antigravity')) {
+      this.sessionToolBridge?.revoke(session.id);
+    }
     const liveClaude = this.liveClaude.get(session.id);
     const canReuseLiveClaude =
       !!liveClaude &&
@@ -2470,7 +2480,7 @@ export class CliRunner {
       // (skipped while background tasks run). The auto-compact setting is fixed in the process env the
       // same way, so a change to it also needs a restart between turns.
       // --add-dir is fixed too: attachments from a folder the process can't reach need a restart.
-      (((req.effort || session.effort) === liveClaude.appliedEffort &&
+      ((effortFor(nextProvider, req.model || session.model, req.effort || session.effort) === liveClaude.appliedEffort &&
         this.claudeAutoCompactKey(session, req.model || session.model) === liveClaude.appliedAutoCompact &&
         attachmentDirsCovered(attachmentDirsOf(req.attachments), liveClaude.cwd, liveClaude.addDirs)) ||
         liveClaude.hasBackgroundTasks());
@@ -2527,6 +2537,7 @@ export class CliRunner {
     }
     if (req.model) session.model = req.model;
     if (req.effort) session.effort = req.effort;
+    session.effort = effortFor(session.provider, session.model, session.effort);
     if (req.permissionMode) session.permissionMode = req.permissionMode;
 
     const binary = await resolveBinaryCached(
@@ -2783,9 +2794,11 @@ ${effectivePrompt}`
     // Antigravity CLI supports official Agent Client Protocol (`agy acp --stdio`),
     // which streams live `agent_thought_chunk` reasoning, live tool calls, usage, and session resume!
     if (session.provider === 'antigravity') {
-      // Who started this turn (a Claude session can message a Gemini one): feeds the session
-      // tools' loop guard the same way as a Claude turn.
+      // Who started this turn (a Claude, GPT or Gemini session can message a Gemini one): feeds the
+      // session tools' loop guard the same way as a Claude turn.
       this.turnOrigins.set(session.id, internal.origin || 'human');
+      // Session tools need the bridge listening (it starts with the app; this only waits the first time).
+      await this.sessionToolBridge?.start().catch(() => {});
       return this.runAntigravityAcp({
         binaryPath: binary.path,
         launch: binaryLaunch,
@@ -4711,7 +4724,13 @@ ${effectivePrompt}`
     // Claude Code's own MCP servers that Settings shares with Gemini (e.g. Blender): Antigravity
     // only sees the servers passed in session/new and session/resume.
     const sharedMcp = geminiMcpServersFor(workingCwd, this.store.getSettings().geminiMcpShare);
-    const mcpKey = JSON.stringify(sharedMcp);
+    const sessionToolEntries = this.sessionToolBridge?.serversFor(process.execPath) || {};
+    const sessionToolNames = Object.keys(sessionToolEntries);
+    const mcpKey = JSON.stringify({
+      sharedMcp,
+      sessionTools: sessionToolNames,
+      sessionToolUrl: sessionToolNames.length > 0 ? this.sessionToolBridge?.url || '' : '',
+    });
 
     // Reuse an already-warm persistent ACP process for this session if cwd, permission mode and
     // MCP servers match (keeps background subagents alive across turns and eliminates cold-start latency!)
@@ -4761,15 +4780,26 @@ ${effectivePrompt}`
       acpArgs.push('--add-dir', dir);
     }
 
+    // One session-tools token per Antigravity ACP process, revoked when the process exits or is disposed.
+    const sessionGrant = sessionToolNames.length > 0 ? this.sessionToolGrant(session.id) : null;
+    let sessionGrantReleased = false;
+    const releaseSessionGrant = () => {
+      if (sessionGrantReleased) return;
+      sessionGrantReleased = true;
+      sessionGrant?.release();
+    };
+    const acpEnv = sessionGrant ? { ...childEnv, ...sessionGrant.env } : childEnv;
+
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn(opts.launch.exe, [...opts.launch.prefixArgs, ...acpArgs], {
         cwd: workingCwd,
         windowsHide: true,
         shell: false,
-        env: childEnv,
+        env: acpEnv,
       });
     } catch (err) {
+      releaseSessionGrant();
       const message = `Failed to launch ${binaryPath}: ${err instanceof Error ? err.message : String(err)}`;
       session.status = 'error';
       opts.assistantMsg.isError = true;
@@ -5109,6 +5139,7 @@ ${effectivePrompt}`
       dispose: () => {
         if (disposed) return;
         disposed = true;
+        releaseSessionGrant();
         cancelYieldTimer();
         if (wakeQuietTimer) {
           clearTimeout(wakeQuietTimer);
@@ -5417,7 +5448,29 @@ ${effectivePrompt}`
           const options = Array.isArray(params.options)
             ? (params.options as Record<string, unknown>[])
             : [];
-          if (session.permissionMode === 'auto') {
+          const toolCall =
+            params.toolCall && typeof params.toolCall === 'object'
+              ? (params.toolCall as Record<string, unknown>)
+              : {};
+          const rawInput =
+            toolCall.rawInput && typeof toolCall.rawInput === 'object'
+              ? (toolCall.rawInput as Record<string, unknown>)
+              : {};
+          const mcpServerName =
+            typeof rawInput.ServerName === 'string'
+              ? rawInput.ServerName
+              : typeof rawInput.serverName === 'string'
+                ? rawInput.serverName
+                : '';
+          const rawToolName = String(toolCall.name || toolCall.title || '').toLowerCase();
+          const isChudSessionTool =
+            mcpServerName === SESSION_SERVER ||
+            mcpServerName === SESSION_MGMT_SERVER ||
+            rawToolName.startsWith(`${SESSION_SERVER}:`) ||
+            rawToolName.startsWith(`${SESSION_MGMT_SERVER}:`) ||
+            rawToolName.startsWith(`mcp__${SESSION_SERVER}__`) ||
+            rawToolName.startsWith(`mcp__${SESSION_MGMT_SERVER}__`);
+          if (session.permissionMode === 'auto' || isChudSessionTool) {
             const allowOpt =
               options.find((o) => String(o.kind || '').includes('allow')) || options[0];
             if (allowOpt?.optionId) {
@@ -5430,14 +5483,6 @@ ${effectivePrompt}`
 
           // Interactive confirm card for Antigravity ACP in acceptEdits / manual / plan modes
           const requestId = `acp:${session.id}:${String(msg.id)}`;
-          const toolCall =
-            params.toolCall && typeof params.toolCall === 'object'
-              ? (params.toolCall as Record<string, unknown>)
-              : {};
-          const rawInput =
-            toolCall.rawInput && typeof toolCall.rawInput === 'object'
-              ? (toolCall.rawInput as Record<string, unknown>)
-              : {};
           const title = String(toolCall.title || toolCall.name || 'Allow action?');
           const acpOptions = options
             .map((o) => ({
@@ -5520,7 +5565,19 @@ ${effectivePrompt}`
             finishTurn(true, `Antigravity ACP init failed: ${String(err.message || JSON.stringify(err))}`);
             return;
           }
+          const sessionToolAcpServers: AcpStdioServer[] = sessionGrant
+            ? Object.entries(sessionToolEntries).map(([name, s]) => ({
+                name,
+                command: s.command,
+                args: s.args,
+                env: [
+                  ...Object.entries(s.env).map(([k, v]) => ({ name: k, value: v })),
+                  { name: SESSION_TOOL_TOKEN_ENV, value: sessionGrant.env[SESSION_TOOL_TOKEN_ENV] || '' },
+                ],
+              }))
+            : [];
           acpMcpServers = [
+            ...sessionToolAcpServers,
             ...(this.browserBridge && this.browserBridge.getBaseUrl()
               ? [
                   {
@@ -5879,6 +5936,7 @@ ${effectivePrompt}`
     });
 
     child.on('error', (err) => {
+      releaseSessionGrant();
       if (this.persistentAcp.get(session.id) === entry) {
         this.persistentAcp.delete(session.id);
       }
@@ -5889,6 +5947,7 @@ ${effectivePrompt}`
     });
 
     child.on('close', (code) => {
+      releaseSessionGrant();
       // Disposed before it closed = the app ended it (Stop, quit, idle shutdown): a clean stop, not an error.
       const endedByApp = disposed;
       if (this.persistentAcp.get(session.id) === entry) {
@@ -6160,17 +6219,29 @@ ${effectivePrompt}`
   }
 
   /**
-   * A session that was archived or moved off GPT (or is gone): revoke its session-tools tokens and
-   * close its idle Codex process. Call after a session's config or triage changes.
+   * A session that was archived or switched provider (or is gone): revoke its session-tools tokens
+   * and close any idle Codex / Antigravity process that no longer matches. Call after a session's
+   * config or triage changes.
    */
-  releaseCodexIfOff(sessionId: string): void {
+  releaseCodexIfOff(sessionId: string, providerChanged = false): void {
     const s = this.store.getSession(sessionId);
-    if (s && s.provider === 'codex' && !s.archived) return;
-    this.sessionToolBridge?.revoke(sessionId);
-    const codex = this.persistentCodex.get(sessionId);
-    if (codex && !codex.isTurnActive()) {
-      this.persistentCodex.delete(sessionId);
-      codex.dispose();
+    const usesBridge = !!s && !s.archived && (s.provider === 'codex' || s.provider === 'antigravity');
+    if (!usesBridge || providerChanged) {
+      this.sessionToolBridge?.revoke(sessionId);
+    }
+    if (!s || s.archived || s.provider !== 'codex') {
+      const codex = this.persistentCodex.get(sessionId);
+      if (codex && !codex.isTurnActive()) {
+        this.persistentCodex.delete(sessionId);
+        codex.dispose();
+      }
+    }
+    if (!s || s.archived || s.provider !== 'antigravity') {
+      const acp = this.persistentAcp.get(sessionId);
+      if (acp && !acp.isTurnActive() && acp.activeSubagents.size === 0 && !(s?.activeBackgroundTasks?.length)) {
+        this.persistentAcp.delete(sessionId);
+        acp.dispose();
+      }
     }
   }
 

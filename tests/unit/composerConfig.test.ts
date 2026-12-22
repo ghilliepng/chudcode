@@ -3,7 +3,7 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { composerConfigAfterSnapshot } from '../../shared/composerConfig';
 
-const defaults = { provider: 'claude' as const, model: 'claude-opus-5-5', effort: 'high' as const, permissionMode: 'auto' as const };
+const defaults = { provider: 'claude' as const, model: 'claude-opus-5-6', effort: 'high' as const, permissionMode: 'auto' as const };
 const planned = { id: 's1', provider: 'claude' as const, model: 'claude-sonnet-5-5', effort: 'medium' as const, permissionMode: 'plan' as const };
 
 describe('composerConfigAfterSnapshot', () => {
@@ -17,7 +17,7 @@ describe('composerConfigAfterSnapshot', () => {
   });
 
   test('a new chat (no open session, or one the snapshot no longer has) takes the desktop defaults', () => {
-    const want = { provider: 'claude', model: 'claude-opus-5-5', effort: 'high', permissionMode: 'auto' };
+    const want = { provider: 'claude', model: 'claude-opus-5-6', effort: 'high', permissionMode: 'auto' };
     assert.deepEqual(composerConfigAfterSnapshot(defaults, [planned], null), want);
     assert.deepEqual(composerConfigAfterSnapshot(defaults, [planned], 'gone'), want);
     assert.deepEqual(composerConfigAfterSnapshot(undefined, [], undefined), want);

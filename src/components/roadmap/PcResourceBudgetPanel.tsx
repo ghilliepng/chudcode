@@ -1,3 +1,4 @@
+import { LOAD_LIMIT_RANGE, clampLimit } from "../../../shared/roadmapLoad";
 import { T, useGT, useMessages, Var } from "./i18n";
 import { ClockIcon, CpuIcon, PlusIcon, ShieldAlertIcon, Trash2Icon } from "lucide-react";
 import { useState } from "react";
@@ -10,7 +11,6 @@ import { toastManager } from "./ui";
 import {
   DAY_OF_WEEK_ORDER,
   DAY_SHORT_LABELS,
-  PC_CAPACITY_PRESETS,
   PC_MODE_LABELS,
   RESOURCE_PROFILE_META,
   formatMinutesAsTime,
@@ -20,14 +20,48 @@ import {
   type PcModeOverride,
   type PcResourceSettings,
   type PcScheduleBlock,
-  type ResourceCost,
+  type PcLoad,
 } from "./roadmapResources.logic";
+
+/** Saved when you leave the field or press Enter, so a half-typed number never becomes the limit. */
+function LimitInput({
+  label,
+  value,
+  onCommit,
+}: {
+  readonly label: string;
+  readonly value: number;
+  readonly onCommit: (value: number) => void;
+}) {
+  return (
+    <label className="flex items-center gap-1">
+      <span>{label}</span>
+      <input
+        key={value}
+        type="number"
+        min={LOAD_LIMIT_RANGE.min}
+        max={LOAD_LIMIT_RANGE.max}
+        defaultValue={value}
+        onBlur={(event) => {
+          const next = clampLimit(event.target.valueAsNumber, value);
+          event.target.value = String(next);
+          if (next !== value) onCommit(next);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") event.currentTarget.blur();
+        }}
+        className="h-6 w-11 rounded border border-border bg-background px-1 text-center text-xs text-foreground tabular-nums outline-none"
+      />
+      <span>%</span>
+    </label>
+  );
+}
 
 export function PcResourceBudgetPanel({
   now,
   pcSettings,
   activePcMode,
-  runningUsage,
+  pcLoad,
   showScheduleDrawer,
   blockedTaskNotice,
   onToggleScheduleDrawer,
@@ -37,7 +71,7 @@ export function PcResourceBudgetPanel({
   readonly now: number;
   readonly pcSettings: PcResourceSettings;
   readonly activePcMode: ActivePcModeResolution;
-  readonly runningUsage: ResourceCost;
+  readonly pcLoad: PcLoad;
   readonly showScheduleDrawer: boolean;
   readonly blockedTaskNotice: {
     readonly taskId: string;
@@ -54,6 +88,40 @@ export function PcResourceBudgetPanel({
   const [newBlockStart, setNewBlockStart] = useState("20:00");
   const [newBlockEnd, setNewBlockEnd] = useState("23:00");
   const [newBlockDays, setNewBlockDays] = useState<readonly DayOfWeek[]>([1, 2, 3, 4, 5]);
+
+  const { load, limits } = pcLoad;
+  const meters = load
+    ? [
+        {
+          key: "cpu",
+          text: gt`CPU ${{ pct: Math.round(load.cpuPct) }}%`,
+          title: gt`Average over the last 2 minutes; limit ${{ limit: limits.cpu }}%`,
+          pct: load.cpuPct,
+          peak: null,
+          limit: limits.cpu,
+        },
+        ...(load.gpu
+          ? [
+              {
+                key: "gpu",
+                text: gt`GPU ${{ pct: Math.round(load.gpu.pct) }}%`,
+                title: gt`Average over the last 2 minutes; limit ${{ limit: limits.gpu }}%. VRAM ${{ used: load.gpu.vram.typicalGB.toFixed(1) }} of ${{ total: load.gpu.vram.totalGB.toFixed(1) }} GB`,
+                pct: load.gpu.pct,
+                peak: null,
+                limit: limits.gpu,
+              },
+            ]
+          : []),
+        {
+          key: "ram",
+          text: gt`RAM ${{ used: load.ram.typicalGB.toFixed(1) }}/${{ total: load.ram.totalGB.toFixed(1) }} GB`,
+          title: gt`Peak in the last 5 minutes ${{ peak: load.ram.peakGB.toFixed(1) }} GB; limit ${{ limit: limits.ram }}%`,
+          pct: (100 * load.ram.typicalGB) / load.ram.totalGB,
+          peak: (100 * load.ram.peakGB) / load.ram.totalGB,
+          limit: limits.ram,
+        },
+      ]
+    : [];
 
   const nowDate = new Date(now);
   const enabledBlockCount = pcSettings.blocks.filter((b) => b.enabled).length;
@@ -123,52 +191,32 @@ export function PcResourceBudgetPanel({
           </div>
 
           <div className="flex flex-wrap items-center gap-3 text-3xs text-muted-foreground tabular-nums">
-            {(
-              [
-                {
-                  key: "cpu",
-                  label: gt`CPU`,
-                  used: runningUsage.cpu,
-                  cap: activePcMode.effectiveCapacity.cpu,
-                },
-                {
-                  key: "gpu",
-                  label: gt`GPU`,
-                  used: runningUsage.gpu,
-                  cap: activePcMode.effectiveCapacity.gpu,
-                },
-                {
-                  key: "ram",
-                  label: gt`RAM`,
-                  used: runningUsage.ram,
-                  cap: activePcMode.effectiveCapacity.ram,
-                },
-              ] as const
-            ).map((meter) => {
-              const pct =
-                meter.cap > 0
-                  ? Math.min(100, Math.round((meter.used / meter.cap) * 100))
-                  : meter.used > 0
-                    ? 100
-                    : 0;
-              const overloaded = meter.used > meter.cap;
-              return (
-                <div key={meter.key} className="flex items-center gap-1.5">
-                  <span>
-                    {meter.label} {meter.used}/{meter.cap}
-                  </span>
-                  <div className="h-1.5 w-14 overflow-hidden rounded-full bg-muted">
+            {meters.length === 0 ? (
+              <span>
+                <T>Measuring PC load…</T>
+              </span>
+            ) : null}
+            {meters.map((meter) => (
+              <div key={meter.key} className="flex items-center gap-1.5" title={meter.title}>
+                <span>{meter.text}</span>
+                <div className="relative h-1.5 w-14 overflow-hidden rounded-full bg-muted">
+                  <div
+                    className={cn(
+                      "h-full rounded-full transition-all",
+                      meter.pct > meter.limit ? "bg-destructive" : "bg-foreground/75",
+                    )}
+                    style={{ width: `${Math.min(100, meter.pct)}%` }}
+                  />
+                  {meter.peak !== null ? (
                     <div
-                      className={cn(
-                        "h-full rounded-full transition-all",
-                        overloaded ? "bg-destructive" : "bg-foreground/75",
-                      )}
-                      style={{ width: `${pct}%` }}
+                      aria-hidden
+                      className="absolute top-0 bottom-0 w-0.5 bg-foreground"
+                      style={{ left: `${Math.min(98, meter.peak)}%` }}
                     />
-                  </div>
+                  ) : null}
                 </div>
-              );
-            })}
+              </div>
+            ))}
           </div>
         </div>
 
@@ -233,94 +281,32 @@ export function PcResourceBudgetPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="space-y-0.5">
               <div className="text-xs font-medium text-foreground">
-                <T>PC Resource Capacity & Planned Windows</T>
+                <T>PC Limits & Planned Windows</T>
               </div>
               <div className="text-3xs text-muted-foreground">
-                <T>Task weights: Light (1/0/1) · Med Load (2/1/2) · Heavy (4/3/4)</T>
+                <T>Tasks start while live use, plus room for spikes, stays under these limits.</T>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2 text-3xs text-muted-foreground">
-              <div className="flex items-center gap-1">
-                {PC_CAPACITY_PRESETS.map((preset) => {
-                  const isMatch =
-                    pcSettings.capacity.cpu === preset.capacity.cpu &&
-                    pcSettings.capacity.gpu === preset.capacity.gpu &&
-                    pcSettings.capacity.ram === preset.capacity.ram;
-                  return (
-                    <Button
-                      key={preset.id}
-                      type="button"
-                      size="xs"
-                      variant={isMatch ? "secondary" : "ghost"}
-                      onClick={() =>
-                        onUpdatePcSettings((prev) => ({
-                          ...prev,
-                          capacity: preset.capacity,
-                        }))
-                      }
-                    >
-                      {m(preset.label)}
-                    </Button>
-                  );
-                })}
-              </div>
-              <label className="flex items-center gap-1">
-                <span>
-                  <T>CPU</T>
-                </span>
-                <input
-                  type="number"
-                  min={2}
-                  max={16}
-                  value={pcSettings.capacity.cpu}
-                  onChange={(event) => {
-                    const val = Math.max(2, Math.min(16, Number(event.target.value) || 6));
+              {(
+                [
+                  ["cpu", gt`Max CPU`],
+                  ["gpu", gt`Max GPU`],
+                  ["ram", gt`Max RAM`],
+                ] as const
+              ).map(([key, label]) => (
+                <LimitInput
+                  key={key}
+                  label={label}
+                  value={pcSettings.limits[key]}
+                  onCommit={(value) =>
                     onUpdatePcSettings((prev) => ({
                       ...prev,
-                      capacity: { ...prev.capacity, cpu: val },
-                    }));
-                  }}
-                  className="h-6 w-11 rounded border border-border bg-background px-1 text-center text-xs text-foreground tabular-nums outline-none"
+                      limits: { ...prev.limits, [key]: value },
+                    }))
+                  }
                 />
-              </label>
-              <label className="flex items-center gap-1">
-                <span>
-                  <T>GPU</T>
-                </span>
-                <input
-                  type="number"
-                  min={1}
-                  max={12}
-                  value={pcSettings.capacity.gpu}
-                  onChange={(event) => {
-                    const val = Math.max(1, Math.min(12, Number(event.target.value) || 4));
-                    onUpdatePcSettings((prev) => ({
-                      ...prev,
-                      capacity: { ...prev.capacity, gpu: val },
-                    }));
-                  }}
-                  className="h-6 w-11 rounded border border-border bg-background px-1 text-center text-xs text-foreground tabular-nums outline-none"
-                />
-              </label>
-              <label className="flex items-center gap-1">
-                <span>
-                  <T>RAM</T>
-                </span>
-                <input
-                  type="number"
-                  min={2}
-                  max={16}
-                  value={pcSettings.capacity.ram}
-                  onChange={(event) => {
-                    const val = Math.max(2, Math.min(16, Number(event.target.value) || 6));
-                    onUpdatePcSettings((prev) => ({
-                      ...prev,
-                      capacity: { ...prev.capacity, ram: val },
-                    }));
-                  }}
-                  className="h-6 w-11 rounded border border-border bg-background px-1 text-center text-xs text-foreground tabular-nums outline-none"
-                />
-              </label>
+              ))}
             </div>
           </div>
 

@@ -106,7 +106,8 @@ describe("roadmapDashboard.logic", () => {
       "C:\\Projects\\SampleApp",
     );
     assert.ok((kickoff).includes("Task SA-01: Deterministic Replay Engine"));
-    assert.ok((kickoff).includes("Gemini 4 Neon"));
+    assert.ok((kickoff).includes("Start no sessions of your own"));
+    assert.ok(!(kickoff).includes("gh pr create"));
     assert.ok((kickoff).includes("C:\\Projects\\SampleApp\\ROADMAP.json"));
 
     const pmPrompt = buildPmRolePrompt({
@@ -117,7 +118,8 @@ describe("roadmapDashboard.logic", () => {
       userInstruction: "Audit recent commits.",
     });
     assert.ok((pmPrompt).includes("Project Manager & Audit Agent for SampleApp"));
-    assert.ok((pmPrompt).includes("start_session"));
+    assert.ok(!(pmPrompt).includes("git merge"));
+    assert.ok((pmPrompt).includes("You only plan"));
     assert.ok((pmPrompt).includes("linkedThreadId"));
     assert.ok((pmPrompt).includes("claude-fable"));
   });

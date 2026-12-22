@@ -1,6 +1,7 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RemotePairPrompt } from './components/RemotePairPrompt';
 import { SessionApprovalCard } from './components/SessionApprovalCard';
+import { InterruptedChatsCard } from './components/InterruptedChatsCard';
 import { FinishedToasts, type FinishedToastItem, type FinishedToastKind } from './components/FinishedToasts';
 import { addConfirmation, removeConfirmation } from '../shared/confirmationQueue';
 import {
@@ -61,7 +62,7 @@ import { useSidebarSessions } from './utils/sidebarSessions';
 import { contextTurnMarkerOf } from '../shared/contextTurn';
 import { hasRunningBackgroundTask } from '../shared/threadList';
 import { resolveVoiceSettings } from '../shared/voice';
-import { sessionActivity } from '../shared/roadmapSession';
+import { sessionActivityWithDescendants } from '../shared/roadmapSession';
 import {
   LOCAL_ENVIRONMENT_ID,
   RoadmapHostProvider,
@@ -70,7 +71,7 @@ import {
   type RoadmapProviderId,
   type RoadmapThreadShell,
 } from './components/roadmap/roadmapHost';
-import { readPmThreads, readShowPmChats, usePmThreads, useShowPmChats } from './components/roadmap/pmVisibility';
+import { hiddenPmChats, readPmThreads, readShowPmChats, usePmThreads, useShowPmChats } from './components/roadmap/pmVisibility';
 
 const EMPTY_PROJECT_GROUPS: NonNullable<AppSettings['projectGroups']> = [];
 const EMPTY_STRING_ARRAY: string[] = [];
@@ -315,7 +316,7 @@ export default function App() {
       if (prov === 'antigravity') return 'gemini-4-neon';
       if (prov === 'ollama') return ollamaModelsRef.current[0] || '';
       if (prov === 'gemini') return 'gemini-2.5-pro';
-      return 'claude-sonnet-5-5';
+      return 'claude-sonnet-5-6';
     },
     []
   );
@@ -1323,12 +1324,12 @@ export default function App() {
       };
     }
     const claudeAvail = providerStatuses.find((p) => p.provider === 'claude')?.available;
-    if (claudeAvail) return { provider: 'claude', model: 'claude-opus-5-5', effort, permissionMode };
+    if (claudeAvail) return { provider: 'claude', model: 'claude-opus-5-6', effort, permissionMode };
     const agyAvail = providerStatuses.find((p) => p.provider === 'antigravity')?.available;
     if (agyAvail) return { provider: 'antigravity', model: 'gemini-4-neon', effort, permissionMode };
     const gemAvail = providerStatuses.find((p) => p.provider === 'gemini')?.available;
     if (gemAvail) return { provider: 'gemini', model: 'gemini-2.5-pro', effort, permissionMode };
-    return { provider: 'claude', model: 'claude-opus-5-5', effort, permissionMode };
+    return { provider: 'claude', model: 'claude-opus-5-6', effort, permissionMode };
   }, [
     providerStatuses,
     sessions,
@@ -1776,8 +1777,8 @@ export default function App() {
   // Sidebar props: the session list changes only when the sidebar's own fields do, and the handlers are
   // stable, so the memoised Sidebar skips every streamed frame.
   const pmSessionIds = useMemo(
-    () => (showPmChats ? null : new Set(Object.values(pmThreads).map((r) => r.threadId))),
-    [pmThreads, showPmChats]
+    () => (showPmChats ? null : hiddenPmChats(pmThreads, sessions)),
+    [pmThreads, showPmChats, sessions]
   );
   const sidebarSessions = useSidebarSessions(
     pmSessionIds && pmSessionIds.size > 0 ? sessions.filter((s) => !pmSessionIds.has(s.id)) : sessions
@@ -2014,7 +2015,9 @@ export default function App() {
         title: s.title,
         provider: s.provider,
         model: s.model,
-        activity: sessionActivity(s, Boolean(pendingConfirmations[s.id]?.length)),
+        activity: sessionActivityWithDescendants(s, sessions, (sid) =>
+          Boolean(pendingConfirmations[sid]?.length)
+        ),
         archived: Boolean(s.archived),
         updatedAt: s.lastMessageAt || s.createdAt || 0,
         ...(s.worktree
@@ -2201,9 +2204,14 @@ export default function App() {
           })
           .catch(() => {});
       },
+      startNow: (req) =>
+        window.commandDeck
+          .roadmapStartNow(req)
+          .catch((err) => ({ ok: false as const, error: err instanceof Error ? err.message : String(err) })),
       kickOffDraft: async (input) => {
         const res = await window.commandDeck.roadmapKickoff({
           projectId: input.projectId,
+          taskId: input.taskId,
           title: input.title,
           provider: input.provider,
           model: input.model,
@@ -2320,7 +2328,7 @@ export default function App() {
         ? 'gemini-4-neon'
         : handoffTarget === 'ollama'
           ? ollamaModels[0] || ''
-          : 'sonnet';
+          : 'claude-sonnet-5-6';
     const next = await window.commandDeck.createHandoff({
       fromSessionId: activeSession.id,
       targetProvider: handoffTarget,
@@ -2732,6 +2740,9 @@ export default function App() {
           onDismissAll={dismissAllFinishedToasts}
         />
       ) : null}
+
+      {/* After a restart: chats it cut off, to resume in one click */}
+      <InterruptedChatsCard projects={projects} onOpenSession={(id) => setActiveSessionId(id)} />
 
       {/* Approval cards for session tools (set_session_model, archive_session, start_session offers) */}
       <SessionApprovalCard

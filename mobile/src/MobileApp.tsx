@@ -837,7 +837,7 @@ export const MobileApp: React.FC = () => {
     (ChatFileAttachment & { localPreview?: string })[]
   >([]);
   const [selectedProvider, setSelectedProvider] = useState<ProviderId>('claude');
-  const [selectedModel, setSelectedModel] = useState<string>('claude-opus-5-5');
+  const [selectedModel, setSelectedModel] = useState<string>('claude-opus-5-6');
   const [selectedEffort, setSelectedEffort] = useState<EffortLevel>('high');
   const [selectedPerm, setSelectedPerm] = useState<PermissionMode>('auto');
   const [showJumpBottom, setShowJumpBottom] = useState(false);

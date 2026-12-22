@@ -355,6 +355,23 @@ test('runner: an old session-tools token gets 401 after its process ends, the se
     const td = internals.sessionToolGrant(d.id).env[SESSION_TOOL_TOKEN_ENV];
     runner.releaseCodexIfOff(d.id);
     assert.equal(await call(td), 200);
+
+    // Gemini (Antigravity) session: allowed while open, revoked on archive or provider change
+    const g = store.createSession({ projectId: project.id, provider: 'antigravity', model: 'gemini-helium', effort: 'high', permissionMode: 'manual' });
+    const tg = internals.sessionToolGrant(g.id).env[SESSION_TOOL_TOKEN_ENV];
+    assert.equal(await call(tg), 200, 'open Gemini session uses session tools');
+    runner.releaseCodexIfOff(g.id);
+    assert.equal(await call(tg), 200, 'still on Gemini and open: token stays valid');
+    store.updateSessionConfig(g.id, { provider: 'codex', model: 'gpt-6.3-astra' });
+    runner.releaseCodexIfOff(g.id, true);
+    assert.equal(await call(tg), 401, 'old Gemini token revoked on provider switch to GPT');
+
+    const g2 = store.createSession({ projectId: project.id, provider: 'antigravity', model: 'gemini-4-neon', effort: 'high', permissionMode: 'manual' });
+    const tg2 = internals.sessionToolGrant(g2.id).env[SESSION_TOOL_TOKEN_ENV];
+    assert.equal(await call(tg2), 200);
+    store.updateSessionTriage([{ sessionId: g2.id, patch: { archived: true } }]);
+    runner.releaseCodexIfOff(g2.id);
+    assert.equal(await call(tg2), 401, 'Gemini token revoked after archive');
   } finally {
     runner.stopAll();
   }

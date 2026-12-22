@@ -36,7 +36,7 @@ export function composerConfigAfterSnapshot(
   }
   return {
     provider: defaults?.provider || 'claude',
-    model: defaults?.model || 'claude-opus-5-5',
+    model: defaults?.model || 'claude-opus-5-6',
     effort: defaults?.effort || 'high',
     permissionMode: defaults?.permissionMode || 'auto',
   };

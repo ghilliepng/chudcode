@@ -7,6 +7,7 @@ import React, { createContext, useContext } from 'react';
 import type { ProviderId, Session, UsageAnalyticsResponse } from '../../../shared/types';
 import type { ResolvedVoiceSettings } from '../../../shared/voice';
 import type { RoadmapActivity } from '../../../shared/roadmapSession';
+import type { RoadmapStartNowRequest, RoadmapStartNowResult } from '../../../shared/roadmapIpc';
 
 /** The fork's EnvironmentProject, filled from a Chud Code project (one local "environment"). */
 export interface EnvironmentProject {
@@ -70,14 +71,16 @@ export interface RoadmapHostValue {
   readonly stageComposerText: (sessionId: string, text: string) => void;
   /** Start a session (PM chat) and send its first message. */
   readonly startSession: (input: CreateRoadmapSessionInput & { readonly prompt: string }) => Promise<Session | null>;
+  /** "Start now": start one task at once, past the queue's limits. */
+  readonly startNow: (req: RoadmapStartNowRequest) => Promise<RoadmapStartNowResult>;
   /** Change a session's model and effort (PM model / effort pickers). */
   readonly setSessionModel: (sessionId: string, provider: RoadmapProviderId, model: string, effort: string) => void;
   /**
-   * Direct "Kick off": a worker session in its own git worktree with the kickoff prompt staged in its
-   * composer (not sent), shown in the main view. Returns the new session id.
+   * Direct "Kick off": a chat of its own in its own git worktree, with the kickoff
+   * prompt staged in its composer (not sent), shown in the main view. Returns the new session id.
    */
   readonly kickOffDraft: (
-    input: CreateRoadmapSessionInput & { readonly prompt: string }
+    input: CreateRoadmapSessionInput & { readonly taskId: string; readonly prompt: string }
   ) => Promise<{ sessionId: string } | null>;
 }
 

@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { cpus, freemem, totalmem } from 'node:os';
 import { statfs } from 'node:fs/promises';
 import { type Job, costs, type Profile } from '../../shared/roadmap';
+import { DEFAULT_LOAD_LIMITS, evaluateLoad, normalizeLoadLimits, runningWork, type LoadLimits, type LoadWindow } from '../../shared/roadmapLoad';
 
 export const run = promisify(execFile);
 
@@ -35,7 +36,12 @@ export interface Policy {
 
 export interface Config {
   projects: Record<string, Policy>;
-  capacity: [number, number, number];
+  /**
+   * Fixed CPU, GPU and RAM units, for a host policy file that wants them. Without it (or with
+   * `limits`) tasks are admitted on the PC's live load.
+   */
+  capacity?: [number, number, number];
+  limits?: LoadLimits;
   windows: { days: number[]; start: string; end: string; mode: 'exclusive' | 'light-only' }[];
   quota: Record<string, number>;
   paceOnly?: boolean;
@@ -58,6 +64,8 @@ export interface Telemetry {
   vramMB: number | null;
   processes: string[];
   at: string;
+  /** The last minutes of load, for admission. Never written to ROADMAP.json. */
+  load?: LoadWindow | null;
 }
 
 function sample() {
@@ -114,18 +122,29 @@ export function admission(cfg: Config, host: Telemetry, busy: Job[], profile: Pr
     )
       return w.mode;
   }
-  if (host.cpu >= (cfg.maxCpu ?? 95) || host.ram >= (cfg.maxRam ?? 90) || host.diskGB < (cfg.minDiskGB ?? 10))
+  const limits = cfg.limits ? normalizeLoadLimits(cfg.limits) : cfg.capacity ? null : DEFAULT_LOAD_LIMITS;
+  // Live mode judges CPU, RAM and GPU below; the one-off readings here only count if the policy sets them.
+  const unset = limits ? Infinity : undefined;
+  if (
+    host.cpu >= (cfg.maxCpu ?? unset ?? 95) ||
+    host.ram >= (cfg.maxRam ?? unset ?? 90) ||
+    host.diskGB < (cfg.minDiskGB ?? 10)
+  )
     return 'Host under pressure';
   if (
     profile !== 'light' &&
-    ((host.gpu ?? (cfg.maxGpu === undefined ? 0 : 100)) >= (cfg.maxGpu ?? 95) || (host.vramMB ?? 0) < (cfg.minFreeVramMB ?? 0))
+    ((host.gpu ?? (cfg.maxGpu === undefined ? 0 : 100)) >= (cfg.maxGpu ?? unset ?? 95) || (host.vramMB ?? 0) < (cfg.minFreeVramMB ?? 0))
   )
     return 'GPU budget';
+  if (limits) {
+    const at = now.getTime();
+    return evaluateLoad({ load: host.load, limits, running: busy.map((t) => runningWork(t, at)), profile, now: at })?.reason ?? null;
+  }
   const cost = costs[profile];
   if (
     !cost ||
     cost.some(
-      (v, i) => !(busy.reduce<number>((n, t) => n + costs[t.operation ?? t.resourceProfile][i]!, v) <= cfg.capacity[i]!)
+      (v, i) => !(busy.reduce<number>((n, t) => n + costs[t.operation ?? t.resourceProfile][i]!, v) <= cfg.capacity![i]!)
     )
   )
     return 'Capacity reserved';

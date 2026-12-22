@@ -37,8 +37,9 @@ import { RemoteControlService } from './remoteServer';
 import { SessionMgmtService } from './sessionMgmt';
 import { RoadmapService } from './roadmap/service';
 import { publishDryRun, type PublishRequest } from './roadmap/pullRequest';
-import { validateRoadmapKickoff, validateRoadmapWrite } from '../shared/roadmapIpc';
+import { validateRoadmapKickoff, validateRoadmapStartNow, validateRoadmapWrite } from '../shared/roadmapIpc';
 import { AutoResumeService } from './autoResume';
+import { RestartResumeService } from './restartResume';
 import {
   buildHandoffPrompt,
   getGitDiff,
@@ -183,6 +184,7 @@ let remoteServer: RemoteControlService | null = null;
 let sessionMgmt: SessionMgmtService | null = null;
 let roadmap: RoadmapService | null = null;
 let autoResume: AutoResumeService | null = null;
+let restartResume: RestartResumeService | null = null;
 
 let ipcEventsSent = 0;
 /** See isSessionAttachmentPath (declared up here: broadcast can run while services are constructed). */
@@ -302,6 +304,7 @@ function broadcast(event: StreamEventPayload): void {
   remoteServer?.forwardStreamEvent(event);
   sessionMgmt?.observe(event);
   autoResume?.observe(event);
+  restartResume?.observe(event);
 }
 
 initCrashLogger(() => ({
@@ -391,6 +394,15 @@ autoResume = new AutoResumeService({
   emit: broadcast,
 });
 runner.setAutoResumeHooks(autoResume);
+// Chats the last close cut off: resumed once the window is up (InterruptedChatsCard shows them).
+restartResume = new RestartResumeService({
+  store,
+  send: (sessionId, prompt) => runner.sendMessage({ sessionId, prompt }),
+  isBusy: (sessionId) => runner.isSessionBusy(sessionId),
+  emit: broadcast,
+});
+// Now, before anything below touches the sessions as they were saved.
+restartResume.start();
 remoteServer = new RemoteControlService(store, runner, broadcast, undefined, analytics);
 
 const userAuthorizedFiles = new Set<string>();
@@ -1077,8 +1089,9 @@ function registerIpcHandlers(): void {
       sessionId: string,
       patch: Partial<Pick<Session, 'provider' | 'model' | 'effort' | 'permissionMode' | 'collapsed'>>
     ) => {
+      const prevProvider = store.getSession(sessionId)?.provider;
       const updated = store.updateSessionConfig(sessionId, patch);
-      if (patch?.provider) runner.releaseCodexIfOff(sessionId); // moved off GPT: revoke its session-tools tokens
+      if (patch?.provider) runner.releaseCodexIfOff(sessionId, patch.provider !== prevProvider); // moved provider: revoke old session-tools tokens
       return updated;
     }
   );
@@ -1087,7 +1100,7 @@ function registerIpcHandlers(): void {
     (_e, updates: Array<{ sessionId: string; patch: SessionTriagePatch }>) => {
       const changed = store.updateSessionTriage(updates);
       for (const s of changed) broadcast({ type: 'session-updated', session: s });
-      for (const s of changed) if (s.archived) runner.releaseCodexIfOff(s.id); // archived GPT session: revoke its tokens
+      for (const s of changed) if (s.archived) runner.releaseCodexIfOff(s.id); // archived GPT/Gemini session: revoke its tokens
       return changed;
     }
   );
@@ -1119,6 +1132,11 @@ function registerIpcHandlers(): void {
     if (typeof req === 'string') return { ok: false, error: req };
     return roadmap ? roadmap.write(req) : { ok: false, error: 'Roadmap host unavailable' };
   });
+  handle('roadmap:start-now', async (_e, raw: unknown) => {
+    const req = validateRoadmapStartNow(raw);
+    if (typeof req === 'string') return { ok: false, error: req };
+    return roadmap ? roadmap.startNow(req) : { ok: false, error: 'Roadmap host unavailable' };
+  });
   handle('roadmap:kickoff', async (_e, raw: unknown) => {
     const req = validateRoadmapKickoff(raw);
     if (typeof req === 'string') return { ok: false, error: req };
@@ -1127,7 +1145,7 @@ function registerIpcHandlers(): void {
   handle('roadmap:host-status', () =>
     roadmap
       ? roadmap.status()
-      : { running: false, lastPassAt: null, lastError: null, policyPath: null, telemetry: null }
+      : { running: false, lastPassAt: null, lastError: null, policyPath: null, telemetry: null, load: null }
   );
   handle('main:focus-session', (_e, sessionId: unknown) => {
     if (typeof sessionId !== 'string' || !sessionId) return;
@@ -1977,6 +1995,7 @@ function registerIpcHandlers(): void {
     discordRpc.disconnect(true);
     autoResume?.stop();
     roadmap?.stop();
+    restartResume?.capture();
     runner.stopAll();
     contextInspector.dispose();
     store.saveNow();
@@ -1985,6 +2004,14 @@ function registerIpcHandlers(): void {
     app.exit(0);
     return true;
   });
+  const sessionIds = (raw: unknown): string[] =>
+    Array.isArray(raw) ? raw.filter((id): id is string => typeof id === 'string').slice(0, 500) : [];
+  handle('interrupted:list', () => {
+    restartResume?.windowReady();
+    return restartResume?.state() ?? { chats: [], auto: false };
+  });
+  handle('interrupted:resume', (_e, ids: unknown) => restartResume?.resume(sessionIds(ids)));
+  handle('interrupted:dismiss', (_e, ids: unknown) => restartResume?.dismiss(sessionIds(ids)));
   handle('app:relaunch', () => {
     logEvent('app:relaunch', 'requested from the app (Relaunch button / Ctrl+Shift+R / command palette)');
     void remoteServer?.stop();
@@ -1992,6 +2019,7 @@ function registerIpcHandlers(): void {
     discordRpc.disconnect(true);
     autoResume?.stop();
     roadmap?.stop();
+    restartResume?.capture();
     runner.stopAll();
     contextInspector.dispose();
     store.saveNow();
@@ -2171,6 +2199,7 @@ app.on('before-quit', () => {
   discordRpc.disconnect(true);
   autoResume?.stop();
   roadmap?.stop();
+  restartResume?.capture();
   runner.stopAll();
   contextInspector.dispose();
   store.saveNow();

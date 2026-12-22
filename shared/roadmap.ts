@@ -10,13 +10,41 @@
 export const roadmapRoutes = {
   astra: { instanceId: "codex", model: "gpt-6.3-astra", effortOptionId: "reasoningEffort" },
   gemini: { instanceId: "antigravity", model: "gemini-4-neon", effortOptionId: "thought_level" },
+  "gemini-helium": { instanceId: "antigravity", model: "gemini-helium", effortOptionId: "thought_level" },
   "claude-fable": { instanceId: "claude", model: "claude-fable-5-2", effortOptionId: "effort" },
-  "claude-opus": { instanceId: "claude", model: "claude-opus-5-5", effortOptionId: "effort" },
-  "claude-sonnet": { instanceId: "claude", model: "claude-sonnet-5-5", effortOptionId: "effort" },
+  "claude-opus": { instanceId: "claude", model: "claude-opus-5-6", effortOptionId: "effort" },
+  "claude-sonnet": { instanceId: "claude", model: "claude-sonnet-5-6", effortOptionId: "effort" },
 } as const;
 export type RoadmapRouteKey = keyof typeof roadmapRoutes;
 export type RoadmapProviderId = (typeof roadmapRoutes)[RoadmapRouteKey]["instanceId"];
 export const NO_VERIFIER = "none";
+
+/**
+ * An entry of ROADMAP.json's optional `mergeBranches`: a branch name, or "config:<key>" to read the
+ * name from the repository's git config. Work merged there counts as finished (electron/roadmap/merged.ts).
+ */
+export type MergeBranchEntry = { branch: string } | { configKey: string };
+
+export function isBranchName(name: unknown): name is string {
+  return (
+    typeof name === "string" &&
+    /^[\p{L}\p{N}_][\p{L}\p{N}._/+#-]{0,199}$/u.test(name) &&
+    !/\.\.|\/\/|[./]$|\.lock$/.test(name)
+  );
+}
+
+/** The usable entries; anything else in the file is ignored. */
+export function mergeBranchEntries(value: unknown): MergeBranchEntry[] {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 8).flatMap((entry): MergeBranchEntry[] => {
+    if (typeof entry !== "string") return [];
+    if (entry.startsWith("config:")) {
+      const key = entry.slice("config:".length);
+      return /^[A-Za-z][A-Za-z0-9-]*(\.[A-Za-z0-9_/-]+)*\.[A-Za-z][A-Za-z0-9-]*$/.test(key) ? [{ configKey: key }] : [];
+    }
+    return isBranchName(entry) ? [{ branch: entry }] : [];
+  });
+}
 
 export function roadmapRoute(key: string) {
   return Object.prototype.hasOwnProperty.call(roadmapRoutes, key)
@@ -117,6 +145,36 @@ export function transition(t: Job, phase: Phase, note: string, at = new Date().t
   t.note = note;
   t.history = [...(t.history ?? []).slice(-39), { phase, note, at }];
 }
+/** Clears what a task's last attempt left behind, so that a new chat can take it. */
+export function resetForNewChat(t: Job, note: string) {
+  delete t.startApproval;
+  delete t.pullRequest;
+  delete t.report;
+  delete t.reviewedCommit;
+  delete t.approvedCommit;
+  delete t.integratedCommit;
+  delete t.linkedThreadId;
+  delete t.reviewThreadId;
+  delete t.startedAt;
+  delete t.finishedAt;
+  delete t.queueReason;
+  delete t.operation;
+  delete t.requestedOperation;
+  delete t.reservedUntil;
+  delete t.reviewBase;
+  transition(t, "ready", note);
+}
+/**
+ * Whether the user can queue or start this task now: "new" for one that never ran, "again" when its chat
+ * was stopped, archived or deleted. `activity` is its chat's RoadmapActivity, or "missing".
+ */
+export function startable(t: Job, activity: string): "new" | "again" | null {
+  const phase = phaseOf(t);
+  if (activity === "active" || activity === "waiting") return null;
+  if (t.status === "todo")
+    return phase === "deferred" || phase === "rejected" ? null : t.linkedThreadId ? "again" : "new";
+  return ["running", "blocked", "changes requested"].includes(phase) ? "again" : null;
+}
 export function openDecisions(t: Pick<Workflow, "decisions">): DesignDecision[] {
   return (t.decisions ?? []).filter((d) => !d.answer?.trim());
 }
@@ -193,6 +251,27 @@ export function holdReason(t: Job, local: readonly Job[], busy: readonly Job[]) 
       (b.locks?.some((l) => t.locks?.includes(l)) || (local.includes(b) && conflict(t, b))),
   );
   return owner ? "Conflict with " + owner.id : null;
+}
+/** Everything holdReason would hold the task for, in words for the user. */
+export function startWarnings(t: Job, local: readonly Job[], busy: readonly Job[]): string[] {
+  const name = (j: Job) => `${j.id} (${j.title})`;
+  const waits = (t.dependsOn ?? []).flatMap((id) => {
+    const dep = local.find((j) => j.id === id);
+    if (!dep) return [`It depends on ${id}, which is not in the roadmap.`];
+    return phaseOf(dep) === "done" && !busy.includes(dep) ? [] : [`It waits for ${name(dep)}, which is not finished.`];
+  });
+  const clashes = busy.flatMap((b) => {
+    if (b === t) return [];
+    const lock = b.locks?.find((l) => t.locks?.includes(l));
+    if (lock) return [`${name(b)} is running and uses the same lock: ${lock}.`];
+    if (!local.includes(b) || !conflict(t, b)) return [];
+    if (t.conflicts?.includes(b.id) || b.conflicts?.includes(t.id))
+      return [`${name(b)} is running and is marked as conflicting with it.`];
+    return t.ownedPaths.length && b.ownedPaths.length
+      ? [`${name(b)} is running and works on the same files.`]
+      : [`${name(b)} is running and may touch the same files: one of the two lists none.`];
+  });
+  return [...waits, ...clashes];
 }
 export function recommendation(t: Job, all: readonly Job[], available: Record<string, number>) {
   const models = new Set([t.model, ...all.map((j) => j.model)]);

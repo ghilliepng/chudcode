@@ -26,7 +26,7 @@ import type { BurndownSeries } from "../usage/usageBurndown.logic";
 import type {
   ActivePcModeResolution,
   PcResourceSettings,
-  ResourceCost,
+  PcLoad,
 } from "./roadmapResources.logic";
 import {
   PORTFOLIO_PM_SCOPE,
@@ -69,7 +69,7 @@ export function RoadmapPmPane({
   readonly paceSummary: readonly BurndownSeries[];
   readonly pcStatus: {
     readonly activeMode: ActivePcModeResolution;
-    readonly runningUsage: ResourceCost;
+    readonly pcLoad: PcLoad;
     readonly settings: PcResourceSettings;
   };
   readonly pendingPrompt: string | null;

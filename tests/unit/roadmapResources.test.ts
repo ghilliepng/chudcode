@@ -8,14 +8,16 @@ import {
   inferResourceProfile,
   parseTimeToMinutes,
   resolveActivePcMode,
-  sumResourceUsage,
+  readPcResourceSettings,
+  type PcLoad,
   type PcResourceSettings,
 } from '../../src/components/roadmap/roadmapResources.logic';
+import { DEFAULT_LOAD_LIMITS } from '../../shared/roadmapLoad';
 
 describe("roadmapResources.logic", () => {
   test("resolves scheduled Exclusive and Light-Only windows including overnight wrap", () => {
     const settings: PcResourceSettings = {
-      capacity: { cpu: 6, gpu: 4, ram: 6 },
+      limits: DEFAULT_LOAD_LIMITS,
       override: "auto",
       blocks: [
         {
@@ -52,43 +54,51 @@ describe("roadmapResources.logic", () => {
     assert.equal(resolveActivePcMode(settings, tueEarly).mode, "exclusive");
   });
 
-  test("blocks heavy tasks during light-only windows and when CPU/GPU/RAM budget overflows", () => {
+  test("blocks heavy tasks during light-only windows and when the live load leaves no room", () => {
     const base = createDefaultPcResourceSettings();
-
     const fixedNow = new Date(2026, 11, 14, 12, 0);
-    const lightMode = resolveActivePcMode({ ...base, override: "light-only" }, fixedNow);
-    assert.equal(
+    const pcLoad = (ramGB: number): PcLoad => ({
+      load: {
+        cpuPct: 20,
+        cpuThreads: 16,
+        ram: { typicalGB: ramGB, peakGB: ramGB, totalGB: 32 },
+        commit: null,
+        gpu: null,
+        seconds: 300,
+        at: 0,
+      },
+      limits: base.limits,
+      running: [],
+      now: 0,
+    });
+    const check = (taskProfile: "light" | "heavy", override: "full" | "light-only" | "exclusive", load: PcLoad) =>
       evaluateTaskAdmission({
-        taskProfile: "light",
-        runningUsage: { cpu: 0, gpu: 0, ram: 0 },
-        activeMode: lightMode,
-      }).allowed
-    , true);
-    assert.equal(
-      evaluateTaskAdmission({
-        taskProfile: "heavy",
-        runningUsage: { cpu: 0, gpu: 0, ram: 0 },
-        activeMode: lightMode,
-      }).allowed
-    , false);
+        taskProfile,
+        pcLoad: load,
+        activeMode: resolveActivePcMode({ ...base, override }, fixedNow),
+      });
+    assert.equal(check("light", "light-only", pcLoad(10)).allowed, true);
+    assert.equal(check("heavy", "light-only", pcLoad(10)).allowed, false);
+    assert.equal(check("light", "exclusive", pcLoad(10)).allowed, false);
+    assert.equal(check("heavy", "full", pcLoad(10)).allowed, true);
+    assert.equal(check("light", "full", pcLoad(27)).allowed, true);
+    const held = check("heavy", "full", pcLoad(27));
+    assert.equal(held.allowed, false);
+    assert.match(held.reason ?? "", /^RAM: 27\.0 GB in use/);
+    assert.equal(check("light", "full", { ...pcLoad(10), load: null }).allowed, false);
+  });
 
-    const fullMode = resolveActivePcMode({ ...base, override: "full" }, fixedNow);
-    const runningOneHeavy = sumResourceUsage(["heavy"]);
-    // One heavy uses CPU 4/6, GPU 3/4, RAM 4/6 -> second heavy must be blocked, light is allowed!
-    assert.equal(
-      evaluateTaskAdmission({
-        taskProfile: "heavy",
-        runningUsage: runningOneHeavy,
-        activeMode: fullMode,
-      }).allowed
-    , false);
-    assert.equal(
-      evaluateTaskAdmission({
-        taskProfile: "light",
-        runningUsage: runningOneHeavy,
-        activeMode: fullMode,
-      }).allowed
-    , true);
+  test("settings saved before live load keep their mode and windows and get default limits", () => {
+    const saved = { capacity: { cpu: 10, gpu: 6, ram: 10 }, override: "light-only", blocks: createDefaultPcResourceSettings().blocks };
+    const before = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => JSON.stringify(saved) } });
+    try {
+      const read = readPcResourceSettings();
+      assert.deepEqual(read, { limits: DEFAULT_LOAD_LIMITS, override: "light-only", blocks: saved.blocks });
+    } finally {
+      if (before) Object.defineProperty(globalThis, "localStorage", before);
+      else delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
   });
 
   test("infers resource profiles and formats/parses schedule times cleanly", () => {

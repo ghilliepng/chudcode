@@ -59,7 +59,7 @@ describe('allowlisted settings', () => {
     const res = await api('POST', '/api/sessions', { projectId: project.id, ...HOSTILE });
     assert.equal(res.status, 201);
     const s = res.json.session as Session;
-    assert.deepEqual([s.provider, s.model, s.effort, s.permissionMode], ['claude', 'claude-opus-5-5', 'high', 'auto']);
+    assert.deepEqual([s.provider, s.model, s.effort, s.permissionMode], ['claude', 'claude-opus-5-6', 'high', 'auto']);
   });
 
   test('every listed permission mode is accepted', async () => {
@@ -80,6 +80,13 @@ describe('allowlisted settings', () => {
     await api('PATCH', `/api/sessions/${s.id}`, { model: 'claude-opus-5-5[1m]', permissionMode: 'acceptEdits' });
     assert.equal(store.getSession(s.id)!.model, 'claude-opus-5-5[1m]');
     assert.equal(store.getSession(s.id)!.permissionMode, 'acceptEdits');
+  });
+
+  test('a chat on max is not lowered by the phone', async () => {
+    const s = store.createSession({ projectId: project.id, provider: 'claude', model: 'claude-opus-5-6', effort: 'max', permissionMode: 'plan' });
+    const res = await api('PATCH', `/api/sessions/${s.id}`, { effort: 'max', permissionMode: 'auto' });
+    assert.equal(res.status, 200);
+    assert.equal(store.getSession(s.id)!.effort, 'max');
   });
 
   test('control characters are stripped from titles', async () => {

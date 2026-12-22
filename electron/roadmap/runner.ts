@@ -17,6 +17,7 @@ import {
   compareQueueItems,
   evidenceIssue,
   holdReason,
+  mergeBranchEntries,
   openDecisions,
   phaseOf,
   queueDispatchScore,
@@ -27,8 +28,11 @@ import {
   type Report,
 } from '../../shared/roadmap';
 import type { RoadmapActivity } from '../../shared/roadmapSession';
+import { REVIEWER_CHAT_RULES, WORKER_CHAT_RULES } from '../../shared/roadmapTaskChat';
+import { OPERATION_MS } from '../../shared/roadmapLoad';
 import { readRoadmap, saveRoadmap } from './store';
 import { git, admission, integrate, telemetry, type Config } from './host';
+import { commitLanding, mergeRefs, workerLanding, type Landing, type MergeRef } from './merged';
 import { prepareDelivery, checkDelivery, type PublishRequest, type Delivery, type PullRequestState } from './pullRequest';
 import { updateDelivery, consumeTicket, readLedger, ticketMatches } from './approvals';
 
@@ -44,6 +48,8 @@ export interface WorkerShell {
   /** Provider that runs the session ("claude", "codex", "antigravity"): the fork's providerInstanceId. */
   provider: string;
   worktreePath?: string;
+  /** The worktree's branch, which outlives the worktree. */
+  branch?: string;
 }
 
 export interface LaunchInput {
@@ -59,6 +65,9 @@ export interface LaunchInput {
   /** Branch name for PR delivery; otherwise the launcher picks one. */
   branch?: string;
   role: 'worker' | 'reviewer';
+  taskId: string;
+  /** Reviewer: the worker session it checks. */
+  workerId?: string;
   prompt: string;
 }
 
@@ -68,6 +77,7 @@ type Document = {
   milestones: { tasks: Job[]; targetDate?: string }[];
   host?: Awaited<ReturnType<typeof telemetry>>;
   queuePaused?: boolean;
+  mergeBranches?: unknown;
 };
 
 const active = (s: WorkerShell | null) => !!s && s.activity === 'active';
@@ -77,6 +87,7 @@ async function reportFile(dir: string, name: string) {
   return JSON.parse(await readFile(file, "utf8"));
 }
 const TASK_COMMIT_PREFIX = /^([A-Z]{2,5}-\d+)(?:[:\s-]|$)/i;
+type MergedCommits = { ref: string; local: string; byTask: Map<string, string> };
 async function collectMergedCommits(root: string, target: string) {
   const ref = await git(root, "rev-parse", "--verify", "refs/remotes/origin/" + target)
     .then(() => "origin/" + target)
@@ -96,22 +107,45 @@ async function collectMergedCommits(root: string, target: string) {
       if (!byTask.has(id)) byTask.set(id, sha);
     }
   }
-  return { ref, byTask };
+  return { ref, local: "refs/heads/" + target, byTask };
 }
 async function isMergedOnTarget(
   root: string,
-  merged: { ref: string; byTask: Map<string, string> },
+  merged: MergedCommits,
   t: Job,
 ) {
   const commit = t.report?.commit ?? t.reviewedCommit;
-  if (commit) {
-    const ancestor = await git(root, "merge-base", "--is-ancestor", commit, merged.ref).then(
-      () => true,
-      () => false,
-    );
-    if (ancestor) return commit;
-  }
-  return merged.byTask.get(t.id.toUpperCase()) ?? null;
+  // Finished work is often merged locally and not pushed, so the local branch counts as well as origin's.
+  if (commit)
+    for (const ref of new Set([merged.ref, merged.local])) {
+      const ancestor = await git(root, "merge-base", "--is-ancestor", commit, ref).then(
+        () => true,
+        () => false,
+      );
+      if (ancestor) return { on: ref, sha: commit };
+    }
+  const sha = merged.byTask.get(t.id.toUpperCase());
+  return sha ? { on: merged.ref, sha } : null;
+}
+/** Where the task's work landed. `refs` is null unless the project lists `mergeBranches`. */
+async function findMerge(
+  root: string,
+  merged: MergedCommits,
+  refs: MergeRef[] | null,
+  t: Job,
+  worker: WorkerShell | null,
+  review: WorkerShell | null,
+): Promise<Landing | null> {
+  const onTarget = () => isMergedOnTarget(root, merged, t);
+  if (!refs) return onTarget();
+  if (worker?.activity === "waiting" || review?.activity === "waiting") return null;
+  const found = await workerLanding(root, refs, {
+    worktreePath: worker?.worktreePath,
+    branch: worker?.branch,
+    base: t.reviewBase,
+  });
+  if (found !== "unknown") return found;
+  return (await onTarget()) ?? commitLanding(root, refs, t.report?.commit ?? t.reviewedCommit);
 }
 export async function tick(
   configPath: string | undefined,
@@ -128,6 +162,8 @@ export async function tick(
   const cfg: Config | undefined = configPath
     ? JSON.parse(await readFile(configPath, "utf8"))
     : ledger?.config;
+  // Dashboard approvals always run on live load; ledgers written before that still hold fixed units.
+  if (!configPath && cfg) delete cfg.capacity;
   if (!cfg || (!configPath && Date.parse(cfg.expiresAt) <= Date.now())) return;
   const roots = projects.filter((p) => Object.hasOwn(cfg.projects, p.workspaceRoot));
   if (!roots.length) return;
@@ -143,6 +179,8 @@ export async function tick(
   const quota = { ...cfg.quota };
   const now = new Date().toISOString();
   const host = await sampleHost(roots[0]!.workspaceRoot);
+  // The load window changes every pass, so it stays out of the file.
+  const { load: _load, ...hostRecord } = host;
   for (const p of projects) {
     if (roots.includes(p)) continue;
     const raw = await readRoadmap(join(p.workspaceRoot, "ROADMAP.json")).catch(() => null);
@@ -176,10 +214,12 @@ export async function tick(
       raw = next;
     };
     const before = JSON.stringify(doc);
-    if (!doc.host || Date.parse(now) - Date.parse(doc.host.at) > 55000) doc.host = host;
+    if (!doc.host || Date.parse(now) - Date.parse(doc.host.at) > 55000) doc.host = hostRecord;
     if (cfg.paused) doc.queuePaused = true;
     else delete doc.queuePaused;
     const merged = await collectMergedCommits(root, policy.target);
+    const listed = mergeBranchEntries(doc.mergeBranches);
+    const refs = listed.length ? await mergeRefs(root, policy.target, listed) : null;
     for (const m of doc.milestones)
       for (const t of m.tasks) {
         const get = async (id?: string | null) => {
@@ -190,6 +230,7 @@ export async function tick(
         const worker = await get(t.linkedThreadId),
           review = await get(t.reviewThreadId);
         const receipt = t.startApproval ? ledger?.tickets[t.startApproval.token] : undefined;
+        const forced = receipt?.forced === true;
         const allowed =
           policy.allowedTasks.includes(t.id) &&
           (!!configPath ||
@@ -239,7 +280,7 @@ export async function tick(
               if (reason) t.queueReason = reason;
               else {
                 t.operation = t.requestedOperation;
-                t.reservedUntil = new Date(Date.now() + 600000).toISOString();
+                t.reservedUntil = new Date(Date.now() + OPERATION_MS).toISOString();
                 delete t.requestedOperation;
                 delete t.queueReason;
               }
@@ -265,15 +306,11 @@ export async function tick(
             policy.mode === "manual") &&
           (t.linkedThreadId || state === "blocked" || state === "ready to merge")
         ) {
-          const mergedSha = await isMergedOnTarget(root, merged, t);
-          if (mergedSha) {
-            t.integratedCommit = mergedSha;
+          const landed = await findMerge(root, merged, refs, t, worker, review);
+          if (landed) {
+            t.integratedCommit = landed.sha;
             t.finishedAt = t.finishedAt ?? now;
-            transition(
-              t,
-              "done",
-              "Auto-reconciled: merged on " + merged.ref + " at " + mergedSha.slice(0, 10),
-            );
+            transition(t, "done", "Auto-reconciled: merged on " + landed.on + " at " + landed.sha.slice(0, 10));
             continue;
           }
         }
@@ -541,21 +578,24 @@ export async function tick(
         queued.push({
           task: t,
           score,
-          stageRank: verify ? 1 : 0,
+          stageRank: forced ? 3 : verify ? 1 : 0,
           run: async () => {
-            if (cfg.paused) {
+            if (cfg.paused && !forced) {
               if (t.queueReason !== "Queue paused") {
                 t.queueReason = "Queue paused";
                 await save();
               }
               return;
             }
-            const reason =
-              holdReason(t, local, busy) ?? admission(cfg, host, busy, t.resourceProfile);
+            // No fixed number of tasks at once: the PC's live load (admission) decides.
+            const reason = forced
+              ? null
+              : (holdReason(t, local, busy) ?? admission(cfg, host, busy, t.resourceProfile));
             const model = verify ? t.verifier : t.model;
             const route = roadmapRoute(model);
             const paceBlocked =
               !verify &&
+              !forced &&
               cfg.paceOnly === true &&
               cfg.paceDelta !== undefined &&
               (cfg.paceDelta[model] ?? 0) <= 0;
@@ -565,7 +605,7 @@ export async function tick(
                 ? "Awaiting design decision"
                 : paceBlocked
                   ? "Waiting for positive pace delta vs target"
-                  : !model || !route || !(quota[model]! >= t.estimatedQuotaPercent)
+                  : !model || !route || (!forced && !(quota[model]! >= t.estimatedQuotaPercent))
                     ? "Quota or model unavailable"
                     : !t.acceptance.length
                       ? "Define acceptance criteria"
@@ -630,6 +670,8 @@ export async function tick(
                 feedback: t.feedback,
               }) +
               "\nDo not edit ROADMAP.json, merge or push. " +
+              (verify ? REVIEWER_CHAT_RULES : WORKER_CHAT_RULES) +
+              " " +
               (verify
                 ? "Independently review this exact checkout against " +
                   t.reviewBase +
@@ -650,13 +692,16 @@ export async function tick(
               await launch({
                 threadId: id,
                 projectId: project.id,
-                title: (verify ? "Review " : "") + t.id + " " + t.title,
+                // The chat's sidebar name: the task links to it by session id, not by this.
+                title: (verify ? "Review: " : "") + (t.title || t.id),
                 provider: route.instanceId,
                 model: route.model,
                 effort: t.effort,
                 baseRef: base,
                 ...(delivery ? { branch: delivery.branch } : {}),
                 role: verify ? "reviewer" : "worker",
+                taskId: t.id,
+                ...(verify && t.linkedThreadId ? { workerId: t.linkedThreadId } : {}),
                 prompt: text,
               });
             } catch (err) {

@@ -4,8 +4,11 @@ import {
   openDecisions,
   phaseOf,
   startScope,
+  startable,
   type Job,
 } from "../../../shared/roadmap";
+import type { RoadmapStartsSettings } from "../../../shared/roadmapIpc";
+import { ramPercent, runningWork, type LoadWindow } from "../../../shared/roadmapLoad";
 import { T, useGT, useMessages, Var } from "./i18n";
 import {
   AlertTriangleIcon,
@@ -85,6 +88,7 @@ import {
   serializeRoadmapDocument,
   sortRoadmapTasks,
   withDecisionAnswer,
+  withStartAgain,
   withStartDecision,
   withTaskSettings,
   withTriageDecision,
@@ -112,11 +116,12 @@ import {
   readPcResourceSettings,
   resolveActivePcMode,
   savePcResourceSettings,
-  sumResourceUsage,
+  type PcLoad,
   type PcModeOverride,
   type PcResourceSettings,
   type ResourceProfile,
 } from "./roadmapResources.logic";
+import { StartNowDialog } from "./StartNowDialog";
 import { selectionKey, type RunSettings } from "./TaskActions";
 import { TaskDependencyMap } from "./TaskDependencyMap";
 import type { MapLaneAxis } from "./taskDependencyGraph.logic";
@@ -168,12 +173,45 @@ export function RoadmapPage() {
     readonly reason: string;
   } | null>(null);
 
+  // Limits and windows set in the PC panel reach the scheduler shortly after the last change. The timer
+  // outlives the page on purpose, so a change made just before leaving still arrives.
+  const pcSyncTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pcSyncRef = useRef<() => void>(() => {});
+  const schedulePcSync = () => {
+    if (pcSyncTimer.current) clearTimeout(pcSyncTimer.current);
+    pcSyncTimer.current = setTimeout(() => {
+      if (savingRef.current) schedulePcSync();
+      else pcSyncRef.current();
+    }, 800);
+  };
+
+  const [load, setLoad] = useState<LoadWindow | null>(null);
+  useEffect(() => {
+    let live = true;
+    const read = () =>
+      window.commandDeck.roadmapHostStatus().then(
+        (status) => {
+          if (live) setLoad(status.load);
+        },
+        () => {
+          if (live) setLoad(null);
+        },
+      );
+    void read();
+    const interval = setInterval(() => void read(), 5_000);
+    return () => {
+      live = false;
+      clearInterval(interval);
+    };
+  }, []);
+
   const updatePcSettings = (updater: (prev: PcResourceSettings) => PcResourceSettings) => {
     setPcSettings((prev) => {
       const next = updater(prev);
       savePcResourceSettings(next);
       return next;
     });
+    schedulePcSync();
   };
 
   const [docsByProject, setDocsByProject] = useState<
@@ -205,6 +243,11 @@ export function RoadmapPage() {
   const [pendingPmPrompt, setPendingPmPrompt] = useState<string | null>(null);
   const [queuePrefs, setQueuePrefs] = useState<RoadmapQueuePreferences>(readQueuePreferences);
   const [launchingId, setLaunchingId] = useState<string | null>(null);
+  const [startConfirm, setStartConfirm] = useState<{
+    readonly project: EnvironmentProject;
+    readonly task: RoadmapTask;
+    readonly warnings: readonly string[];
+  } | null>(null);
 
   // Add-task form state
   const [addingTask, setAddingTask] = useState(false);
@@ -251,6 +294,49 @@ export function RoadmapPage() {
   useEffect(() => {
     void Promise.resolve().then(() => loadRoadmapsRef.current(projectsSignature, syncTick));
   }, [projectsSignature, syncTick]);
+
+  /** The limits the scheduler works with, as the dashboard has them now. */
+  const hostSettings = (
+    prefs: RoadmapQueuePreferences,
+    pc: PcResourceSettings,
+  ): Omit<RoadmapStartsSettings, "ids"> => ({
+    limits: pc.limits,
+    windows:
+      pc.override === "auto"
+        ? pc.blocks
+            .filter((b) => b.enabled)
+            .map((b) => ({
+              days: b.days,
+              start: formatMinutesAsTime(b.startMinute),
+              end: formatMinutesAsTime(b.endMinute),
+              mode: b.mode,
+            }))
+        : pc.override === "full"
+          ? []
+          : [
+              {
+                days: [0, 1, 2, 3, 4, 5, 6],
+                start: "00:00",
+                end: "00:00",
+                mode: pc.override,
+              },
+            ],
+    quota: Object.fromEntries(
+      ROADMAP_MODEL_ORDER.map((modelKey) => {
+        const series = findPaceSeriesForModel(modelKey, timeline.allSeries);
+        return [
+          modelKey,
+          series ? Math.max(series.safeTodayPercent, series.remainingPercent) : 100,
+        ];
+      }),
+    ),
+    paceOnly: prefs.paceOnly,
+    paceDelta: paceDeltaMap,
+    ...(prefs.preferredModel !== "auto"
+      ? { preferredModel: prefs.preferredModel }
+      : {}),
+    paused: prefs.paused,
+  });
 
   const writeProjectDocument = async (
     project: EnvironmentProject,
@@ -311,46 +397,7 @@ export function RoadmapPage() {
               ? {
                   roadmapStarts: {
                     ids: startIds,
-                    capacity: [
-                      effectivePcSettings.capacity.cpu,
-                      effectivePcSettings.capacity.gpu,
-                      effectivePcSettings.capacity.ram,
-                    ] as const,
-                    windows:
-                      effectivePcSettings.override === "auto"
-                        ? effectivePcSettings.blocks
-                            .filter((b) => b.enabled)
-                            .map((b) => ({
-                              days: b.days,
-                              start: formatMinutesAsTime(b.startMinute),
-                              end: formatMinutesAsTime(b.endMinute),
-                              mode: b.mode,
-                            }))
-                        : effectivePcSettings.override === "full"
-                          ? []
-                          : [
-                              {
-                                days: [0, 1, 2, 3, 4, 5, 6],
-                                start: "00:00",
-                                end: "00:00",
-                                mode: effectivePcSettings.override,
-                              },
-                            ],
-                    quota: Object.fromEntries(
-                      ROADMAP_MODEL_ORDER.map((modelKey) => {
-                        const series = findPaceSeriesForModel(modelKey, timeline.allSeries);
-                        return [
-                          modelKey,
-                          series ? Math.max(series.safeTodayPercent, series.remainingPercent) : 100,
-                        ];
-                      }),
-                    ),
-                    paceOnly: effectiveQueuePrefs.paceOnly,
-                    paceDelta: paceDeltaMap,
-                    ...(effectiveQueuePrefs.preferredModel !== "auto"
-                      ? { preferredModel: effectiveQueuePrefs.preferredModel }
-                      : {}),
-                    paused: effectiveQueuePrefs.paused,
+                    ...hostSettings(effectiveQueuePrefs, effectivePcSettings),
                   },
                 }
               : {}),
@@ -712,15 +759,21 @@ export function RoadmapPage() {
     const worker = find(t.linkedThreadId);
     return worker === "active" || !t.reviewThreadId ? worker : find(t.reviewThreadId);
   };
+  /** What a task's own chat is doing, for "Start now" and "Queue again" (a finished reviewer doesn't count). */
+  const chatActivity = (p: EnvironmentProject, t: RoadmapTask) =>
+    activity(p, t) === "active"
+      ? "active"
+      : workerActivity(shellMap.get(p.environmentId + ":" + t.linkedThreadId));
   const jobs = (p: EnvironmentProject) =>
     docsByProject[projectKeyOf(p)]?.milestones.flatMap((ms) => ms.tasks) ?? [];
   const busy = liveProjects.flatMap((p) => jobs(p).filter((t) => activity(p, t) === "active"));
-  const runningProfiles = busy.map((t) =>
-    t.operation && t.reservedUntil && Date.parse(t.reservedUntil) > now
-      ? t.operation
-      : t.resourceProfile,
-  );
-  const runningUsage = sumResourceUsage(runningProfiles);
+  const loadAt = load?.at ?? now;
+  const pcLoad: PcLoad = {
+    load,
+    limits: pcSettings.limits,
+    running: busy.map((t) => runningWork(t, loadAt)),
+    now: loadAt,
+  };
   const activePcMode = resolveActivePcMode(pcSettings, new Date(now));
 
   const handleKickOff = async (
@@ -745,7 +798,7 @@ export function RoadmapPage() {
     }
     const admission = evaluateTaskAdmission({
       taskProfile: task.resourceProfile,
-      runningUsage,
+      pcLoad,
       activeMode: activePcMode,
     });
     if (!admission.allowed && admission.reason) {
@@ -763,50 +816,96 @@ export function RoadmapPage() {
       const spec = ROADMAP_MODELS[task.model];
       const created = await host.kickOffDraft({
         projectId: project.id,
-        title: `${task.id} ${task.title}`,
+        taskId: task.id,
+        title: task.title,
         provider: spec.instanceId as "claude" | "codex" | "antigravity",
         model: spec.model,
         effort: task.effort,
         prompt: buildTaskKickoffPrompt(task, milestone.title, project.workspaceRoot),
       });
       if (created) {
-        const key = projectKeyOf(project);
-        const doc = docsByProject[key];
-        if (doc) {
-          const nextStatus: RoadmapTaskStatus =
-            task.status === "todo" ? "in-progress" : task.status;
-          const nextDoc: ProjectRoadmapDocument = {
-            ...doc,
-            milestones: doc.milestones.map((ms) =>
-              ms.id === milestone.id
+        const linked = await writeProjectDocument(project, (latestDoc) => ({
+          ...latestDoc,
+          milestones: latestDoc.milestones.map((ms) => ({
+            ...ms,
+            tasks: ms.tasks.map((t) =>
+              t.id === task.id
                 ? {
-                    ...ms,
-                    tasks: ms.tasks.map((t) =>
-                      t.id === task.id
-                        ? {
-                            ...t,
-                            phase: "running" as const,
-                            startedAt: new Date().toISOString(),
-                            status: nextStatus,
-                            linkedThreadId: created.sessionId,
-                          }
-                        : t,
-                    ),
+                    ...t,
+                    phase: "running" as const,
+                    startedAt: new Date().toISOString(),
+                    status: "in-progress" as const,
+                    linkedThreadId: created.sessionId,
                   }
-                : ms,
+                : t,
             ),
-          };
-          if (!(await writeProjectDocument(project, nextDoc)))
-            toastManager.add({
-              type: "warning",
-              title: gt`Draft created without a task link`,
-              description: String(created.sessionId),
-            });
-        }
+          })),
+        }));
+        if (!linked)
+          toastManager.add({
+            type: "warning",
+            title: gt`Draft created without a task link`,
+            description: String(created.sessionId),
+          });
       }
     } finally {
       setLaunchingId(null);
     }
+  };
+
+  /** "Start now": the main process starts it past the queue's limits, or says what to confirm first. */
+  const startNow = async (project: EnvironmentProject, task: RoadmapTask, confirmed = false) => {
+    if (launchingId !== null) return;
+    setStartConfirm(null);
+    setLaunchingId(task.id);
+    try {
+      const result = await host.startNow({
+        projectId: project.id,
+        taskId: task.id,
+        confirmed,
+        settings: hostSettings(queuePrefs, pcSettings),
+      });
+      if (result.ok) {
+        toastManager.add({
+          type: "success",
+          title: gt`Started ${{ title: task.title }}`,
+          description: gt`It has its own chat in the sidebar.`,
+        });
+      } else if ("confirm" in result) {
+        setStartConfirm({ project, task, warnings: result.confirm });
+      } else {
+        toastManager.add({
+          type: "warning",
+          title: gt`${{ title: task.title }} was not started`,
+          description: result.error,
+          timeout: 9000,
+        });
+      }
+    } finally {
+      setLaunchingId(null);
+      setSyncTick((t) => t + 1);
+    }
+  };
+
+  /** Back into the queue in one step, for a task whose chat was stopped, archived or deleted. */
+  const queueAgain = async (project: EnvironmentProject, task: RoadmapTask) => {
+    if (startable(task, chatActivity(project, task)) !== "again") return;
+    const ok = await writeProjectDocument(
+      project,
+      (latestDoc) => ({
+        ...latestDoc,
+        milestones: latestDoc.milestones.map((ms) => ({
+          ...ms,
+          tasks: ms.tasks.map((t) =>
+            t.id === task.id && t.linkedThreadId === task.linkedThreadId
+              ? withStartAgain(t, crypto.randomUUID(), Date.now())
+              : t,
+          ),
+        })),
+      }),
+      [task.id],
+    );
+    if (ok) toastManager.add({ type: "success", title: gt`Added to Live Queue` });
   };
 
   const handleAskPmAboutTask = (project: EnvironmentProject, task: RoadmapTask) => {
@@ -945,7 +1044,7 @@ export function RoadmapPage() {
     if (fitsBudgetOnly && task.status !== "in-progress") {
       const admission = evaluateTaskAdmission({
         taskProfile: task.resourceProfile,
-        runningUsage,
+        pcLoad,
         activeMode: activePcMode,
       });
       if (!admission.allowed) return false;
@@ -1032,6 +1131,7 @@ export function RoadmapPage() {
     }
   };
 
+  pcSyncRef.current = () => void syncQueuePolicyToServer(queuePrefs, pcSettings);
   const syncQueuePolicyToServer = async (
     nextQueuePrefs: RoadmapQueuePreferences,
     nextPcSettings: PcResourceSettings,
@@ -1318,7 +1418,7 @@ export function RoadmapPage() {
   const inspectedAdmission = inspectedEntry
     ? evaluateTaskAdmission({
         taskProfile: inspectedEntry.task.resourceProfile,
-        runningUsage,
+        pcLoad,
         activeMode: activePcMode,
       })
     : null;
@@ -1446,7 +1546,7 @@ export function RoadmapPage() {
               size="xs"
               variant={showPcBar || showScheduleDrawer ? "secondary" : "ghost"}
               onClick={() => setShowPcBar((prev) => !prev)}
-              title={gt`PC resource load & availability schedule`}
+              title={gt`Live CPU and RAM use, limits and availability schedule`}
             >
               <span
                 aria-hidden
@@ -1462,7 +1562,9 @@ export function RoadmapPage() {
               />
               <CpuIcon className="size-3" />
               <span className="tabular-nums">
-                {runningUsage.cpu}/{activePcMode.effectiveCapacity.cpu}
+                {load
+                  ? `${Math.round(load.cpuPct)}% · ${ramPercent(load)}%`
+                  : "…"}
               </span>
             </Button>
             <Button
@@ -1541,7 +1643,7 @@ export function RoadmapPage() {
                     queuePrefs={queuePrefs}
                     pcSettings={pcSettings}
                     activePcMode={activePcMode}
-                    runningUsage={runningUsage}
+                    pcLoad={pcLoad}
                     paceDeltaMap={paceDeltaMap}
                     hasLivePace={hasLivePace}
                     availableModels={availableModelsInfo.models}
@@ -1565,6 +1667,7 @@ export function RoadmapPage() {
                     onSendStagedTasks={handleSendStagedEntries}
                     onTriageTask={triageTask}
                     onKickOffTask={handleKickOff}
+                    onStartNow={(project, task) => void startNow(project, task)}
                     onAskPm={handleAskPmAboutTask}
                     onSelectTask={openTaskInspector}
                   />
@@ -1601,7 +1704,7 @@ export function RoadmapPage() {
                     now={now}
                     pcSettings={pcSettings}
                     activePcMode={activePcMode}
-                    runningUsage={runningUsage}
+                    pcLoad={pcLoad}
                     showScheduleDrawer={showScheduleDrawer}
                     blockedTaskNotice={blockedTaskNotice}
                     onToggleScheduleDrawer={() => setShowScheduleDrawer((prev) => !prev)}
@@ -2224,6 +2327,9 @@ export function RoadmapPage() {
                       onDecideStart={(project, task, approve) =>
                         void decideStarts(project, [task], approve)
                       }
+                      activityOf={chatActivity}
+                      onStartNow={(project, task) => void startNow(project, task)}
+                      onQueueAgain={(project, task) => void queueAgain(project, task)}
                       onQuickQueueLane={(project, tasks) => void decideStarts(project, tasks, true)}
                       onAskPmCategory={(project, category) => {
                         setSelectedProjectKey(projectKeyOf(project));
@@ -2248,7 +2354,7 @@ export function RoadmapPage() {
               paceSummary={rankedPace}
               pcStatus={{
                 activeMode: activePcMode,
-                runningUsage,
+                pcLoad,
                 settings: pcSettings,
               }}
               pendingPrompt={pendingPmPrompt}
@@ -2277,6 +2383,20 @@ export function RoadmapPage() {
         activityLabel={
           inspectedEntry ? activity(inspectedEntry.project, inspectedEntry.task) : "draft"
         }
+        startKind={
+          inspectedEntry
+            ? startable(
+                inspectedEntry.task,
+                chatActivity(inspectedEntry.project, inspectedEntry.task),
+              )
+            : null
+        }
+        onStartNow={() => {
+          if (inspectedEntry) void startNow(inspectedEntry.project, inspectedEntry.task);
+        }}
+        onQueueAgain={() => {
+          if (inspectedEntry) void queueAgain(inspectedEntry.project, inspectedEntry.task);
+        }}
         admissionReason={inspectedAdmission?.reason ?? null}
         quotaMap={quotaMap}
         availableModels={availableModelsInfo.models}
@@ -2329,6 +2449,14 @@ export function RoadmapPage() {
           }
         }}
       />
+      {startConfirm ? (
+        <StartNowDialog
+          title={startConfirm.task.title}
+          warnings={startConfirm.warnings}
+          onCancel={() => setStartConfirm(null)}
+          onConfirm={() => void startNow(startConfirm.project, startConfirm.task, true)}
+        />
+      ) : null}
     </div>
   );
 }

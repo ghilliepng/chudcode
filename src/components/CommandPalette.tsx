@@ -264,9 +264,11 @@ const CommandPaletteInner: React.FC<Props> = ({
     }
 
     const modelChoices: { provider: ProviderId; model: string; label: string }[] = [
-      { provider: 'claude', model: 'claude-opus-5-5', label: 'Switch model → Opus 5.5 (Claude)' },
-      { provider: 'claude', model: 'claude-sonnet-5-5', label: 'Switch model → Sonnet 5.5 (Claude)' },
+      { provider: 'claude', model: 'claude-opus-5-6', label: 'Switch model → Opus 5.6 (Claude)' },
+      { provider: 'claude', model: 'claude-sonnet-5-6', label: 'Switch model → Sonnet 5.6 (Claude)' },
       { provider: 'claude', model: 'claude-haiku-5-5', label: 'Switch model → Haiku 5.5 (Claude)' },
+      { provider: 'claude', model: 'claude-opus-5-5', label: 'Switch model → Opus 5.5 (Claude, older)' },
+      { provider: 'claude', model: 'claude-sonnet-5-5', label: 'Switch model → Sonnet 5.5 (Claude, older)' },
       { provider: 'antigravity', model: 'gemini-4-neon', label: 'Switch model → Gemini 4 Neon' },
       ...ollamaModels.slice(0, 4).map((m) => ({
         provider: 'ollama' as const,

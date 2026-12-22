@@ -38,9 +38,8 @@ export const SESSION_SERVER_INSTRUCTIONS =
   '"gemini-4-neon") through the Antigravity CLI, on the user\'s Google plan instead of Claude limits: pass that model to ' +
   'start_session, or switch a session you started with set_session_model. Likewise a session can run on GPT (e.g. GPT-6.3 ' +
   'Astra, model "gpt-6.3-astra"; the ids Codex offers are listed when a model is refused) through the Codex CLI, on the ' +
-  'user\'s ChatGPT plan. GPT sessions have these session tools as well (they can message you and start their own ' +
-  'sub-sessions on Claude, Gemini or GPT); Gemini sessions have none, so they cannot message you, but their turn-end notes ' +
-  'still reach you and send_message reaches them.';
+  'user\'s ChatGPT plan. Both GPT and Gemini sessions have these session tools as well (they can message you and start ' +
+  'their own sub-sessions on Claude, Gemini or GPT), and their turn-end notes reach you and send_message reaches them.';
 
 export const SESSION_MGMT_INSTRUCTIONS =
   'Chud Code session management (compatible with the Claude desktop app\'s ccd_session_mgmt). Session ids look like ' +

@@ -6,9 +6,12 @@ import type {
   RoadmapKickoffRequest,
   RoadmapKickoffResult,
   RoadmapReadResult,
+  RoadmapStartNowRequest,
+  RoadmapStartNowResult,
   RoadmapWriteRequest,
   RoadmapWriteResult,
 } from './roadmapIpc';
+import type { RoadmapTaskLink } from './roadmapTaskChat';
 
 export type ProviderId = 'claude' | 'antigravity' | 'gemini' | 'ollama' | 'codex';
 
@@ -278,6 +281,8 @@ export interface Session {
   linkName?: string;
   /** Session that started this one with start_session (kept after detach_session). */
   startedBy?: string;
+  /** Started by the Roadmap dashboard for this task. */
+  roadmapTask?: RoadmapTaskLink;
   /** True once detach_session moved this side session to top level. */
   detached?: boolean;
   /** First spawn forks this Claude conversation (start_session context "fork" / hand_off_to_session). */
@@ -842,6 +847,25 @@ export interface AutoUpdateStatus {
   error?: string;
 }
 
+/** A main chat that was working (itself, or through its sub-sessions) when Chud Code last closed. */
+export interface InterruptedChat {
+  sessionId: string;
+  title: string;
+  projectId: string;
+  /** Titles of its sub-sessions that were cut off. */
+  subSessions: string[];
+  /** Its resume message is on its way. */
+  resuming: boolean;
+  /** Why it could not be resumed. */
+  error?: string;
+}
+
+export interface InterruptedChats {
+  chats: InterruptedChat[];
+  /** They resume on their own in a few seconds unless the user cancels. */
+  auto: boolean;
+}
+
 export interface StreamEventPayload {
   type:
     | 'state-sync'
@@ -863,8 +887,11 @@ export interface StreamEventPayload {
     | 'idle-compact-status'
     | 'main-focus-session'
     | 'codex-status'
-    | 'auto-update-status';
+    | 'auto-update-status'
+    | 'interrupted-chats';
   session?: Session;
+  /** 'interrupted-chats': what the last close cut off and has not been resumed yet. */
+  interruptedChats?: InterruptedChats;
   idleCompactStatus?: IdleCompactStatus;
   autoUpdateStatus?: AutoUpdateStatus;
   entry?: UsageLedgerEntry;
@@ -1224,11 +1251,17 @@ export interface CommandDeckAPI {
   roadmapRead: (projectId: string) => Promise<RoadmapReadResult>;
   /** Writes ROADMAP.json if it still matches expectedRoadmap; with roadmapStarts, also records auto-start approvals. */
   roadmapWrite: (req: RoadmapWriteRequest) => Promise<RoadmapWriteResult>;
-  /** Direct "Kick off": a worker session in its own worktree (nothing is sent). */
+  /** "Start now": starts one task at once, past the queue's limits. */
+  roadmapStartNow: (req: RoadmapStartNowRequest) => Promise<RoadmapStartNowResult>;
+  /** Direct "Kick off": a worker chat in its own worktree (nothing is sent). */
   roadmapKickoff: (req: RoadmapKickoffRequest) => Promise<RoadmapKickoffResult>;
   roadmapHostStatus: () => Promise<RoadmapHostStatus>;
   focusMainSession: (sessionId: string) => Promise<void>;
   relaunchApp: () => Promise<void>;
+  /** Main chats the last close cut off (electron/restartResume.ts). */
+  getInterruptedChats: () => Promise<InterruptedChats>;
+  resumeInterruptedChats: (sessionIds: string[]) => Promise<void>;
+  dismissInterruptedChats: (sessionIds: string[]) => Promise<void>;
   getAutoUpdateStatus: () => Promise<AutoUpdateStatus>;
   checkForUpdates: () => Promise<AutoUpdateStatus>;
   restartAndUpdate: () => Promise<boolean>;

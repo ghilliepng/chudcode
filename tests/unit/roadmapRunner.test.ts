@@ -7,9 +7,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registerStarts, readLedger, ticketMatches } from '../../electron/roadmap/approvals';
 import { holdReason, evidenceIssue, type Job } from '../../shared/roadmap';
+import { sessionActivityWithDescendants, type RoadmapSessionLike } from '../../shared/roadmapSession';
 import { saveRoadmap } from '../../electron/roadmap/store';
 import { git, admission, type Config } from '../../electron/roadmap/host';
 import { tick, type LaunchInput, type WorkerShell } from '../../electron/roadmap/runner';
+import { DEFAULT_LOAD_LIMITS, type LoadWindow } from '../../shared/roadmapLoad';
 import type { PullRequestState } from '../../electron/roadmap/pullRequest';
 
 // Ported from the fork's roadmapRunner.test.ts. Adaptations: shells are WorkerShell (activity/provider),
@@ -31,6 +33,15 @@ const job: Job = {
   estimatedQuotaPercent: 4,
 };
 const host = { cpu: 10, ram: 30, gpu: 5, diskGB: 40, vramMB: 1000, processes: [], at: '' };
+const load: LoadWindow = {
+  cpuPct: 10,
+  cpuThreads: 16,
+  ram: { typicalGB: 10, peakGB: 10, totalGB: 32 },
+  commit: null,
+  gpu: null,
+  seconds: 300,
+  at: 0,
+};
 const cfg: Config = {
   projects: {},
   capacity: [10, 6, 10],
@@ -148,7 +159,11 @@ describe('roadmap operations', () => {
               launches.push(input);
             },
             approvals,
-            async () => ({ ...host, at: new Date().toISOString(), ram: pressure ? 99 : 10 }),
+            async () => ({
+              ...host,
+              at: new Date().toISOString(),
+              load: pressure ? { ...load, ram: { ...load.ram, peakGB: 31.5 } } : load,
+            }),
             async (req) => {
               assert.equal(req.baseBranch, target);
               assert.equal(req.cwd, worker);
@@ -173,18 +188,18 @@ describe('roadmap operations', () => {
         };
         const contents = JSON.stringify({ version: 1, milestones: [{ tasks: [t] }] });
         await writeFile(file, contents);
-        await registerStarts(approvals, root, contents, { ...cfg, ids: ['A'] });
+        await registerStarts(approvals, root, contents, { ...cfg, limits: DEFAULT_LOAD_LIMITS, ids: ['A'] });
         const ledger = await readLedger(approvals);
         assert.equal(ticketMatches(ledger, root, { ...t, title: 'changed' }), false);
         assert.equal(ticketMatches(ledger, root, t), true);
         assert.equal(ticketMatches(ledger, root, { ...t, prompt: 'changed' }), false);
         pressure = true;
-        assert.equal((await step(false)).queueReason, 'Host under pressure');
+        assert.equal((await step(false)).queueReason, 'Waiting for free RAM');
         assert.equal(launches.length, 0);
         const revoked = JSON.stringify({ version: 1, milestones: [{ tasks: [job] }] });
-        await registerStarts(approvals, root, revoked, { ...cfg, ids: ['A'] });
+        await registerStarts(approvals, root, revoked, { ...cfg, limits: DEFAULT_LOAD_LIMITS, ids: ['A'] });
         assert.equal(ticketMatches(await readLedger(approvals), root, t), false);
-        await registerStarts(approvals, root, contents, { ...cfg, ids: ['A'] });
+        await registerStarts(approvals, root, contents, { ...cfg, limits: DEFAULT_LOAD_LIMITS, ids: ['A'] });
         pressure = false;
         assert.equal((await step(false)).phase, 'running');
         assert.equal(ticketMatches(await readLedger(approvals), root, t), false);
@@ -197,6 +212,7 @@ describe('roadmap operations', () => {
         assert.equal(launch.model, 'gpt-6.3-astra');
         assert.equal(launch.effort, 'high');
         assert.equal(launch.role, 'worker');
+        assert.equal(launch.title, job.title);
         assert.equal(launch.baseRef, tip);
         if (pr) {
           const branch = launch.branch!;
@@ -218,6 +234,7 @@ describe('roadmap operations', () => {
         });
         assert.equal((await step()).phase, 'verifying');
         assert.equal(launches[1]?.role, 'reviewer');
+        assert.equal(launches[1]?.title, 'Review: ' + job.title);
         assert.equal(launches[1]?.provider, 'antigravity');
         assert.equal(launches[1]?.model, 'gemini-4-neon');
         await git(root, 'worktree', 'add', '--detach', review, head);
@@ -278,7 +295,7 @@ describe('roadmap operations', () => {
       await writeFile(file, seedDoc);
       await registerStarts(approvals, root, seedDoc, {
         ids: ['GL-92'],
-        capacity: [10, 6, 10],
+        limits: DEFAULT_LOAD_LIMITS,
         windows: [],
         quota: { astra: 30, gemini: 30 },
         paceOnly: true,
@@ -304,7 +321,7 @@ describe('roadmap operations', () => {
             launches.push(input);
           },
           approvals,
-          async () => host,
+          async () => ({ ...host, load }),
         );
         return JSON.parse(await readFile(file, 'utf8')).milestones[0].tasks as Job[];
       };
@@ -325,7 +342,7 @@ describe('roadmap operations', () => {
       await assert.rejects(
         registerStarts(approvals, root, JSON.stringify(docWithDecision), {
           ids: ['GL-92'],
-          capacity: [10, 6, 10],
+          limits: DEFAULT_LOAD_LIMITS,
           windows: [],
           quota: { astra: 30, gemini: 30 },
         }),
@@ -340,7 +357,7 @@ describe('roadmap operations', () => {
       await writeFile(file, readyDoc);
       await registerStarts(approvals, root, readyDoc, {
         ids: ['GL-92'],
-        capacity: [10, 6, 10],
+        limits: DEFAULT_LOAD_LIMITS,
         windows: [],
         quota: { astra: 30, gemini: 30 },
         paceOnly: true,
@@ -388,7 +405,7 @@ describe('roadmap operations', () => {
       await writeFile(file, docJson);
       await registerStarts(approvals, root, docJson, {
         ids: ['Q-1', 'Q-2'],
-        capacity: [10, 6, 10],
+        limits: DEFAULT_LOAD_LIMITS,
         windows: [],
         quota: { astra: 30, gemini: 30 },
         paused: true,
@@ -404,7 +421,7 @@ describe('roadmap operations', () => {
             launches.push(input);
           },
           approvals,
-          async () => host,
+          async () => ({ ...host, load }),
         );
         return JSON.parse(await readFile(file, 'utf8')) as {
           queuePaused?: boolean;
@@ -428,7 +445,7 @@ describe('roadmap operations', () => {
       const currentRaw = await readFile(file, 'utf8');
       await registerStarts(approvals, root, currentRaw, {
         ids: [],
-        capacity: [10, 6, 10],
+        limits: DEFAULT_LOAD_LIMITS,
         windows: [],
         quota: { astra: 30, gemini: 30 },
         paused: false,
@@ -437,12 +454,63 @@ describe('roadmap operations', () => {
       assert.equal(doc.queuePaused, undefined);
       assert.equal(launches.length, 1);
       // Q-2 had queueOrder: 1 so it launches ahead of Q-1 (priority: 2, queueOrder: 2).
-      assert.ok(launches[0]?.title.includes('Q-2'));
+      assert.equal(launches[0]?.title, 'Lower priority first in manual order');
       assert.equal(doc.milestones[0]?.tasks[1]?.phase, 'running');
       assert.equal(doc.milestones[0]?.tasks[1]?.queueOrder, undefined);
       assert.equal(doc.milestones[0]?.tasks[0]?.queueReason, undefined);
     } finally {
       await rm(temp, { recursive: true, force: true });
     }
+  });
+
+  it('keeps parent worker active or waiting while linked sub-sessions are working', () => {
+    const parent: RoadmapSessionLike = { id: 'p1', status: 'idle', archived: false, messageCount: 2 };
+    const runningChild: RoadmapSessionLike = {
+      id: 'c1',
+      parentId: 'p1',
+      startedBy: 'p1',
+      status: 'running',
+      archived: false,
+    };
+    const waitingChild: RoadmapSessionLike = {
+      id: 'c2',
+      parentId: 'p1',
+      startedBy: 'p1',
+      status: 'idle',
+      archived: false,
+      messageCount: 1,
+    };
+    const detachedRunning: RoadmapSessionLike = {
+      id: 'c3',
+      parentId: 'p1',
+      startedBy: 'p1',
+      detached: true,
+      status: 'running',
+      archived: false,
+    };
+    const grandChildRunning: RoadmapSessionLike = {
+      id: 'g1',
+      parentId: 'c2',
+      startedBy: 'c2',
+      status: 'running',
+      archived: false,
+    };
+
+    assert.equal(
+      sessionActivityWithDescendants(parent, [parent, runningChild], () => false),
+      'active',
+    );
+    assert.equal(
+      sessionActivityWithDescendants(parent, [parent, waitingChild], (id) => id === 'c2'),
+      'waiting',
+    );
+    assert.equal(
+      sessionActivityWithDescendants(parent, [parent, waitingChild, grandChildRunning], () => false),
+      'active',
+    );
+    assert.equal(
+      sessionActivityWithDescendants(parent, [parent, detachedRunning], () => false),
+      'completed',
+    );
   });
 });

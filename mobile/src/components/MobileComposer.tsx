@@ -60,10 +60,12 @@ interface Props {
 }
 
 const MODEL_CHOICES: { provider: ProviderId; model: string; label: string }[] = [
-  { provider: 'claude', model: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
-  { provider: 'claude', model: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
+  { provider: 'claude', model: 'claude-opus-5-6', label: 'Claude Opus 5.6' },
+  { provider: 'claude', model: 'claude-sonnet-5-6', label: 'Claude Sonnet 5.6' },
   { provider: 'claude', model: 'claude-fable-5-2', label: 'Claude Fable 5.2' },
   { provider: 'claude', model: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
+  { provider: 'claude', model: 'claude-opus-5-5', label: 'Claude Opus 5.5 (older)' },
+  { provider: 'claude', model: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5 (older)' },
   { provider: 'antigravity', model: 'gemini-4-neon', label: 'Gemini 4 Neon' },
   { provider: 'antigravity', model: 'gemini-4-carbon', label: 'Gemini 4 Carbon' },
   { provider: 'antigravity', model: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },

@@ -4,6 +4,7 @@ import {
   openDecisions,
   phaseOf,
   queueDispatchScore,
+  resetForNewChat,
   resolvedDecisions,
   roadmapRoutes,
   startIssue,
@@ -12,6 +13,8 @@ import {
   type StartIssueOptions,
   type Workflow,
 } from "../../../shared/roadmap";
+import { WORKER_CHAT_RULES } from "../../../shared/roadmapTaskChat";
+import { describeLoad } from "../../../shared/roadmapLoad";
 import { msg } from "./i18n";
 import type { DriverKind } from "./ui";
 import type { RoadmapThreadShell } from "./roadmapHost";
@@ -24,7 +27,7 @@ import {
   isResourceProfile,
   type ActivePcModeResolution,
   type PcResourceSettings,
-  type ResourceCost,
+  type PcLoad,
   type ResourceProfile,
 } from "./roadmapResources.logic";
 
@@ -32,7 +35,13 @@ export const ROADMAP_FILE_PATH = "ROADMAP.json";
 export const PORTFOLIO_PM_SCOPE = "portfolio";
 
 export type RoadmapTaskStatus = "todo" | "in-progress" | "done";
-export type RoadmapModelKey = "astra" | "gemini" | "claude-fable" | "claude-opus" | "claude-sonnet";
+export type RoadmapModelKey =
+  | "astra"
+  | "gemini"
+  | "gemini-helium"
+  | "claude-fable"
+  | "claude-opus"
+  | "claude-sonnet";
 export type RoadmapVerifierKey = RoadmapModelKey | typeof NO_VERIFIER;
 export type RoadmapEffortLevel =
   | "low"
@@ -120,6 +129,17 @@ export const ROADMAP_MODELS: Readonly<Record<RoadmapModelKey, RoadmapModelSpec>>
     defaultEffort: "medium",
     effortLevels: GEMINI_EFFORT_LEVELS,
   },
+  "gemini-helium": {
+    key: "gemini-helium",
+    label: msg("Gemini Helium"),
+    shortLabel: msg("Helium"),
+    plainLabel: "Gemini Helium",
+    ...roadmapRoutes["gemini-helium"],
+    driverKind: PROVIDER_PRESENTATION.antigravity.driverKind,
+    color: PROVIDER_PRESENTATION.antigravity.color,
+    defaultEffort: "high",
+    effortLevels: GEMINI_EFFORT_LEVELS,
+  },
   "claude-fable": {
     key: "claude-fable",
     label: msg("Claude Fable 5.2"),
@@ -133,9 +153,9 @@ export const ROADMAP_MODELS: Readonly<Record<RoadmapModelKey, RoadmapModelSpec>>
   },
   "claude-opus": {
     key: "claude-opus",
-    label: msg("Claude Opus 5.5"),
-    shortLabel: msg("Opus 5.5"),
-    plainLabel: "Claude Opus 5.5",
+    label: msg("Claude Opus 5.6"),
+    shortLabel: msg("Opus 5.6"),
+    plainLabel: "Claude Opus 5.6",
     ...roadmapRoutes["claude-opus"],
     driverKind: PROVIDER_PRESENTATION.claude.driverKind,
     color: PROVIDER_PRESENTATION.claude.color,
@@ -144,9 +164,9 @@ export const ROADMAP_MODELS: Readonly<Record<RoadmapModelKey, RoadmapModelSpec>>
   },
   "claude-sonnet": {
     key: "claude-sonnet",
-    label: msg("Claude Sonnet 5.5"),
-    shortLabel: msg("Sonnet 5.5"),
-    plainLabel: "Claude Sonnet 5.5",
+    label: msg("Claude Sonnet 5.6"),
+    shortLabel: msg("Sonnet 5.6"),
+    plainLabel: "Claude Sonnet 5.6",
     ...roadmapRoutes["claude-sonnet"],
     driverKind: PROVIDER_PRESENTATION.claude.driverKind,
     color: PROVIDER_PRESENTATION.claude.color,
@@ -196,6 +216,7 @@ function suggestedEffortForQuota(quotaPercent: number): RoadmapEffortLevel {
 export const ROADMAP_MODEL_ORDER: readonly RoadmapModelKey[] = [
   "astra",
   "gemini",
+  "gemini-helium",
   "claude-fable",
   "claude-opus",
   "claude-sonnet",
@@ -242,6 +263,8 @@ export interface ProjectRoadmapDocument {
   readonly lastAuditNote?: string | undefined;
   readonly lastAuditedSha?: string | undefined;
   readonly pmMemory?: readonly string[] | undefined;
+  /** Extra branches whose merged work counts as finished (see electron/roadmap/merged.ts). */
+  readonly mergeBranches?: readonly string[] | undefined;
   readonly milestones: readonly RoadmapMilestone[];
 }
 
@@ -300,6 +323,7 @@ export function isRoadmapModelKey(value: unknown): value is RoadmapModelKey {
   return (
     value === "astra" ||
     value === "gemini" ||
+    value === "gemini-helium" ||
     value === "claude-fable" ||
     value === "claude-opus" ||
     value === "claude-sonnet"
@@ -580,20 +604,10 @@ export function buildTaskKickoffPrompt(
   milestoneTitle?: string,
   workspaceRoot?: string,
 ): string {
-  const verifierSpec = task.verifier === NO_VERIFIER ? null : ROADMAP_MODELS[task.verifier];
-  const workerSpec = ROADMAP_MODELS[task.model];
-  const isCrossProvider =
-    verifierSpec !== null && verifierSpec.instanceId !== workerSpec.instanceId;
   const roadmapPath = workspaceRoot
     ? `${workspaceRoot.replace(/[\\/]+$/, "")}${workspaceRoot.includes("\\") ? "\\" : "/"}${ROADMAP_FILE_PATH}`
     : ROADMAP_FILE_PATH;
   const resolved = resolvedDecisions(task);
-  const reviewStep =
-    verifierSpec === null
-      ? "4. Before finishing, perform a thorough self-review of your diff, tests, and acceptance criteria."
-      : isCrossProvider
-        ? `4. Before finishing, run a read-only cross-provider verification pass via a read-only side session (start_session) using ${verifierSpec.plainLabel} (${verifierSpec.instanceId} / ${verifierSpec.model}).`
-        : `4. Before finishing, run a fresh read-only verification pass via a read-only side session (start_session) using ${verifierSpec.plainLabel} (${verifierSpec.instanceId} / ${verifierSpec.model}).`;
   const lines = [
     `Task ${task.id}: ${task.title}`,
     ...(milestoneTitle ? [`Milestone: ${milestoneTitle}`] : []),
@@ -608,14 +622,15 @@ export function buildTaskKickoffPrompt(
     ...(task.ownedPaths.length > 0 ? ["", `Owned paths: ${task.ownedPaths.join(", ")}`] : []),
     "",
     "Operating loop:",
-    "1. Before editing, resolve origin's default branch with git ls-remote --symref origin HEAD. Fetch it and start from that remote tip on a clean dedicated worktree branch. Stop if this would overwrite work. If the repository has a conventions or operating guide (such as CLAUDE.md, AGENTS.md or CONTRIBUTING.md), read it before editing.",
+    WORKER_CHAT_RULES,
+    "1. You are already in your own git worktree and branch, cut from the project's current commit. Work only there. If the repository has a conventions or operating guide (such as CLAUDE.md, AGENTS.md or CONTRIBUTING.md), read it before editing.",
     "2. Keep changes scoped, clean, and consistent with the repository's existing conventions.",
     "3. Run the relevant repository checks (build, tests and lint, as the project defines them) and inspect fresh screenshots for visual changes.",
-    reviewStep,
+    "4. Before finishing, review your own diff against the acceptance criteria.",
     "5. Leave " +
       roadmapPath +
       " unchanged. Commit and write JSON {commit,criteria:[{criterion,evidence,passed}],remainingIssues:[],artifacts:[]} to the path from git rev-parse --git-path t3-report.json. Use full HEAD and exact criteria. Attach test and visual evidence.",
-    "6. After passing checks and review of the final commit, verify the diff contains only this task. Use `gh pr create` targeting origin's default branch and report the PR URL (or leave the branch ready if no remote is configured). Do not merge.",
+    "6. Verify the final commit contains only this task, then report. Do not merge, push or open a pull request yourself.",
   ];
   return lines.join("\n");
 }
@@ -639,7 +654,7 @@ export function buildPmLiveTelemetryHeader(input: {
   readonly paceSummary: readonly BurndownSeries[];
   readonly pcStatus?: {
     readonly activeMode: ActivePcModeResolution;
-    readonly runningUsage: ResourceCost;
+    readonly pcLoad: PcLoad;
     readonly settings: PcResourceSettings;
   };
 }): string {
@@ -653,7 +668,7 @@ export function buildPmLiveTelemetryHeader(input: {
           .join(" | ")
       : "Check Usage -> Burndown";
   const pcStr = input.pcStatus
-    ? `${input.pcStatus.activeMode.mode} (CPU ${input.pcStatus.runningUsage.cpu}/${input.pcStatus.activeMode.effectiveCapacity.cpu}, GPU ${input.pcStatus.runningUsage.gpu}/${input.pcStatus.activeMode.effectiveCapacity.gpu}, RAM ${input.pcStatus.runningUsage.ram}/${input.pcStatus.activeMode.effectiveCapacity.ram})`
+    ? `${input.pcStatus.activeMode.mode} (${describeLoad(input.pcStatus.pcLoad.load)})`
     : "full capacity";
   return `[Live Telemetry]\nPace: ${paceStr}\nPC: ${pcStr}`;
 }
@@ -665,7 +680,7 @@ export function buildPmRolePrompt(input: {
   readonly paceSummary: readonly BurndownSeries[];
   readonly pcStatus?: {
     readonly activeMode: ActivePcModeResolution;
-    readonly runningUsage: ResourceCost;
+    readonly pcLoad: PcLoad;
     readonly settings: PcResourceSettings;
   };
   readonly userInstruction: string;
@@ -680,7 +695,7 @@ export function buildPmRolePrompt(input: {
 
   const pcLines = input.pcStatus
     ? [
-        `- Active PC Mode: ${input.pcStatus.activeMode.mode} (CPU ${input.pcStatus.runningUsage.cpu}/${input.pcStatus.activeMode.effectiveCapacity.cpu}, GPU ${input.pcStatus.runningUsage.gpu}/${input.pcStatus.activeMode.effectiveCapacity.gpu}, RAM ${input.pcStatus.runningUsage.ram}/${input.pcStatus.activeMode.effectiveCapacity.ram})`,
+        `- Active PC Mode: ${input.pcStatus.activeMode.mode} (${describeLoad(input.pcStatus.pcLoad.load)})`,
         ...input.pcStatus.settings.blocks
           .filter((b) => b.enabled)
           .map(
@@ -698,13 +713,13 @@ export function buildPmRolePrompt(input: {
       : `You are the dedicated Project Manager & Audit Agent for ${input.projectName}.`,
     "",
     "Your responsibilities:",
-    "1. Maintain ROADMAP.json directly as the live source of truth (valid JSON matching version: 1, milestones[], tasks[] with id, title, summary, acceptance[], ownedPaths[], model in ['astra','gemini','claude-fable','claude-opus','claude-sonnet'], effort matching the chosen model — astra: ['low','medium','high','xhigh','max','ultra','persistent'], gemini: ['low','medium','high','xhigh'], claude-*: ['low','medium','high','xhigh','max'], resourceProfile in ['light','medium','heavy'], verifier, estimatedQuotaPercent, priority offset from 0, phase in ['backlog','ready','approved','queued','running','done','deferred','rejected'], status in ['todo','in-progress','done']). Respect user triage decisions: NEVER re-propose tasks in phase 'rejected', leave 'deferred' tasks untouched unless asked, and never add startApproval yourself.",
+    "1. Maintain ROADMAP.json directly as the live source of truth (valid JSON matching version: 1, milestones[], tasks[] with id, title, summary, acceptance[], ownedPaths[], model in ['astra','gemini','gemini-helium','claude-fable','claude-opus','claude-sonnet'], effort matching the chosen model — astra: ['low','medium','high','xhigh','max','ultra','persistent'], gemini/gemini-helium: ['low','medium','high','xhigh'], claude-*: ['low','medium','high','xhigh','max'], resourceProfile in ['light','medium','heavy'], verifier, estimatedQuotaPercent, priority offset from 0, phase in ['backlog','ready','approved','queued','running','done','deferred','rejected'], status in ['todo','in-progress','done']). Respect user triage decisions: NEVER re-propose tasks in phase 'rejected', leave 'deferred' tasks untouched unless asked, and never add startApproval yourself.",
     "2. Keep PM memory externalized and lean: store standing decisions, rejected ideas, and current focus in ROADMAP.json's pmMemory[] array (max 12 concise bullets, overwrite rather than append) and record lastAuditedSha so fresh PM threads inherit full consistency without chat bloat.",
     "3. Keep audits incremental and read-lean: read ROADMAP.json first, run git log --stat <lastAuditedSha>..HEAD (or last 10 commits if unset) instead of scanning the entire repo, never paste full ROADMAP.json in replies (give a 3-5 line summary), and delegate heavy multi-file deep dives to a read-only subagent.",
-    "4. Suggest an appropriate model-supported effort level (astra: 'low'|'medium'|'high'|'xhigh'|'max'|'ultra'|'persistent'; gemini: 'low'|'medium'|'high'|'xhigh'; claude: 'low'|'medium'|'high'|'xhigh'|'max') and resourceProfile ('light' = non-intrusive code/UI/docs, 'medium' = compile/test/smoke, 'heavy' = full release build/GPU/soak/packaging) for every task.",
-    "5. Respect the PC Resource Budget & Schedule below: NEVER launch heavy or medium tasks during 'light-only' windows or when CPU/GPU/RAM budget would overflow, and NEVER launch any tasks during 'exclusive' windows.",
+    "4. Suggest an appropriate model-supported effort level (astra: 'low'|'medium'|'high'|'xhigh'|'max'|'ultra'|'persistent'; gemini/gemini-helium: 'low'|'medium'|'high'|'xhigh'; claude: 'low'|'medium'|'high'|'xhigh'|'max') and resourceProfile ('light' = non-intrusive code/UI/docs, 'medium' = compile/test/smoke, 'heavy' = full release build/GPU/soak/packaging) for every task.",
+    "5. Respect the PC Resource Budget & Schedule below: NEVER launch heavy or medium tasks during 'light-only' windows or when the live CPU, GPU, VRAM or RAM figures leave no room for them (allow for spikes: judge RAM on its 5-minute peak), and NEVER launch any tasks during 'exclusive' windows.",
     "6. Route tasks using the available Burndown pacing snapshot: prefer models with positive surplus vs. target. Set verifier to a different-provider model when multiple providers are configured, or a same-provider model / 'none' when running on a single subscription.",
-    "7. Queue proposed tasks via phase queued and status todo. Include dependsOn, conflicts, locks, category, source ('playtest' | 'discussion' | 'pm' | 'manual') and priority. Include ownedPaths when you want tasks to run safely in parallel (tasks without ownedPaths run sequentially). Whenever a task involves a genuine product, UX, architecture, or visual design choice, attach a decisions[] array of { id, question, context?, options?: string[], recommendation? } so the owner keeps control before workers start. Preserve existing approvals, linkedThreadId, evidence, phases and history. Never create startApproval, initiate start_session or mark work done based on a completed turn. The dashboard controls approval and dispatch.",
+    "7. Queue proposed tasks via phase queued and status todo. Include dependsOn, conflicts, locks, category, source ('playtest' | 'discussion' | 'pm' | 'manual') and priority. Include ownedPaths when you want tasks to run safely in parallel (tasks without ownedPaths run sequentially). Whenever a task involves a genuine product, UX, architecture, or visual design choice, attach a decisions[] array of { id, question, context?, options?: string[], recommendation? } so the owner keeps control before workers start. Preserve existing approvals, linkedThreadId, evidence, phases and history. Never create startApproval, start sessions for tasks yourself, or mark work done based on a completed turn. You only plan: the dashboard controls approval and dispatch, each task runs in its own chat, and that chat hands its work over by the project's rules or leaves it in the Review Inbox.",
     "",
     "Managed ROADMAP.json files:",
     ...repoLines,
@@ -1058,13 +1073,16 @@ export function scheduled(t: RoadmapTask, now: number) {
 export function autoStartIssue(t: RoadmapTask, options?: StartIssueOptions) {
   return startIssue({ ...t, phase: "queued" }, options);
 }
+/** What still stops "Start now" and "Queue again", whatever the task's last chat left behind. */
+export function startNowIssue(t: RoadmapTask) {
+  return startIssue({ ...t, status: "todo", phase: "queued", linkedThreadId: null });
+}
 export function withStartDecision(t: RoadmapTask, token: string | null, now: number): RoadmapTask {
   const copy = structuredClone(t);
   if (token) {
     transition(copy, "queued", "Auto-start approved", new Date(now).toISOString());
     copy.startApproval = {
       token,
-      pullRequest: true,
       expiresAt: new Date(now + 86400000).toISOString(),
     };
     delete copy.routeAutomatically;
@@ -1074,6 +1092,12 @@ export function withStartDecision(t: RoadmapTask, token: string | null, now: num
   }
   delete copy.queueReason;
   return copy;
+}
+/** The same, for a task whose chat was stopped, archived or deleted: what that chat left behind goes first. */
+export function withStartAgain(t: RoadmapTask, token: string, now: number): RoadmapTask {
+  const copy = structuredClone(t);
+  resetForNewChat(copy, "Queued again by user");
+  return withStartDecision(copy, token, now);
 }
 export type TriageDecision = "approved" | "deferred" | "rejected" | "ready";
 

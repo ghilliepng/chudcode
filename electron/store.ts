@@ -4,11 +4,13 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { detach } from '../shared/detach';
+import { effortFor } from '../shared/effort';
 import { cleanSessionTitle } from '../shared/sessionTitle';
 import {
   computeDescendantRunSummary,
   DEFAULT_AUTO_SETTLE_DAYS,
   isAutoSettlementCandidate,
+  isSessionActivelyWorking,
 } from '../shared/threadList';
 import { externalizeMessageImages } from './imageStorage';
 import {
@@ -262,6 +264,8 @@ export class LocalStore {
   private ledgerIds: Set<string> | null = null;
   private ledgerIdsFor: UsageLedgerEntry[] | null = null;
   private ledgerIdsLen = 0;
+  /** Sessions state.json still had as working when it was read: the app went down without closing. */
+  runningOnDisk: string[] = [];
   /** Resolves once the startup copy of state.json to state.json.bak is done (or failed). */
   readonly startupBackup: Promise<void>;
   private startupBackupDone: () => void = () => {};
@@ -595,8 +599,9 @@ export class LocalStore {
       },
     };
 
-    const sessions = (parsed.sessions || [])
-      .filter((s): s is Session => Boolean(s && typeof s === 'object'))
+    const savedSessions = (parsed.sessions || []).filter((s): s is Session => Boolean(s && typeof s === 'object'));
+    this.runningOnDisk = savedSessions.filter((s) => isSessionActivelyWorking(s)).map((s) => s.id);
+    const sessions = savedSessions
       .map((s) => {
         // "Empty" per the index is only trusted when there is no session file: session files are
         // written before state.json, so a crash between the two leaves messageCount 0 next to a
@@ -1280,7 +1285,7 @@ export class LocalStore {
       title: detach(req.title?.trim() || (req.parentId ? req.subagentRole || 'Subagent session' : 'New session')),
       provider: req.provider,
       model: req.model,
-      effort: req.effort || 'high',
+      effort: effortFor(req.provider, req.model, req.effort || 'high'),
       ...(req.provider === 'codex' ? codexDefaults(req, this.state.settings) : {}),
       permissionMode: req.permissionMode || 'auto',
       status: 'idle',
@@ -1388,6 +1393,8 @@ export class LocalStore {
       // Switching provider resets the CLI resume session ID cleanly
       s.cliSessionId = undefined;
     }
+    // A switch to Gemini, or to a Claude model without "max", must not carry "max" across.
+    if (patch.effort || patch.model || patch.provider) s.effort = effortFor(s.provider, s.model, s.effort);
     if (patch.model || patch.provider) {
       const price = resolveModelPrice(s.model, s.provider, this.state.settings.pricing);
       s.contextWindowTokens = price.contextWindow;

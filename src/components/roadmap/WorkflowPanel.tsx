@@ -1,5 +1,5 @@
 import { T, Var } from "./i18n";
-import { phaseOf, transition, recommendation, type Job } from "../../../shared/roadmap";
+import { phaseOf, resetForNewChat, transition, recommendation, type Job } from "../../../shared/roadmap";
 import type { ProjectRoadmapDocument, RoadmapTask } from "./roadmapDashboard.logic";
 import { Button } from "./ui";
 
@@ -82,24 +82,7 @@ export function WorkflowPanel({
 }) {
   const phase = phaseOf(t),
     live = activity === "active";
-  const reset = (job: Job) => {
-    delete job.startApproval;
-    delete job.pullRequest;
-    delete job.report;
-    delete job.reviewedCommit;
-    delete job.approvedCommit;
-    delete job.integratedCommit;
-    delete job.linkedThreadId;
-    delete job.reviewThreadId;
-    delete job.startedAt;
-    delete job.finishedAt;
-    delete job.queueReason;
-    delete job.operation;
-    delete job.requestedOperation;
-    delete job.reservedUntil;
-    delete job.reviewBase;
-    transition(job, "ready", "Reopened for implementation");
-  };
+  const reset = (job: Job) => resetForNewChat(job, "Reopened for implementation");
   const list = (v: string) =>
     v
       .split(",")
@@ -132,7 +115,7 @@ export function WorkflowPanel({
               {phase === "queued" ? <T>Unqueue</T> : <T>Queue for approval</T>}
             </Button>
           )}
-          {!t.startApproval?.pullRequest && phase === "ready to merge" && t.reviewedCommit && (
+          {!t.startApproval && phase === "ready to merge" && t.reviewedCommit && (
             <Button
               size="xs"
               disabled={live || t.approvedCommit === t.reviewedCommit}

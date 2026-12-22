@@ -10,7 +10,7 @@
 import crypto from 'node:crypto';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { CodexAppServer, type CodexLaunch, type CodexRequestId } from './codexAppServer';
-import { staleCodexOverrides } from './codexStaleConfig';
+import { staleCodexOverrides, staleCodexServerNames } from './codexStaleConfig';
 import {
   CODEX_PLAN_NOTE,
   codexApprovalCard,
@@ -625,8 +625,12 @@ export class CodexSession {
     return this.turn === turn && !turn.finished && this.host.isTurnCurrent(this.cfg.sessionId, turn.input.turnNo);
   }
 
+  /** `-c` switches for stale MCP servers / notify hooks in the user's config (see codexStaleConfig.ts). */
+  private staleOverrides: string[] = [];
+
   private async boot(): Promise<void> {
     if (this.rpc) return;
+    this.staleOverrides = staleCodexOverrides(this.cfg.env);
     if (this.booting) return this.booting;
     let grant: { env: Record<string, string>; release: () => void } | null = null;
     try {
@@ -641,7 +645,7 @@ export class CodexSession {
       env: grant ? { ...this.cfg.env, ...grant.env } : this.cfg.env,
       // Threads stay loaded while the process lives (as T3 Code runs it).
       // Plus: MCP servers / notify hooks in ~/.codex/config.toml that point at a deleted Store folder.
-      extraArgs: ['-c', 'thread_unload_delay_secs=0', ...staleCodexOverrides(this.cfg.env)],
+      extraArgs: ['-c', 'thread_unload_delay_secs=0', ...this.staleOverrides],
       label: `codex ${this.cfg.sessionId}`,
       clientVersion: this.cfg.clientVersion,
       spawnFn: this.cfg.spawnFn,
@@ -689,7 +693,10 @@ export class CodexSession {
         ...(s.chudSessionTools ? { default_tools_approval_mode: 'approve', tool_timeout_sec: 7 * 24 * 3600 } : {}),
       };
     }
-    return Object.keys(servers).length ? { mcp_servers: servers } : null;
+    if (Object.keys(servers).length === 0) return null;
+    // A thread's own `mcp_servers` table replaces the `-c` switches, so the stale servers are switched off here too.
+    for (const name of staleCodexServerNames(this.staleOverrides)) servers[name] = { enabled: false };
+    return { mcp_servers: servers };
   }
 
   /** Names of the MCP servers in the user's own Codex config (`config/read`), lower-cased. */

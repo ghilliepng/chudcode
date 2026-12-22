@@ -1,5 +1,5 @@
 import { useOpenThread, type EnvironmentProject } from "./roadmapHost";
-import { phaseOf, transition, type Job } from "../../../shared/roadmap";
+import { phaseOf, resetForNewChat, transition, type Job } from "../../../shared/roadmap";
 import { T, useGT, Var } from "./i18n";
 import {
   AlertTriangleIcon,
@@ -55,24 +55,7 @@ export function collectInboxEntries(
   return entries;
 }
 
-function resetTaskForReopen(job: Job) {
-  delete job.startApproval;
-  delete job.pullRequest;
-  delete job.report;
-  delete job.reviewedCommit;
-  delete job.approvedCommit;
-  delete job.integratedCommit;
-  delete job.linkedThreadId;
-  delete job.reviewThreadId;
-  delete job.startedAt;
-  delete job.finishedAt;
-  delete job.queueReason;
-  delete job.operation;
-  delete job.requestedOperation;
-  delete job.reservedUntil;
-  delete job.reviewBase;
-  transition(job, "ready", "Reopened from Review Inbox");
-}
+const resetTaskForReopen = (job: Job) => resetForNewChat(job, "Reopened from Review Inbox");
 
 function markTaskDone(job: Job) {
   delete job.queueReason;

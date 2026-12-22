@@ -294,7 +294,14 @@ describe('start_session refusals', () => {
     await refuses({ context: 'fork', use_worktree: true }, /use_worktree is rejected/, { cliSessionId: 'abc' });
     await refuses({ context: 'fork' }, /Cannot fork/);
   });
-  test('a Gemini caller (Gemini sessions have no session tools)', () => refuses({}, /only available in Claude and GPT sessions/, { provider: 'antigravity' }));
+  test('a local/Ollama caller has no session tools', () =>
+    refuses({}, /only available in Claude, Gemini \(Antigravity\) and GPT \(Codex\) sessions/, { provider: 'ollama', model: 'qwen' }));
+  test('a fork from a Gemini caller', () =>
+    refuses({ context: 'fork' }, /copies a Claude conversation; from a Gemini session/, {
+      provider: 'antigravity',
+      model: 'gemini-helium',
+      cliSessionId: 'conv',
+    }));
   test('a fork from a GPT caller', () => refuses({ context: 'fork' }, /copies a Claude conversation/, { provider: 'codex', model: 'gpt-6.3-astra', cliSessionId: 'thr' }));
 
   for (const origin of ['peer', 'brief', 'auto'] as const) {
@@ -529,6 +536,26 @@ describe('approval gating', () => {
     assert.equal(by('fable kid').provider, 'codex', "above Opus: ignored, runs on the caller's GPT model");
     assert.equal(t.runner.state.sent.length, 4, 'each got its first message');
     ok(await t.call('list_sessions', {}), 'other tools work for a GPT caller');
+  });
+
+  test('a Gemini caller has the session tools: its sub-sessions run on Gemini by default, Claude up to Opus, GPT too', async () => {
+    const t = setup({
+      caller: { provider: 'antigravity', model: 'gemini-helium', effort: 'xhigh', cliSessionId: 'conv' },
+      deps: { getCodexModels: () => ['gpt-6.3-astra'] },
+    });
+    ok(await t.start({ title: 'helium kid' }));
+    ok(await t.start({ title: 'claude kid', model: 'claude-opus-5-5', effort: 'high' }));
+    ok(await t.start({ title: 'gpt kid', model: 'gpt-6.3-astra', effort: 'max' }));
+    const by = (title: string) => t.started().find((s) => s.title === title)!;
+    assert.deepEqual([by('helium kid').provider, by('helium kid').model, by('helium kid').effort], ['antigravity', 'gemini-helium', 'xhigh']);
+    assert.deepEqual([by('claude kid').provider, by('claude kid').model, by('claude kid').effort], ['claude', 'claude-opus-5-5', 'high']);
+    assert.deepEqual([by('gpt kid').provider, by('gpt kid').model, by('gpt kid').codexEffort], ['codex', 'gpt-6.3-astra', 'max']);
+    const res = await t.start({ title: 'fable kid', model: 'claude-fable-5-2' });
+    ok(res);
+    assert.match(res.text, /above this session's family/);
+    assert.equal(by('fable kid').provider, 'antigravity', "above Opus: ignored, runs on the caller's Gemini model");
+    assert.equal(t.runner.state.sent.length, 4, 'each got its first message');
+    ok(await t.call('list_sessions', {}), 'other tools work for a Gemini caller');
   });
 
   test('moving between Claude and Gemini waits until the session is idle; others need a card', async () => {

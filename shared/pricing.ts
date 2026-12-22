@@ -2,6 +2,26 @@ import type { AppSettings, ModelPriceEntry, ProviderBudgetConfig, ProviderId, To
 
 export const DEFAULT_PRICING: Record<string, ModelPriceEntry> = {
   // Claude 5 & 4 models
+  'claude-opus-5-6': {
+    id: 'claude-opus-5-6',
+    label: 'Claude Opus 5.6',
+    provider: 'claude',
+    inputPerM: 4,
+    outputPerM: 20,
+    cacheReadPerM: 0.2,
+    cacheWritePerM: 5,
+    contextWindow: 1_000_000,
+  },
+  'claude-sonnet-5-6': {
+    id: 'claude-sonnet-5-6',
+    label: 'Claude Sonnet 5.6',
+    provider: 'claude',
+    inputPerM: 2,
+    outputPerM: 10,
+    cacheReadPerM: 0.1,
+    cacheWritePerM: 2.5,
+    contextWindow: 1_000_000,
+  },
   'claude-opus-5-5': {
     id: 'claude-opus-5-5',
     label: 'Claude Opus 5.5',
@@ -141,6 +161,16 @@ export const DEFAULT_PRICING: Record<string, ModelPriceEntry> = {
     outputPerM: 2,
     cacheReadPerM: 0.05,
     cacheWritePerM: 0.5,
+    contextWindow: 1_000_000,
+  },
+  'gemini-helium': {
+    id: 'gemini-helium',
+    label: 'Gemini Helium',
+    provider: 'antigravity',
+    inputPerM: 1.5,
+    outputPerM: 7.5,
+    cacheReadPerM: 0.075,
+    cacheWritePerM: 1.5,
     contextWindow: 1_000_000,
   },
   // GPT through Codex CLI (ChatGPT plan): API-equivalent estimate for every GPT model
@@ -397,6 +427,7 @@ export function resolveModelPrice(
   if (lower.includes('sonnet')) return pricing['sonnet'] || DEFAULT_PRICING['sonnet'];
   if (lower.includes('neon')) return pricing['gemini-4-neon'] || DEFAULT_PRICING['gemini-4-neon'];
   if (lower.includes('carbon')) return pricing['gemini-4-carbon'] || DEFAULT_PRICING['gemini-4-carbon'];
+  if (lower.includes('helium')) return pricing['gemini-helium'] || DEFAULT_PRICING['gemini-helium'];
   if (lower.includes('hydrogen')) return pricing['gemini-4-hydrogen'] || DEFAULT_PRICING['gemini-4-hydrogen'];
   if (lower.includes('flash')) return pricing['gemini-2.5-flash'] || DEFAULT_PRICING['gemini-2.5-flash'];
   if (provider === 'antigravity') return DEFAULT_PRICING['gemini-4-neon'];

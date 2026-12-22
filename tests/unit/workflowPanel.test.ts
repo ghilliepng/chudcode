@@ -87,7 +87,7 @@ test('edits scheduled settings without extending the start window', () => {
   assert.equal(autoStartIssue(ready), null);
   const first = withStartDecision(ready, 'first', 100);
   const changed = withTaskSettings(first, { model: 'gemini', effort: 'xhigh' }, 101, 'second');
-  assert.equal(changed.startApproval?.pullRequest, true);
+  assert.equal(changed.startApproval?.pullRequest, undefined);
   assert.equal(changed.verifier, 'astra');
   assert.equal(changed.startApproval?.token, 'second');
   assert.equal(changed.startApproval?.expiresAt, first.startApproval?.expiresAt);

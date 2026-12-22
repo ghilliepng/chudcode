@@ -1,13 +1,24 @@
+import {
+  DEFAULT_LOAD_LIMITS,
+  evaluateLoad,
+  normalizeLoadLimits,
+  type LoadLimits,
+  type LoadWindow,
+  type RunningWork,
+} from "../../../shared/roadmapLoad";
 import { msg } from "./i18n";
 
 export type ResourceProfile = "light" | "medium" | "heavy";
 export type PcAvailabilityMode = "full" | "light-only" | "exclusive";
 export type PcModeOverride = "auto" | PcAvailabilityMode;
 
-export interface ResourceCost {
-  readonly cpu: number;
-  readonly gpu: number;
-  readonly ram: number;
+/** What the dashboard judges admission on: the same figures the scheduler uses. */
+export interface PcLoad {
+  /** Null until the main process has measured for about 30 seconds. */
+  readonly load: LoadWindow | null;
+  readonly limits: LoadLimits;
+  readonly running: readonly RunningWork[];
+  readonly now: number;
 }
 
 export const RESOURCE_PROFILE_ORDER: readonly ResourceProfile[] = ["light", "medium", "heavy"];
@@ -19,7 +30,6 @@ export const RESOURCE_PROFILE_META: Readonly<
       readonly label: string;
       readonly shortLabel: string;
       readonly color: string;
-      readonly cost: ResourceCost;
     }
   >
 > = {
@@ -27,31 +37,18 @@ export const RESOURCE_PROFILE_META: Readonly<
     label: msg("Light (non-intrusive)"),
     shortLabel: msg("Light"),
     color: "#22c55e",
-    cost: { cpu: 1, gpu: 0, ram: 1 },
   },
   medium: {
     label: msg("Medium (compile / test)"),
     shortLabel: msg("Med Load"),
     color: "#f59e0b",
-    cost: { cpu: 2, gpu: 1, ram: 2 },
   },
   heavy: {
     label: msg("Heavy (full build / GPU)"),
     shortLabel: msg("Heavy"),
     color: "#f43f5e",
-    cost: { cpu: 4, gpu: 3, ram: 4 },
   },
 };
-
-export const PC_CAPACITY_PRESETS: readonly {
-  readonly id: string;
-  readonly label: string;
-  readonly capacity: ResourceCost;
-}[] = [
-  { id: "laptop", label: msg("Laptop"), capacity: { cpu: 4, gpu: 2, ram: 4 } },
-  { id: "workstation", label: msg("Workstation"), capacity: { cpu: 6, gpu: 4, ram: 6 } },
-  { id: "high-end", label: msg("High-End PC"), capacity: { cpu: 10, gpu: 6, ram: 10 } },
-];
 
 export const PC_MODE_LABELS: Readonly<Record<PcAvailabilityMode, string>> = {
   full: msg("Full Autonomy"),
@@ -87,7 +84,8 @@ export interface PcScheduleBlock {
 }
 
 export interface PcResourceSettings {
-  readonly capacity: ResourceCost;
+  /** Highest CPU, GPU and RAM use (percent) tasks may be planned up to. */
+  readonly limits: LoadLimits;
   readonly override: PcModeOverride;
   readonly blocks: readonly PcScheduleBlock[];
 }
@@ -96,7 +94,7 @@ const RESOURCE_SETTINGS_STORAGE_KEY = "chudcode:roadmap-pc-resources:v1";
 
 export function createDefaultPcResourceSettings(): PcResourceSettings {
   return {
-    capacity: { cpu: 6, gpu: 4, ram: 6 },
+    limits: DEFAULT_LOAD_LIMITS,
     override: "auto",
     blocks: [
       {
@@ -196,7 +194,6 @@ export interface ActivePcModeResolution {
   readonly mode: PcAvailabilityMode;
   readonly source: "override" | "schedule" | "default";
   readonly activeBlock: PcScheduleBlock | null;
-  readonly effectiveCapacity: ResourceCost;
 }
 
 export function resolveActivePcMode(
@@ -228,32 +225,7 @@ export function resolveActivePcMode(
     }
   }
 
-  const effectiveCapacity: ResourceCost =
-    mode === "exclusive"
-      ? { cpu: 0, gpu: 0, ram: 0 }
-      : mode === "light-only"
-        ? {
-            cpu: Math.max(1, Math.floor(settings.capacity.cpu * 0.35)),
-            gpu: 0,
-            ram: Math.max(1, Math.floor(settings.capacity.ram * 0.35)),
-          }
-        : settings.capacity;
-
-  return { mode, source, activeBlock, effectiveCapacity };
-}
-
-export function sumResourceUsage(profiles: readonly ResourceProfile[]): ResourceCost {
-  return profiles.reduce<ResourceCost>(
-    (acc, profile) => {
-      const cost = RESOURCE_PROFILE_META[profile].cost;
-      return {
-        cpu: acc.cpu + cost.cpu,
-        gpu: acc.gpu + cost.gpu,
-        ram: acc.ram + cost.ram,
-      };
-    },
-    { cpu: 0, gpu: 0, ram: 0 },
-  );
+  return { mode, source, activeBlock };
 }
 
 export interface TaskAdmissionResult {
@@ -264,10 +236,10 @@ export interface TaskAdmissionResult {
 
 export function evaluateTaskAdmission(input: {
   readonly taskProfile: ResourceProfile;
-  readonly runningUsage: ResourceCost;
+  readonly pcLoad: PcLoad;
   readonly activeMode: ActivePcModeResolution;
 }): TaskAdmissionResult {
-  const { taskProfile, runningUsage, activeMode } = input;
+  const { taskProfile, pcLoad, activeMode } = input;
   if (activeMode.mode === "exclusive") {
     return {
       allowed: false,
@@ -282,23 +254,12 @@ export function evaluateTaskAdmission(input: {
       shortReason: msg("Light only"),
     };
   }
-  const cost = RESOURCE_PROFILE_META[taskProfile].cost;
-  const cap = activeMode.effectiveCapacity;
-  const bottlenecks: string[] = [];
-  if (runningUsage.cpu + cost.cpu > cap.cpu) {
-    bottlenecks.push(`CPU (${runningUsage.cpu + cost.cpu}/${cap.cpu})`);
-  }
-  if (cost.gpu > 0 && runningUsage.gpu + cost.gpu > cap.gpu) {
-    bottlenecks.push(`GPU (${runningUsage.gpu + cost.gpu}/${cap.gpu})`);
-  }
-  if (runningUsage.ram + cost.ram > cap.ram) {
-    bottlenecks.push(`RAM (${runningUsage.ram + cost.ram}/${cap.ram})`);
-  }
-  if (bottlenecks.length > 0) {
+  const hold = evaluateLoad({ ...pcLoad, profile: taskProfile });
+  if (hold) {
     return {
       allowed: false,
-      reason: `Exceeds live PC budget: ${bottlenecks.join(", ")}.`,
-      shortReason: msg("Over budget"),
+      reason: hold.detail,
+      shortReason: hold.resource === "measuring" ? msg("Measuring") : msg("Over budget"),
     };
   }
   return { allowed: true, reason: null, shortReason: null };
@@ -311,21 +272,6 @@ export function readPcResourceSettings(): PcResourceSettings {
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== "object" || parsed === null) return createDefaultPcResourceSettings();
     const obj = parsed as Partial<PcResourceSettings>;
-    const cap = obj.capacity;
-    const capacity: ResourceCost = {
-      cpu:
-        typeof cap?.cpu === "number" && Number.isFinite(cap.cpu)
-          ? Math.max(2, Math.min(16, Math.round(cap.cpu)))
-          : 6,
-      gpu:
-        typeof cap?.gpu === "number" && Number.isFinite(cap.gpu)
-          ? Math.max(1, Math.min(12, Math.round(cap.gpu)))
-          : 4,
-      ram:
-        typeof cap?.ram === "number" && Number.isFinite(cap.ram)
-          ? Math.max(2, Math.min(16, Math.round(cap.ram)))
-          : 6,
-    };
     const override: PcModeOverride =
       obj.override === "auto" ||
       obj.override === "full" ||
@@ -362,7 +308,7 @@ export function readPcResourceSettings(): PcResourceSettings {
         });
       }
     }
-    return { capacity, override, blocks };
+    return { limits: normalizeLoadLimits(obj.limits), override, blocks };
   } catch {
     return createDefaultPcResourceSettings();
   }

@@ -4,11 +4,13 @@
  * IPC calls, and every request is checked by `validateRoadmapWrite` before the main process acts.
  */
 
+import { LOAD_LIMIT_RANGE, isLoadLimits, type LoadLimits, type LoadWindow } from './roadmapLoad';
+
 /** The fork's `roadmapStarts`: which tasks to (re)register for auto-start plus the host settings snapshot. */
 export interface RoadmapStartsSettings {
   readonly ids: readonly string[];
-  /** CPU, GPU, RAM capacity in profile units. */
-  readonly capacity: readonly [number, number, number];
+  /** Highest CPU, GPU and RAM use (percent) the scheduler may plan for. */
+  readonly limits: LoadLimits;
   readonly windows: readonly {
     readonly days: readonly number[];
     readonly start: string;
@@ -37,9 +39,10 @@ export interface RoadmapWriteRequest {
 
 export type RoadmapWriteResult = { readonly ok: true } | { readonly ok: false; readonly error: string };
 
-/** Direct "Kick off": a worker session in a fresh worktree, its prompt left in the composer. */
+/** Direct "Kick off": a chat of its own in a fresh worktree, its prompt left in the composer. */
 export interface RoadmapKickoffRequest {
   readonly projectId: string;
+  readonly taskId: string;
   readonly title: string;
   readonly provider: 'claude' | 'codex' | 'antigravity';
   readonly model: string;
@@ -48,6 +51,21 @@ export interface RoadmapKickoffRequest {
 
 export type RoadmapKickoffResult =
   | { readonly ok: true; readonly sessionId: string }
+  | { readonly ok: false; readonly error: string };
+
+/** "Start now": start one task at once, past the queue's limits. */
+export interface RoadmapStartNowRequest {
+  readonly projectId: string;
+  readonly taskId: string;
+  /** The user has seen the `confirm` answer and wants it started anyway. */
+  readonly confirmed: boolean;
+  readonly settings: Omit<RoadmapStartsSettings, 'ids'>;
+}
+
+export type RoadmapStartNowResult =
+  | { readonly ok: true; readonly sessionId: string }
+  /** Unfinished dependencies and clashes with running tasks, one sentence each. */
+  | { readonly ok: false; readonly confirm: readonly string[] }
   | { readonly ok: false; readonly error: string };
 
 /** Live host status for the dashboard (scheduler state and the last PC sample). */
@@ -65,6 +83,8 @@ export interface RoadmapHostStatus {
     readonly processes: readonly string[];
     readonly at: string;
   } | null;
+  /** The last minutes of PC load; null while still measuring. */
+  readonly load: LoadWindow | null;
 }
 
 const MAX_ROADMAP_BYTES = 8 * 1024 * 1024;
@@ -98,9 +118,9 @@ function validateStarts(raw: unknown): RoadmapStartsSettings | string {
   if (!Array.isArray(ids) || ids.length > 500 || !ids.every((id) => typeof id === 'string' && ID_RE.test(id))) {
     return 'roadmapStarts.ids must be task ids';
   }
-  const cap = raw.capacity;
-  if (!Array.isArray(cap) || cap.length !== 3 || !cap.every((n) => finiteIn(n, 0, 1000))) {
-    return 'roadmapStarts.capacity must be three numbers';
+  const limits = raw.limits;
+  if (!isLoadLimits(limits)) {
+    return `roadmapStarts.limits must be cpu, gpu and ram percentages from ${LOAD_LIMIT_RANGE.min} to ${LOAD_LIMIT_RANGE.max}`;
   }
   const windows = raw.windows;
   if (!Array.isArray(windows) || windows.length > 64) return 'roadmapStarts.windows must be a list';
@@ -126,7 +146,7 @@ function validateStarts(raw: unknown): RoadmapStartsSettings | string {
   if (!quota) return 'roadmapStarts.quota must map model keys to numbers';
   const out: {
     ids: string[];
-    capacity: [number, number, number];
+    limits: LoadLimits;
     windows: RoadmapStartsSettings['windows'][number][];
     quota: Record<string, number>;
     paceOnly?: boolean;
@@ -135,7 +155,7 @@ function validateStarts(raw: unknown): RoadmapStartsSettings | string {
     paused?: boolean;
   } = {
     ids: [...(ids as string[])],
-    capacity: [cap[0] as number, cap[1] as number, cap[2] as number],
+    limits: { cpu: limits.cpu, gpu: limits.gpu, ram: limits.ram },
     windows: outWindows,
     quota,
   };
@@ -190,9 +210,27 @@ export function validateRoadmapWrite(raw: unknown): RoadmapWriteRequest | string
 export function validateRoadmapKickoff(raw: unknown): RoadmapKickoffRequest | string {
   if (!isRecord(raw)) return 'Invalid request';
   if (typeof raw.projectId !== 'string' || !raw.projectId || raw.projectId.length > 200) return 'Invalid project';
+  if (typeof raw.taskId !== 'string' || !ID_RE.test(raw.taskId)) return 'Invalid task';
   if (typeof raw.title !== 'string' || !raw.title.trim() || raw.title.length > 200) return 'Invalid title';
   if (raw.provider !== 'claude' && raw.provider !== 'codex' && raw.provider !== 'antigravity') return 'Invalid provider';
   if (typeof raw.model !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/.test(raw.model)) return 'Invalid model';
   if (typeof raw.effort !== 'string' || !/^(low|medium|high|xhigh|max)$/.test(raw.effort)) return 'Invalid effort';
-  return { projectId: raw.projectId, title: raw.title.trim(), provider: raw.provider, model: raw.model, effort: raw.effort };
+  return {
+    projectId: raw.projectId,
+    taskId: raw.taskId,
+    title: raw.title.trim(),
+    provider: raw.provider,
+    model: raw.model,
+    effort: raw.effort,
+  };
+}
+
+export function validateRoadmapStartNow(raw: unknown): RoadmapStartNowRequest | string {
+  if (!isRecord(raw)) return 'Invalid request';
+  if (typeof raw.projectId !== 'string' || !raw.projectId || raw.projectId.length > 200) return 'Invalid project';
+  if (typeof raw.taskId !== 'string' || !ID_RE.test(raw.taskId)) return 'Invalid task';
+  if (typeof raw.confirmed !== 'boolean') return 'confirmed must be a boolean';
+  const settings = validateStarts(isRecord(raw.settings) ? { ...raw.settings, ids: [raw.taskId] } : null);
+  if (typeof settings === 'string') return settings;
+  return { projectId: raw.projectId, taskId: raw.taskId, confirmed: raw.confirmed, settings };
 }

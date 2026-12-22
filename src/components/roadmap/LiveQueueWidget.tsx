@@ -1,5 +1,6 @@
 import { useOpenThread, type EnvironmentProject } from "./roadmapHost";
 import { NO_VERIFIER, holdReason, phaseOf } from "../../../shared/roadmap";
+import { ramPercent } from "../../../shared/roadmapLoad";
 import { T, useGT, useMessages, Var } from "./i18n";
 import {
   ArrowDownToLineIcon,
@@ -55,6 +56,7 @@ import {
   normalizeEffortForModel,
   orderQueueEntries,
   reorderQueueList,
+  startNowIssue,
   type ProjectRoadmapDocument,
   type RoadmapMilestone,
   type RoadmapModelKey,
@@ -71,7 +73,7 @@ import {
   type ActivePcModeResolution,
   type PcModeOverride,
   type PcResourceSettings,
-  type ResourceCost,
+  type PcLoad,
 } from "./roadmapResources.logic";
 import type { RunSettings } from "./TaskActions";
 
@@ -117,6 +119,7 @@ function CompactQueueRow({
   onUpdateSettings,
   onHoldToStaged,
   onRemoveFromQueue,
+  onStartNow,
   onSelectTask,
 }: {
   readonly entry: QueueTaskEntry;
@@ -138,6 +141,7 @@ function CompactQueueRow({
   readonly onUpdateSettings: (patch: RunSettings) => Promise<boolean>;
   readonly onHoldToStaged: () => void;
   readonly onRemoveFromQueue: () => void;
+  readonly onStartNow: () => void;
   readonly onSelectTask: () => void;
 }) {
   const gt = useGT();
@@ -278,6 +282,16 @@ function CompactQueueRow({
           <Button
             size="icon-micro"
             variant="ghost"
+            disabled={pending || !!startNowIssue(task)}
+            onClick={onStartNow}
+            aria-label={gt`Start ${{ title: task.title }} now`}
+            title={startNowIssue(task) ?? gt`Start now, even if the queue is paused or full`}
+          >
+            <PlayIcon className="size-3" />
+          </Button>
+          <Button
+            size="icon-micro"
+            variant="ghost"
             disabled={pending || index === 0}
             onClick={() => onMoveTo(index - 1)}
             aria-label={gt`Move ${{ title: task.title }} up`}
@@ -394,6 +408,7 @@ function ExpandedQueueCard({
   onQueueNow,
   onTriage,
   onKickOff,
+  onStartNow,
   onAskPm,
   onSelectTask,
 }: {
@@ -420,6 +435,7 @@ function ExpandedQueueCard({
   readonly onQueueNow?: () => void;
   readonly onTriage?: (decision: TriageDecision) => void;
   readonly onKickOff: () => void;
+  readonly onStartNow: () => void;
   readonly onAskPm: () => void;
   readonly onSelectTask: () => void;
 }) {
@@ -829,6 +845,16 @@ function ExpandedQueueCard({
           >
             <MessageSquarePlusIcon className="size-3.5" />
           </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={pending || anyChanged || !!startNowIssue(task)}
+            title={startNowIssue(task) ?? gt`Start it at once, even if the queue is paused or full`}
+            onClick={onStartNow}
+          >
+            <PlayIcon className="size-3" />
+            <T>Start now</T>
+          </Button>
           {kind === "active" ? (
             <>
               {onHoldToStaged ? (
@@ -1027,7 +1053,7 @@ export function LiveQueueWidget({
   queuePrefs,
   pcSettings,
   activePcMode,
-  runningUsage,
+  pcLoad,
   paceDeltaMap,
   hasLivePace,
   availableModels,
@@ -1047,6 +1073,7 @@ export function LiveQueueWidget({
   onSendStagedTasks,
   onTriageTask,
   onKickOffTask,
+  onStartNow,
   onAskPm,
   onSelectTask,
 }: {
@@ -1065,7 +1092,7 @@ export function LiveQueueWidget({
   readonly queuePrefs: RoadmapQueuePreferences;
   readonly pcSettings: PcResourceSettings;
   readonly activePcMode: ActivePcModeResolution;
-  readonly runningUsage: ResourceCost;
+  readonly pcLoad: PcLoad;
   readonly paceDeltaMap: Readonly<Record<string, number>>;
   readonly hasLivePace: boolean;
   readonly availableModels?: readonly RoadmapModelKey[];
@@ -1094,6 +1121,7 @@ export function LiveQueueWidget({
     task: RoadmapTask,
     decision: TriageDecision,
   ) => Promise<boolean>;
+  readonly onStartNow: (project: EnvironmentProject, task: RoadmapTask) => void;
   readonly onKickOffTask: (
     project: EnvironmentProject,
     milestone: RoadmapMilestone,
@@ -1148,7 +1176,7 @@ export function LiveQueueWidget({
     if (depOrConflict) return depOrConflict;
     const admission = evaluateTaskAdmission({
       taskProfile: entry.task.resourceProfile,
-      runningUsage,
+      pcLoad,
       activeMode: activePcMode,
     });
     if (!admission.allowed && admission.reason) return admission.reason;
@@ -1367,6 +1395,7 @@ export function LiveQueueWidget({
                   onUpdateSettings={(patch) => onUpdateSettings(entry.project, entry.task, patch)}
                   onHoldToStaged={() => void onHoldQueuedTask(entry.project, entry.task)}
                   onRemoveFromQueue={() => void onRemoveQueuedTask(entry.project, entry.task)}
+                  onStartNow={() => onStartNow(entry.project, entry.task)}
                   onSelectTask={() => onSelectTask(entry.project, entry.task)}
                 />
               ))}
@@ -1658,8 +1687,8 @@ export function LiveQueueWidget({
               </Toggle>
             </ToggleGroup>
             <span className="hidden text-3xs text-muted-foreground tabular-nums xl:inline">
-              {m(PC_MODE_LABELS[activePcMode.mode])} · {runningUsage.cpu}/
-              {activePcMode.effectiveCapacity.cpu} CPU
+              {m(PC_MODE_LABELS[activePcMode.mode])}
+              {pcLoad.load ? ` · CPU ${Math.round(pcLoad.load.cpuPct)}% · RAM ${ramPercent(pcLoad.load)}%` : ""}
             </span>
           </div>
         </div>
@@ -1767,6 +1796,7 @@ export function LiveQueueWidget({
                 onHoldToStaged={() => void onHoldQueuedTask(entry.project, entry.task)}
                 onRemoveFromQueue={() => void onRemoveQueuedTask(entry.project, entry.task)}
                 onKickOff={() => void onKickOffTask(entry.project, entry.milestone, entry.task)}
+                onStartNow={() => onStartNow(entry.project, entry.task)}
                 onAskPm={() => onAskPm(entry.project, entry.task)}
                 onSelectTask={() => onSelectTask(entry.project, entry.task)}
               />
@@ -1853,6 +1883,7 @@ export function LiveQueueWidget({
                 onQueueNow={() => void onSendStagedTasks([entry])}
                 onTriage={(decision) => void onTriageTask(entry.project, entry.task, decision)}
                 onKickOff={() => void onKickOffTask(entry.project, entry.milestone, entry.task)}
+                onStartNow={() => onStartNow(entry.project, entry.task)}
                 onAskPm={() => onAskPm(entry.project, entry.task)}
                 onSelectTask={() => onSelectTask(entry.project, entry.task)}
               />
@@ -1910,6 +1941,16 @@ export function LiveQueueWidget({
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={saving || launching || !!issue}
+                      title={gt`Start it at once, even if the queue is paused or full`}
+                      onClick={() => onStartNow(project, task)}
+                    >
+                      <PlayIcon className="size-3" />
+                      <T>Start now</T>
+                    </Button>
                     <Button
                       size="xs"
                       variant="ghost"

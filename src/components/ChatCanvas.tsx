@@ -56,6 +56,7 @@ import type {
   TurnFileDiff,
 } from '../../shared/types';
 import { formatTokens, formatUsd } from '../../shared/pricing';
+import { composerEffortLevels, effortFor } from '../../shared/effort';
 import {
   formatTurnTimestamp,
   formatTurnTimestampFull,
@@ -278,10 +279,13 @@ interface Props {
 }
 
 const MODEL_OPTIONS: { provider: ProviderId; model: string; label: string; group: string }[] = [
-  { provider: 'claude', model: 'claude-opus-5-5', label: 'Opus 5.5', group: 'Claude' },
-  { provider: 'claude', model: 'claude-sonnet-5-5', label: 'Sonnet 5.5', group: 'Claude' },
+  { provider: 'claude', model: 'claude-opus-5-6', label: 'Opus 5.6', group: 'Claude' },
+  { provider: 'claude', model: 'claude-sonnet-5-6', label: 'Sonnet 5.6', group: 'Claude' },
   { provider: 'claude', model: 'claude-fable-5-2', label: 'Fable 5.2', group: 'Claude' },
   { provider: 'claude', model: 'claude-haiku-5-5', label: 'Haiku 5.5', group: 'Claude' },
+  // Older models, still selectable.
+  { provider: 'claude', model: 'claude-opus-5-5', label: 'Opus 5.5', group: 'Claude' },
+  { provider: 'claude', model: 'claude-sonnet-5-5', label: 'Sonnet 5.5', group: 'Claude' },
   { provider: 'antigravity', model: 'gemini-4-neon', label: 'Gemini 4 Neon', group: 'Gemini' },
   { provider: 'antigravity', model: 'gemini-4-carbon', label: 'Gemini 4 Carbon', group: 'Gemini' },
   { provider: 'antigravity', model: 'gemini-4-argon', label: 'Gemini 4 Argon', group: 'Gemini' },
@@ -302,15 +306,11 @@ function mergeModelCatalog(catalog: ModelCatalog): typeof MODEL_OPTIONS {
 /** Latest merged list, for the module-level name formatter (set while rendering, like codexModelNames). */
 let liveModelOptions: typeof MODEL_OPTIONS | null = null;
 
-const EFFORT_OPTIONS: { value: EffortLevel; label: string }[] = [
+const EFFORT_OPTIONS_ALL: { value: EffortLevel; label: string }[] = [
   { value: 'low', label: 'Low' },
   { value: 'medium', label: 'Medium' },
   { value: 'high', label: 'High' },
   { value: 'xhigh', label: 'Extra High' },
-];
-
-const EFFORT_OPTIONS_ALL: { value: EffortLevel; label: string }[] = [
-  ...EFFORT_OPTIONS,
   { value: 'max', label: 'Max' },
 ];
 
@@ -333,8 +333,9 @@ function formatModelDisplayName(provider: ProviderId, model: string): string {
   const lower = raw.toLowerCase();
   if (provider === 'codex') return raw ? codexModelNames.get(raw) || raw : CODEX_FALLBACK_LABEL;
   if (provider === 'claude') {
-    if (lower === 'opus' || lower === 'claude-opus-5-5') return 'Opus 5.5';
-    if (lower === 'sonnet' || lower === 'claude-sonnet-5-5') return 'Sonnet 5.5';
+    // A bare alias runs whatever the installed CLI calls latest, so it gets no version number.
+    if (lower === 'opus') return 'Opus';
+    if (lower === 'sonnet') return 'Sonnet';
     if (lower === 'fable' || lower === 'claude-fable-5-2') return 'Fable 5.2';
     if (lower === 'haiku' || lower === 'claude-haiku-5-5') return 'Haiku 5.5';
     const ver = /^claude-(opus|sonnet|fable|haiku)-(\d+)-(\d+)/i.exec(raw);
@@ -342,7 +343,7 @@ function formatModelDisplayName(provider: ProviderId, model: string): string {
       const fam = ver[1].charAt(0).toUpperCase() + ver[1].slice(1).toLowerCase();
       return `${fam} ${ver[2]}.${ver[3]}`;
     }
-    return raw || 'Opus 5.5';
+    return raw || 'Opus 5.6';
   }
   if (provider === 'antigravity' || provider === 'gemini') {
     const opt = (liveModelOptions ?? MODEL_OPTIONS).find((o) => o.provider === provider && o.model === raw);
@@ -2410,8 +2411,10 @@ const ChatCanvasInner: React.FC<Props> = ({
     activeProvider === 'antigravity' && rawActiveModel && !/^gemini/i.test(rawActiveModel)
       ? 'gemini-4-neon'
       : rawActiveModel;
-  const activeEffort: EffortLevel = session ? session.effort : draftEffort;
-  const effortOptionsShown = EFFORT_OPTIONS;
+  // A new chat keeps the picked level in draftEffort even while the model on screen can't take it.
+  const activeEffort = effortFor(activeProvider, activeModel, session ? session.effort : draftEffort);
+  const effortLevels = composerEffortLevels(activeProvider, activeModel);
+  const effortOptionsShown = EFFORT_OPTIONS_ALL.filter((o) => effortLevels.includes(o.value));
   // GPT: the model's own effort ids (verbatim, incl. "ultra" / "persistent") and its Fast tier. A new
   // chat starts with the last ones picked (Settings keeps them; the session gets them when created).
   const activeCodexModel =

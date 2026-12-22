@@ -134,7 +134,7 @@ const E2E_MAX_REQUEST_BYTES = 32 * 1024 * 1024;
 const REMOTE_PROVIDERS = new Set(['claude', 'antigravity', 'gemini', 'ollama']);
 const REMOTE_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
 const REMOTE_PERMISSION_MODES = new Set(['auto', 'acceptEdits', 'manual', 'plan']);
-// Model ids like "claude-opus-5-5[1m]", "qwen3:27b-q6_K", "hf.co/org/model:Q6". Never starts with "-"
+// Model ids like "claude-opus-5-6[1m]", "qwen3:27b-q6_K", "hf.co/org/model:Q6". Never starts with "-"
 // (would be parsed as a CLI flag) and never contains whitespace.
 const REMOTE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@+\-[\]]{0,159}$/;
 
@@ -1169,7 +1169,7 @@ export class RemoteControlService {
           theme: themeColors,
           defaults: {
             provider: snap.settings.lastUsedProvider || 'claude',
-            model: snap.settings.lastUsedModel || 'claude-opus-5-5',
+            model: snap.settings.lastUsedModel || 'claude-opus-5-6',
             effort: snap.settings.lastUsedEffort || 'high',
             permissionMode: snap.settings.lastUsedPermissionMode || 'auto',
           },
@@ -1335,7 +1335,7 @@ export class RemoteControlService {
           parentId: typeof body.parentId === 'string' ? body.parentId.slice(0, 128) : undefined,
           title: cleanTitle(body.title),
           provider: pickEnum<Session['provider']>(body.provider, REMOTE_PROVIDERS) || 'claude',
-          model: pickModel(body.model) || 'claude-opus-5-5',
+          model: pickModel(body.model) || 'claude-opus-5-6',
           effort: pickEnum<Session['effort']>(body.effort, REMOTE_EFFORTS) || 'high',
           permissionMode:
             pickEnum<Session['permissionMode']>(body.permissionMode, REMOTE_PERMISSION_MODES) || 'auto',
@@ -1984,7 +1984,8 @@ export class RemoteControlService {
       event.type === 'browser-open' ||
       event.type === 'browser-activity' ||
       event.type === 'remote-status-changed' ||
-      event.type === 'idle-compact-status'
+      event.type === 'idle-compact-status' ||
+      event.type === 'interrupted-chats'
     ) {
       return;
     }

@@ -1,5 +1,5 @@
 import { useOpenThread, type EnvironmentProject } from "./roadmapHost";
-import { openDecisions, phaseOf } from "../../../shared/roadmap";
+import { openDecisions, phaseOf, startable } from "../../../shared/roadmap";
 import { T, useGT, useMessages, Var } from "./i18n";
 import {
   AlertTriangleIcon,
@@ -14,6 +14,8 @@ import {
   CompassIcon,
   GitBranchIcon,
   NotebookPenIcon,
+  PlayIcon,
+  RotateCcwIcon,
   XIcon,
   ZapIcon,
 } from "lucide-react";
@@ -29,6 +31,7 @@ import {
   formatPriority,
   isModelAbovePaceTarget,
   scheduled,
+  startNowIssue,
   type ProjectRoadmapDocument,
   type RoadmapMilestone,
   type RoadmapModelKey,
@@ -137,6 +140,9 @@ function MapTaskNode({
   onSelect,
   onToggleCheck,
   onDecideStart,
+  activity,
+  onStartNow,
+  onQueueAgain,
 }: {
   readonly item: MapTaskItem;
   readonly project: EnvironmentProject;
@@ -158,6 +164,10 @@ function MapTaskNode({
   readonly onSelect: () => void;
   readonly onToggleCheck: () => void;
   readonly onDecideStart: (approve: boolean) => void;
+  /** What the task's own chat is doing ("missing" without one). */
+  readonly activity: string;
+  readonly onStartNow: () => void;
+  readonly onQueueAgain: () => void;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -170,6 +180,25 @@ function MapTaskNode({
   const pendingDecisions = openDecisions(task);
   const editable = task.status === "todo" && !live;
   const issue = autoStartIssue(task);
+  const startKind = startable(task, activity);
+  const startIssue = startNowIssue(task);
+  // Its chat stopped without the task moving on: it may be finished, so offer the chat, not a new start.
+  const maybeFinished = phase === "running" && activity === "completed";
+  const startNowButton = (
+    <Button
+      size="xs"
+      variant="outline"
+      disabled={saving || launching || !!startIssue}
+      title={
+        startIssue ?? gt`Start it at once in its own chat, even if the queue is paused or full`
+      }
+      onClick={onStartNow}
+      className="h-6 px-2"
+    >
+      <PlayIcon className="size-3" />
+      <T>Start now</T>
+    </Button>
+  );
   const modelSpec = ROADMAP_MODELS[task.model];
   const abovePace = isModelAbovePaceTarget(task.model, paceDeltaMap, hasLivePace);
   const modelDelta = Math.round(paceDeltaMap[task.model] ?? 0);
@@ -391,7 +420,7 @@ function MapTaskNode({
       ) : null}
 
       {/* Bottom Row: Model + Quota + Load + Direct 1-Click Action */}
-      <div className="flex items-center justify-between gap-1.5 pt-0.5">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
         <div
           className="flex min-w-0 items-center gap-1.5 text-4xs text-muted-foreground tabular-nums"
           title={
@@ -427,7 +456,7 @@ function MapTaskNode({
           />
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="ms-auto flex shrink-0 items-center gap-1">
           {pendingDecisions.length > 0 ? (
             <Button size="xs" variant="secondary" onClick={onSelect} className="h-6 px-2">
               <CompassIcon className="size-3 text-warning" />
@@ -438,35 +467,66 @@ function MapTaskNode({
               <ArrowUpRightIcon className="size-3" />
               <T>Open</T>
             </Button>
-          ) : editable ? (
-            autoQueued ? (
+          ) : startKind === "again" ? (
+            <>
               <Button
                 size="xs"
                 variant="ghost"
-                disabled={saving}
-                onClick={() => onDecideStart(false)}
+                disabled={saving || launching || !!startIssue}
+                onClick={onQueueAgain}
                 className="h-6 px-1.5"
-                title={gt`Remove from queue`}
-              >
-                <XIcon className="size-3" />
-              </Button>
-            ) : (
-              <Button
-                size="xs"
-                variant="outline"
-                disabled={saving || launching || !!issue}
+                aria-label={gt`Queue ${{ title: task.title }} again`}
                 title={
-                  issue ??
-                  (paceOnly && hasLivePace && !abovePace
-                    ? gt`Queue now. It starts once ${{ model: modelSpec.plainLabel }} is above its pace target (now ${{ delta: `${modelDelta}%` }})`
-                    : gt`Auto-queue immediately`)
+                  startIssue ??
+                  gt`Queue again with a new chat. The old chat and its branch stay as they are.`
                 }
-                onClick={() => onDecideStart(true)}
-                className="h-6 px-2"
               >
-                <ZapIcon className="size-3" />
-                <T>Queue</T>
+                <RotateCcwIcon className="size-3" />
               </Button>
+              {maybeFinished ? (
+                <Button size="xs" variant="outline" onClick={openLinkedThread} className="h-6 px-2">
+                  <ArrowUpRightIcon className="size-3" />
+                  <T>Open</T>
+                </Button>
+              ) : (
+                startNowButton
+              )}
+            </>
+          ) : editable ? (
+            autoQueued ? (
+              <>
+                {startNowButton}
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={saving}
+                  onClick={() => onDecideStart(false)}
+                  className="h-6 px-1.5"
+                  title={gt`Remove from queue`}
+                >
+                  <XIcon className="size-3" />
+                </Button>
+              </>
+            ) : (
+              <>
+                {startKind ? startNowButton : null}
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={saving || launching || !!issue}
+                  title={
+                    issue ??
+                    (paceOnly && hasLivePace && !abovePace
+                      ? gt`Queue now. It starts once ${{ model: modelSpec.plainLabel }} is above its pace target (now ${{ delta: `${modelDelta}%` }})`
+                      : gt`Auto-queue immediately`)
+                  }
+                  onClick={() => onDecideStart(true)}
+                  className="h-6 px-2"
+                >
+                  <ZapIcon className="size-3" />
+                  <T>Queue</T>
+                </Button>
+              </>
             )
           ) : null}
         </div>
@@ -494,6 +554,9 @@ function ProjectDependencyCanvas({
   onSelectTask,
   onToggleCheck,
   onDecideStart,
+  activityOf,
+  onStartNow,
+  onQueueAgain,
   onQuickQueueLane,
   onAskPmCategory,
   onSyncToPm,
@@ -520,6 +583,9 @@ function ProjectDependencyCanvas({
     task: RoadmapTask,
     approve: boolean,
   ) => void;
+  readonly activityOf: (project: EnvironmentProject, task: RoadmapTask) => string;
+  readonly onStartNow: (project: EnvironmentProject, task: RoadmapTask) => void;
+  readonly onQueueAgain: (project: EnvironmentProject, task: RoadmapTask) => void;
   readonly onQuickQueueLane: (project: EnvironmentProject, tasks: RoadmapTask[]) => void;
   readonly onAskPmCategory: (project: EnvironmentProject, category: string) => void;
   readonly onSyncToPm: (project: EnvironmentProject, doc: ProjectRoadmapDocument) => void;
@@ -993,6 +1059,9 @@ function ProjectDependencyCanvas({
                                     onDecideStart={(approve) =>
                                       onDecideStart(project, task, approve)
                                     }
+                                    activity={activityOf(project, task)}
+                                    onStartNow={() => onStartNow(project, task)}
+                                    onQueueAgain={() => onQueueAgain(project, task)}
                                   />
                                 );
                               })}
@@ -1040,6 +1109,9 @@ function ProjectDependencyCanvas({
                               onSelect={() => onSelectTask(project, task)}
                               onToggleCheck={() => onToggleCheck(checkKey)}
                               onDecideStart={(approve) => onDecideStart(project, task, approve)}
+                              activity={activityOf(project, task)}
+                              onStartNow={() => onStartNow(project, task)}
+                              onQueueAgain={() => onQueueAgain(project, task)}
                             />
                           );
                         })}
@@ -1077,6 +1149,9 @@ export function TaskDependencyMap({
   onSelectTask,
   onToggleCheck,
   onDecideStart,
+  activityOf,
+  onStartNow,
+  onQueueAgain,
   onQuickQueueLane,
   onAskPmCategory,
   onSyncToPm,
@@ -1109,6 +1184,9 @@ export function TaskDependencyMap({
     task: RoadmapTask,
     approve: boolean,
   ) => void;
+  readonly activityOf: (project: EnvironmentProject, task: RoadmapTask) => string;
+  readonly onStartNow: (project: EnvironmentProject, task: RoadmapTask) => void;
+  readonly onQueueAgain: (project: EnvironmentProject, task: RoadmapTask) => void;
   readonly onQuickQueueLane: (project: EnvironmentProject, tasks: RoadmapTask[]) => void;
   readonly onAskPmCategory: (project: EnvironmentProject, category: string) => void;
   readonly onSyncToPm: (project: EnvironmentProject, doc: ProjectRoadmapDocument) => void;
@@ -1200,6 +1278,9 @@ export function TaskDependencyMap({
             onSelectTask={onSelectTask}
             onToggleCheck={onToggleCheck}
             onDecideStart={onDecideStart}
+            activityOf={activityOf}
+            onStartNow={onStartNow}
+            onQueueAgain={onQueueAgain}
             onQuickQueueLane={onQuickQueueLane}
             onAskPmCategory={onAskPmCategory}
             onSyncToPm={onSyncToPm}

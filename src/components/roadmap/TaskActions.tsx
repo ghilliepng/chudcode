@@ -19,6 +19,7 @@ import {
   autoStartIssue,
   effortLevelsForModel,
   scheduled,
+  startNowIssue,
   ROADMAP_MODELS,
   ROADMAP_MODEL_ORDER,
   ROADMAP_EFFORT_LABELS,
@@ -64,6 +65,9 @@ export function TaskActions({
   triage,
   decide,
   kickOff,
+  startKind,
+  startNow,
+  queueAgain,
   ask,
   remove,
 }: {
@@ -77,6 +81,9 @@ export function TaskActions({
   triage?: (decision: TriageDecision) => void;
   decide: (approve: boolean) => void;
   kickOff: () => void;
+  startKind: "new" | "again" | null;
+  startNow: () => void;
+  queueAgain: () => void;
   ask: () => void;
   remove: () => void;
 }) {
@@ -99,6 +106,7 @@ export function TaskActions({
     if (await update({ prompt: draft.text.trim() })) setDraft(null);
   };
   const issue = autoStartIssue(t);
+  const startIssue = startNowIssue(t);
   const spec = ROADMAP_MODELS[t.model];
   const modelPool =
     availableModels && availableModels.length > 0 ? availableModels : ROADMAP_MODEL_ORDER;
@@ -290,6 +298,36 @@ export function TaskActions({
           >
             <MessageSquarePlusIcon className="size-3.5" />
           </Button>
+          {startKind === "again" && (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={pending || changed || !!startIssue}
+              title={
+                startIssue ??
+                gt`Back into the queue with a new chat. The old chat and its branch stay as they are.`
+              }
+              onClick={queueAgain}
+            >
+              <RotateCcwIcon className="size-3" />
+              <T>Queue again</T>
+            </Button>
+          )}
+          {startKind && (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={pending || changed || !!startIssue}
+              title={
+                startIssue ??
+                gt`Start it at once in its own chat, even if the queue is paused or full`
+              }
+              onClick={startNow}
+            >
+              <PlayIcon className="size-3" />
+              <T>Start now</T>
+            </Button>
+          )}
           {editable && (
             <>
               <Button

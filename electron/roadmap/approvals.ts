@@ -18,6 +18,8 @@ interface Ticket {
   scope: string;
   expiresAt: string;
   worker?: string;
+  /** "Start now": the user chose to skip the queue's limits, for the worker and its reviewer. */
+  forced?: true;
   origin?: string;
   delivery?: Delivery;
 }
@@ -83,7 +85,13 @@ export async function consumeTicket(path: string, root: string, t: Job, worker: 
   });
 }
 
-export async function registerStarts(path: string, root: string, contents: string, settings: RoadmapStartsSettings): Promise<void> {
+export async function registerStarts(
+  path: string,
+  root: string,
+  contents: string,
+  settings: RoadmapStartsSettings,
+  forced = false
+): Promise<void> {
   const tasks: Job[] = JSON.parse(contents).milestones.flatMap((m: { tasks: Job[] }) => m.tasks);
   if (new Set(tasks.map((t) => t.id)).size !== tasks.length) throw Error('Duplicate task ID');
   const selected = settings.ids.map((id) => tasks.find((t) => t.id === id));
@@ -116,6 +124,7 @@ export async function registerStarts(path: string, root: string, contents: strin
         id: task.id,
         scope: digest(task),
         expiresAt: a.expiresAt,
+        ...(forced ? { forced: true as const } : {}),
         ...(a.pullRequest && origin ? { origin } : {}),
       };
     }
@@ -134,7 +143,7 @@ export async function registerStarts(path: string, root: string, contents: strin
       tickets,
       config: {
         projects,
-        capacity: [...settings.capacity] as [number, number, number],
+        limits: { ...settings.limits },
         windows: settings.windows.map((w) => ({ ...w, days: [...w.days] })),
         quota: { ...settings.quota },
         ...(settings.paceOnly !== undefined ? { paceOnly: settings.paceOnly } : {}),

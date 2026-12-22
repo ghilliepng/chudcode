@@ -63,6 +63,9 @@ export function TaskInspectorDrawer({
   saving,
   launching,
   activityLabel,
+  startKind,
+  onStartNow,
+  onQueueAgain,
   admissionReason,
   quotaMap,
   availableModels,
@@ -87,6 +90,10 @@ export function TaskInspectorDrawer({
   readonly saving: boolean;
   readonly launching: boolean;
   readonly activityLabel: string;
+  /** Whether it can be started or queued now ("again": its last chat is gone or stopped). */
+  readonly startKind: "new" | "again" | null;
+  readonly onStartNow: () => void;
+  readonly onQueueAgain: () => void;
   readonly admissionReason: string | null;
   readonly quotaMap: Record<string, number>;
   readonly availableModels?: readonly RoadmapModelKey[];
@@ -293,6 +300,9 @@ export function TaskInspectorDrawer({
                 triage={onTriage}
                 decide={onDecideStart}
                 kickOff={onKickOff}
+                startKind={startKind}
+                startNow={onStartNow}
+                queueAgain={onQueueAgain}
                 ask={onAskPm}
                 remove={() => {
                   onRemove();

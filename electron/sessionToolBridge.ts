@@ -1,18 +1,16 @@
 /**
- * Chud Code's session tools (ccd_session / ccd_session_mgmt) for GPT sessions.
+ * Chud Code's session tools (ccd_session / ccd_session_mgmt) for GPT (Codex) and Gemini (Antigravity) sessions.
  *
  * Claude sessions reach SessionMgmtService in-process (SDK MCP over the CLI's control channel).
- * Codex has no such channel for a client's own tools outside its experimental API (and its dynamic
- * tools are not carried over `thread/resume`), so each GPT thread gets two stdio MCP servers through
- * its per-thread `mcp_servers` config: a tiny Node script (BRIDGE_SCRIPT, run with Electron as Node)
- * that forwards every MCP message to this loopback server, which hands it to the same
- * `handleMcpMessage` Claude sessions use.
+ * Codex and Antigravity have no such channel for a client's own tools, so each GPT/Gemini session
+ * gets two stdio MCP servers (`ccd_session` and `ccd_session_mgmt`): a tiny Node script
+ * (BRIDGE_SCRIPT, run with Electron as Node) that forwards every MCP message to this loopback
+ * server, which hands it to the same `handleMcpMessage` Claude sessions use.
  *
- * The caller's identity is bound here, never taken from the request: every Codex app-server process
- * gets a new random token in its environment (never in thread config, which Codex writes to disk);
- * Codex forwards it to the bridge script by name (`env_vars`), the script sends it as a Bearer
- * header, and it maps to that session id until the process exits or the session is closed,
- * deleted, archived or moved off GPT. The server only listens on 127.0.0.1, checks the Host header
+ * The caller's identity is bound here, never taken from the request: every Codex app-server or
+ * Antigravity ACP process gets a new random token, the bridge script sends it as a Bearer header,
+ * and it maps to that session id until the process exits or the session is closed, deleted,
+ * archived or switches provider. The server only listens on 127.0.0.1, checks the Host header
  * (no DNS rebinding) and refuses browsers (Origin).
  */
 import http from 'node:http';
@@ -98,7 +96,7 @@ export class SessionToolBridge {
 
   constructor(
     private readonly host: SessionToolHost,
-    /** May this session use the tools right now (exists, runs on GPT)? Checked on every call. */
+    /** May this session use the tools right now (exists, runs on GPT or Gemini)? Checked on every call. */
     private readonly allowed: (sessionId: string) => boolean
   ) {}
 
