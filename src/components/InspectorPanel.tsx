@@ -662,7 +662,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
     <aside
       aria-label="Workspace status"
       className={`floating-theme-card absolute top-3 right-4 z-30 flex flex-col rounded-[16px] border overflow-hidden select-none max-w-[calc(100%-24px)] max-h-[calc(100%-24px)] ${
-        isWideExpanded ? 'w-[clamp(320px,20vw,448px)]' : 'w-[clamp(272px,17vw,416px)]'
+        isWideExpanded ? 'w-[clamp(296px,17.5vw,396px)]' : 'w-[clamp(242px,15vw,362px)]'
       }`}
     >
       <div
@@ -907,7 +907,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
           <button
             type="button"
             onClick={() => toggleDrawer('git')}
-            className={`flex items-center gap-2 min-w-0 rounded-lg px-2 py-1 -ml-2 transition-colors ${
+            className={`flex items-center gap-1.5 min-w-0 rounded-lg px-1.5 py-1 -ml-1.5 transition-colors ${
               openDrawer === 'git'
                 ? 'bg-white/[0.11] text-white'
                 : 'text-slate-200 hover:bg-white/[0.06] hover:text-white'
@@ -921,7 +921,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
             <GitCommit className="w-4 h-4 text-slate-400 shrink-0" />
             <span className="font-medium text-[13px]">Git</span>
             {gitInfo?.isRepo ? (
-              <span className="flex items-center gap-1.5 font-mono text-[12px] text-slate-300 tabular-nums">
+              <span className="flex items-center gap-1 font-mono text-[12px] text-slate-300 tabular-nums">
                 <span className="inline-flex items-center gap-0.5" style={{ color: aheadCount > 0 ? 'var(--accent-secondary)' : undefined }}>
                   <ArrowUp className="w-3 h-3" />
                   {aheadCount}
@@ -931,7 +931,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                   {behindCount}
                 </span>
                 {changedCount > 0 && (
-                  <span className="ml-0.5 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10.5px] leading-none">
+                  <span className="ml-0.5 px-1 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10.5px] leading-none">
                     {changedCount}
                   </span>
                 )}
@@ -944,7 +944,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
           <button
             type="button"
             onClick={() => toggleDrawer('context')}
-            className={`px-2.5 py-1 rounded-lg border text-[12px] font-medium tabular-nums shrink-0 transition-colors ${
+            className={`px-2 py-1 rounded-lg border text-[12px] font-medium tabular-nums shrink-0 transition-colors ${
               openDrawer === 'context'
                 ? 'bg-white/[0.14] border-white/25 text-white'
                 : displayContext.overThreshold
@@ -1566,10 +1566,10 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                       return (
                         <div
                           key={slot.id}
-                          className="flex items-center gap-3 text-[12.5px] leading-tight"
+                          className="flex items-center gap-2.5 text-[12.5px] leading-tight"
                           title={tooltip}
                         >
-                          <span className="w-[52px] shrink-0 text-slate-300/90 text-[12.5px]">
+                          <span className="w-[50px] shrink-0 text-slate-300/90 text-[12.5px]">
                             {slot.label}
                           </span>
                           <div className="flex-1 h-[6px] rounded-full bg-white/[0.11] overflow-hidden">
@@ -1587,7 +1587,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                               }}
                             />
                           </div>
-                          <span className="w-[36px] shrink-0 text-right font-mono tabular-nums text-[12.5px] font-medium text-slate-100">
+                          <span className="w-[34px] shrink-0 text-right font-mono tabular-nums text-[12.5px] font-medium text-slate-100">
                             {pctRounded !== null ? `${pctRounded}%` : '—'}
                           </span>
                         </div>

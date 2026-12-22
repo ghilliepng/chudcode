@@ -101,49 +101,6 @@ body,
     linear-gradient(180deg, var(--bg-base) 0%, color-mix(in srgb, var(--surface-bg) 80%, #1e1028) 60%, var(--bg-base) 100%);
 }
 
-/* Full-height feathered frosted-glass center column over wallpaper (matches Claude Code Desktop look).
-   Blur is pre-rendered onto a static layer in ChatCanvas (avoiding live 144Hz backdrop-filter readback). */
-.chat-glass-mask {
-  mask-image: linear-gradient(
-    90deg,
-    transparent 0px,
-    rgba(0, 0, 0, 0.32) 20px,
-    rgba(0, 0, 0, 0.78) 48px,
-    black 78px,
-    black calc(100% - 78px),
-    rgba(0, 0, 0, 0.78) calc(100% - 48px),
-    rgba(0, 0, 0, 0.32) calc(100% - 20px),
-    transparent 100%
-  );
-  -webkit-mask-image: linear-gradient(
-    90deg,
-    transparent 0px,
-    rgba(0, 0, 0, 0.32) 20px,
-    rgba(0, 0, 0, 0.78) 48px,
-    black 78px,
-    black calc(100% - 78px),
-    rgba(0, 0, 0, 0.78) calc(100% - 48px),
-    rgba(0, 0, 0, 0.32) calc(100% - 20px),
-    transparent 100%
-  );
-}
-
-.chat-glass-tint {
-  background: linear-gradient(
-    90deg,
-    transparent 0px,
-    rgba(0, 0, 0, calc(var(--glass-darkness) * 0.22)) 18px,
-    rgba(0, 0, 0, calc(var(--glass-darkness) * 0.62)) 42px,
-    rgba(0, 0, 0, calc(var(--glass-darkness) * 0.88)) 66px,
-    rgba(0, 0, 0, var(--glass-darkness)) 88px,
-    rgba(0, 0, 0, var(--glass-darkness)) calc(100% - 88px),
-    rgba(0, 0, 0, calc(var(--glass-darkness) * 0.88)) calc(100% - 66px),
-    rgba(0, 0, 0, calc(var(--glass-darkness) * 0.62)) calc(100% - 42px),
-    rgba(0, 0, 0, calc(var(--glass-darkness) * 0.22)) calc(100% - 18px),
-    transparent 100%
-  );
-}
-
 /* Shared theme-derived surface for floating workspace cards (Status card & Raiden widget).
    Derives background, border and text from the active theme variables without hard-coding colours. */
 .floating-theme-card {
@@ -170,7 +127,7 @@ body,
   background-color: color-mix(in srgb, var(--text-primary) 19%, var(--surface-bg));
 }
 
-/* Conversation text column & composer width (~41–42% of wide desktop viewport, shrinking smoothly on narrow/split panes) */
+/* Conversation reading/message column width (~41–42% of desktop viewport; composer keeps its own 740px constraint) */
 .chat-column-width {
   width: 100%;
   max-width: clamp(600px, 41.5vw, 1100px);
