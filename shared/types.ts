@@ -240,6 +240,12 @@ export interface Session {
   model: string;
   effort: EffortLevel;
   /**
+   * Claude sessions: ultracode is on (the CLI's standing "run a multi-agent workflow for every
+   * substantive task" mode, at any effort level). Per chat: never copied to another chat, a
+   * sub-session, a handoff or the last-used defaults.
+   */
+  ultracode?: boolean;
+  /**
    * GPT (Codex) sessions: the reasoning effort exactly as the model lists it in `model/list`
    * (e.g. "ultra", "persistent"), sent on turn/start as is. Unset: the model's default.
    */
@@ -931,6 +937,8 @@ export interface CreateSessionRequest {
   provider: ProviderId;
   model: string;
   effort?: EffortLevel;
+  /** Claude sessions: start with ultracode on (see Session.ultracode). */
+  ultracode?: boolean;
   /** GPT sessions: the model's own effort id and Fast tier (see Session.codexEffort). */
   codexEffort?: string;
   codexServiceTier?: string;
@@ -942,7 +950,7 @@ export interface CreateSessionRequest {
 export type SessionConfigPatch = Partial<
   Pick<
     Session,
-    'provider' | 'model' | 'effort' | 'permissionMode' | 'collapsed' | 'codexEffort' | 'codexServiceTier' | 'codexFullAccess'
+    'provider' | 'model' | 'effort' | 'ultracode' | 'permissionMode' | 'collapsed' | 'codexEffort' | 'codexServiceTier' | 'codexFullAccess'
   >
 >;
 

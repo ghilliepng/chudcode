@@ -30,7 +30,7 @@ import type {
 } from "./roadmapResources.logic";
 import {
   PORTFOLIO_PM_SCOPE,
-  ROADMAP_EFFORT_LABELS,
+  roadmapEffortLabel,
   ROADMAP_MODELS,
   ROADMAP_MODEL_ORDER,
   buildPmLiveTelemetryHeader,
@@ -360,12 +360,12 @@ export function RoadmapPmPane({
               variant="ghost"
               className="w-auto min-w-0"
             >
-              <SelectValue>{m(ROADMAP_EFFORT_LABELS[selectedPmEffort])}</SelectValue>
+              <SelectValue>{m(roadmapEffortLabel(selectedPmModel, selectedPmEffort))}</SelectValue>
             </SelectTrigger>
             <SelectPopup align="end">
               {effortLevelsForModel(selectedPmModel).map((level) => (
                 <SelectItem key={level} value={level}>
-                  {m(ROADMAP_EFFORT_LABELS[level])}
+                  {m(roadmapEffortLabel(selectedPmModel, level))}
                 </SelectItem>
               ))}
             </SelectPopup>

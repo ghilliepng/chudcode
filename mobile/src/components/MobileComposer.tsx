@@ -316,7 +316,7 @@ export const MobileComposer: React.FC<Props> = React.memo(({
                       : 'bg-white/[0.04] border-white/[0.08] text-slate-400'
                   }`}
                 >
-                  {ef.label}
+                  {ef.value === 'xhigh' && selectedProvider === 'claude' ? 'Extra' : ef.label}
                 </button>
               ))}
             </div>

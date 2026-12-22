@@ -71,7 +71,7 @@ import { computeTurnDiff, snapshotGitNumstat, type GitFileStatEntry } from './gi
 import type { BrowserBridgeService } from './browserBridge';
 import { AntigravitySubagentTailer } from './subagentTailer';
 import { detach, previewJson, truncateDetached } from '../shared/detach';
-import { effortFor } from '../shared/effort';
+import { effortFor, ultracodeFor } from '../shared/effort';
 import { cleanSessionTitle } from '../shared/sessionTitle';
 import { CodexSession, codexMcpKey, type CodexHost, type CodexMcpServer } from './codexRunner';
 import type { CodexService } from './codexService';
@@ -705,12 +705,18 @@ function defaultClaudeProjectsRoot(): string {
   return custom ? path.join(custom, 'projects') : path.join(os.homedir(), '.claude', 'projects');
 }
 
+/** Turns ultracode on or off in a running Claude process, from its next turn (the effort level stays as it is). */
+function ultracodeRequest(on: boolean): Record<string, unknown> {
+  return { subtype: 'apply_flag_settings', settings: { ultracode: on } };
+}
+
 interface LiveClaudeHandle {
   child: ChildProcessWithoutNullStreams;
   /** Model / permission mode / effort the live process currently runs with (switched via control requests). */
   appliedModel: string;
   appliedPermissionMode: string;
   appliedEffort: string;
+  appliedUltracode: boolean;
   /**
    * CLAUDE_CODE_AUTO_COMPACT_WINDOW / DISABLE_AUTO_COMPACT and the app label the process was started
    * with (env: fixed for its life).
@@ -2538,6 +2544,7 @@ export class CliRunner {
     if (req.model) session.model = req.model;
     if (req.effort) session.effort = req.effort;
     session.effort = effortFor(session.provider, session.model, session.effort);
+    if (!ultracodeFor(session.provider, session.model, session.ultracode)) delete session.ultracode;
     if (req.permissionMode) session.permissionMode = req.permissionMode;
 
     const binary = await resolveBinaryCached(
@@ -2737,6 +2744,11 @@ export class CliRunner {
             liveClaude.appliedModel = liveModel;
           }
         }
+        // After the model: the CLI refuses ultracode while it is still on a model without it.
+        const liveUltracode = session.ultracode === true;
+        if (liveUltracode !== liveClaude.appliedUltracode) {
+          if (liveClaude.sendControl(ultracodeRequest(liveUltracode))) liveClaude.appliedUltracode = liveUltracode;
+        }
         const livePerm = claudePermissionModeArg(session.permissionMode);
         if (livePerm !== liveClaude.appliedPermissionMode) {
           if (liveClaude.sendControl({ subtype: 'set_permission_mode', mode: livePerm })) {
@@ -2851,6 +2863,10 @@ ${effectivePrompt}`
       if (session.provider === 'claude') {
         const init = this.claudeInitializeLine();
         if (init) child.stdin.write(init, 'utf8');
+        if (session.ultracode) {
+          const request = ultracodeRequest(true);
+          child.stdin.write(JSON.stringify({ type: 'control_request', request_id: `chud-${crypto.randomUUID()}`, request }) + '\n', 'utf8');
+        }
         child.stdin.write(
           JSON.stringify({
             type: 'user',
@@ -2887,6 +2903,7 @@ ${effectivePrompt}`
         appliedModel: safeCliValue(session.model) || '',
         appliedPermissionMode: claudePermissionModeArg(session.permissionMode),
         appliedEffort: session.effort,
+        appliedUltracode: session.ultracode === true,
         appliedAutoCompact: this.claudeAutoCompactKey(session, session.model),
         cwd: workingCwd,
         addDirs: attachmentDirs,

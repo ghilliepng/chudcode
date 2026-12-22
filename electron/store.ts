@@ -4,7 +4,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { detach } from '../shared/detach';
-import { effortFor } from '../shared/effort';
+import { effortFor, ultracodeFor } from '../shared/effort';
 import { cleanSessionTitle } from '../shared/sessionTitle';
 import {
   computeDescendantRunSummary,
@@ -1286,6 +1286,7 @@ export class LocalStore {
       provider: req.provider,
       model: req.model,
       effort: effortFor(req.provider, req.model, req.effort || 'high'),
+      ...(ultracodeFor(req.provider, req.model, req.ultracode) ? { ultracode: true } : {}),
       ...(req.provider === 'codex' ? codexDefaults(req, this.state.settings) : {}),
       permissionMode: req.permissionMode || 'auto',
       status: 'idle',
@@ -1395,6 +1396,7 @@ export class LocalStore {
     }
     // A switch to Gemini, or to a Claude model without "max", must not carry "max" across.
     if (patch.effort || patch.model || patch.provider) s.effort = effortFor(s.provider, s.model, s.effort);
+    if (!ultracodeFor(s.provider, s.model, s.ultracode)) delete s.ultracode;
     if (patch.model || patch.provider) {
       const price = resolveModelPrice(s.model, s.provider, this.state.settings.pricing);
       s.contextWindowTokens = price.contextWindow;

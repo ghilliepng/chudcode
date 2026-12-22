@@ -25,7 +25,7 @@ import { cn } from "./ui";
 import { ProviderInstanceIcon } from "./ui";
 import { Button } from "./ui";
 import {
-  ROADMAP_EFFORT_LABELS,
+  roadmapEffortLabel,
   ROADMAP_MODELS,
   autoStartIssue,
   formatPriority,
@@ -425,7 +425,7 @@ function MapTaskNode({
           className="flex min-w-0 items-center gap-1.5 text-4xs text-muted-foreground tabular-nums"
           title={
             hasLivePace
-              ? gt`${{ model: modelSpec.plainLabel }} (${{ delta: `${modelDelta >= 0 ? "+" : ""}${modelDelta}%` }}) · ${{ effort: m(ROADMAP_EFFORT_LABELS[task.effort]) }} · ~${{ quota: task.estimatedQuotaPercent }}%`
+              ? gt`${{ model: modelSpec.plainLabel }} (${{ delta: `${modelDelta >= 0 ? "+" : ""}${modelDelta}%` }}) · ${{ effort: m(roadmapEffortLabel(task.model, task.effort)) }} · ~${{ quota: task.estimatedQuotaPercent }}%`
               : modelSpec.plainLabel
           }
         >

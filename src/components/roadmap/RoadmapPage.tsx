@@ -57,7 +57,7 @@ import { PcResourceBudgetPanel } from "./PcResourceBudgetPanel";
 import { PlaytestCapturePanel } from "./PlaytestCapturePanel";
 import { RoadmapBurndown } from "./RoadmapBurndown";
 import {
-  ROADMAP_EFFORT_LABELS,
+  roadmapEffortLabel,
   ROADMAP_MODELS,
   ROADMAP_MODEL_ORDER,
   TASK_SORT_OPTIONS,
@@ -723,7 +723,7 @@ export function RoadmapPage() {
         description:
           ROADMAP_MODELS[savedTask.model].plainLabel +
           " · " +
-          m(ROADMAP_EFFORT_LABELS[savedTask.effort]) +
+          m(roadmapEffortLabel(savedTask.model, savedTask.effort)) +
           " · " +
           formatPriority(savedTask.priority),
       });
@@ -1841,13 +1841,13 @@ export function RoadmapPage() {
                           variant="default"
                         >
                           <SelectValue>
-                            {gt`Effort: ${{ level: m(ROADMAP_EFFORT_LABELS[normalizeEffortForModel(effectiveDraftModel, draftEffort)]) }}`}
+                            {gt`Effort: ${{ level: m(roadmapEffortLabel(effectiveDraftModel, normalizeEffortForModel(effectiveDraftModel, draftEffort))) }}`}
                           </SelectValue>
                         </SelectTrigger>
                         <SelectPopup align="start" alignItemWithTrigger={false}>
                           {effortLevelsForModel(effectiveDraftModel).map((level) => (
                             <SelectItem key={level} value={level}>
-                              {m(ROADMAP_EFFORT_LABELS[level])}
+                              {m(roadmapEffortLabel(effectiveDraftModel, level))}
                             </SelectItem>
                           ))}
                         </SelectPopup>

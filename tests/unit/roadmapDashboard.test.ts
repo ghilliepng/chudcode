@@ -26,9 +26,17 @@ import {
   serializeRoadmapDocument,
   type RoadmapLinkedThreadState,
   type RoadmapTask,
+  roadmapEffortLabel,
 } from '../../src/components/roadmap/roadmapDashboard.logic';
 
 describe("roadmapDashboard.logic", () => {
+  test("xhigh reads Extra on Claude models only", () => {
+    assert.equal(roadmapEffortLabel("claude-opus", "xhigh"), "Extra");
+    assert.equal(roadmapEffortLabel("claude-opus", "high"), "High");
+    assert.equal(roadmapEffortLabel("astra", "xhigh"), "XHigh");
+    assert.equal(roadmapEffortLabel("gemini", "xhigh"), "XHigh");
+  });
+
   test("parses and round-trips ROADMAP.json documents with milestones, goals, and tasks", () => {
     const raw = JSON.stringify({
       version: 1,

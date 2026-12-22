@@ -1366,6 +1366,7 @@ export default function App() {
       provider: ProviderId;
       model: string;
       effort: EffortLevel;
+      ultracode?: boolean;
       permissionMode: PermissionMode;
       attachments?: ChatFileAttachment[];
     }
@@ -1376,6 +1377,7 @@ export default function App() {
       provider: draft.provider,
       model: draft.model,
       effort: draft.effort,
+      ultracode: draft.ultracode,
       permissionMode: draft.permissionMode,
     });
     void handleUpdateSettings({
@@ -1738,7 +1740,7 @@ export default function App() {
 
   const handleUpdateSessionConfigFor = async (
     sessionId: string,
-    patch: Partial<Pick<Session, 'provider' | 'model' | 'effort' | 'permissionMode'>>
+    patch: Partial<Pick<Session, 'provider' | 'model' | 'effort' | 'ultracode' | 'permissionMode'>>
   ) => {
     const updated = await window.commandDeck.updateSessionConfig(sessionId, patch);
     if (updated) {

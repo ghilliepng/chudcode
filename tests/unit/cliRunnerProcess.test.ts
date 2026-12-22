@@ -120,7 +120,9 @@ process.stdin.on('data', (d) => {
   buf = lines.pop();
   for (const line of lines) {
     const ev = JSON.parse(line);
+    if (ev.type === 'control_request' && ['apply_flag_settings', 'set_model'].includes(ev.request.subtype)) fs.appendFileSync(path.join(dir, 'inputs.log'), JSON.stringify(ev.request.settings || ev.request.model) + '\n');
     if (ev.type !== 'user') continue;
+    fs.appendFileSync(path.join(dir, 'inputs.log'), ev.message.content.split('\n')[0] + '\n');
     fs.appendFileSync(path.join(dir, 'prompts.log'), ev.message.content.split('\n')[0] + '\n');
     if (ev.message.content === '/compact') {
       const mode = fs.existsSync(path.join(dir, 'compact-mode')) ? fs.readFileSync(path.join(dir, 'compact-mode'), 'utf8') : 'ok';
@@ -256,6 +258,22 @@ describe('with a fake CLI', () => {
     assert.ok(await waitFor(() => a.finished() > 0, 15000));
     assert.equal(a.starts().length, 1);
     assert.equal(a.s.messages.filter((m) => m.role === 'user').length, 1);
+  });
+
+  test('ultracode is set before the message, switched in the running process, and only when it changes', async () => {
+    const a = app();
+    const inputs = () => fs.readFileSync(path.join(a.dir, 'inputs.log'), 'utf8').trim().split('\n');
+    a.store.updateSessionConfig(a.s.id, { ultracode: true });
+    await a.send('one');
+    await a.send('two');
+    a.store.updateSessionConfig(a.s.id, { ultracode: false });
+    await a.send('three');
+    a.store.updateSessionConfig(a.s.id, { model: 'claude-opus-5-6', ultracode: true });
+    await a.send('four');
+    assert.deepEqual(inputs(), [
+      '{"ultracode":true}', 'one', 'two', '{"ultracode":false}', 'three', '"claude-opus-5-6"', '{"ultracode":true}', 'four',
+    ]);
+    assert.equal(a.starts().length, 1, 'no restart');
   });
 
   test('the CLI lookup (--version) is cached between sends', async () => {

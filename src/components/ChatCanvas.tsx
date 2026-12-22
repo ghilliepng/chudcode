@@ -56,7 +56,7 @@ import type {
   TurnFileDiff,
 } from '../../shared/types';
 import { formatTokens, formatUsd } from '../../shared/pricing';
-import { composerEffortLevels, effortFor } from '../../shared/effort';
+import { claudeSupportsUltracode, composerEffortLevels, effortFor, ultracodeFor } from '../../shared/effort';
 import {
   formatTurnTimestamp,
   formatTurnTimestampFull,
@@ -219,6 +219,7 @@ interface Props {
       provider: ProviderId;
       model: string;
       effort: EffortLevel;
+      ultracode?: boolean;
       permissionMode: PermissionMode;
       attachments?: ChatFileAttachment[];
     }
@@ -226,7 +227,7 @@ interface Props {
   onStopSession: () => void;
   onUpdateConfig: (
     patch: Partial<
-      Pick<Session, 'provider' | 'model' | 'effort' | 'permissionMode' | 'codexEffort' | 'codexServiceTier' | 'codexFullAccess'>
+      Pick<Session, 'provider' | 'model' | 'effort' | 'ultracode' | 'permissionMode' | 'codexEffort' | 'codexServiceTier' | 'codexFullAccess'>
     >
   ) => void;
   onRememberDefaults: (
@@ -321,7 +322,8 @@ const PERMISSION_OPTIONS: { value: PermissionMode; label: string; desc: string }
   { value: 'plan', label: 'Plan', desc: 'Read-only planning, approve plan before editing' },
 ];
 
-function formatEffortLabel(effort: EffortLevel): string {
+function formatEffortLabel(effort: EffortLevel, provider: ProviderId): string {
+  if (effort === 'xhigh' && provider === 'claude') return 'Extra';
   return EFFORT_OPTIONS_ALL.find((e) => e.value === effort)?.label || 'High';
 }
 
@@ -2097,6 +2099,8 @@ const ChatCanvasInner: React.FC<Props> = ({
   const [draftProvider, setDraftProvider] = useState<ProviderId>(defaultDraftConfig.provider);
   const [draftModel, setDraftModel] = useState<string>(defaultDraftConfig.model);
   const [draftEffort, setDraftEffort] = useState<EffortLevel>(defaultDraftConfig.effort);
+  // Ultracode is picked per chat, so a new chat always starts with it off.
+  const [draftUltracode, setDraftUltracode] = useState(false);
   const [draftMode, setDraftMode] = useState<PermissionMode>(defaultDraftConfig.permissionMode);
   const [openMenu, setOpenMenu] = useState<'model' | 'mode' | null>(null);
   // Full access (GPT chats): the one-line confirm shown in the picker, and the chats that already confirmed it.
@@ -2413,6 +2417,8 @@ const ChatCanvasInner: React.FC<Props> = ({
       : rawActiveModel;
   // A new chat keeps the picked level in draftEffort even while the model on screen can't take it.
   const activeEffort = effortFor(activeProvider, activeModel, session ? session.effort : draftEffort);
+  const ultracodeOffered = activeProvider === 'claude' && claudeSupportsUltracode(activeModel);
+  const ultracodeOn = ultracodeFor(activeProvider, activeModel, session ? session.ultracode : draftUltracode);
   const effortLevels = composerEffortLevels(activeProvider, activeModel);
   const effortOptionsShown = EFFORT_OPTIONS_ALL.filter((o) => effortLevels.includes(o.value));
   // GPT: the model's own effort ids (verbatim, incl. "ultra" / "persistent") and its Fast tier. A new
@@ -2452,7 +2458,7 @@ const ChatCanvasInner: React.FC<Props> = ({
   const activeEffortLabel =
     activeProvider === 'codex'
       ? `${codexPersistentOn ? '∞ ' : ''}${codexEffortLabel(activeCodexEffort || '')}${codexFastOn ? ' · Fast' : ''}`
-      : formatEffortLabel(activeEffort);
+      : `${formatEffortLabel(activeEffort, activeProvider)}${ultracodeOn ? ' · Ultracode' : ''}`;
   const activeMode: PermissionMode = session ? session.permissionMode : draftMode;
   // "Full access" is a GPT chat's own setting (not a mode a new chat or the defaults can hold).
   const fullAccessOffered = !!session && activeProvider === 'codex';
@@ -2904,9 +2910,11 @@ const ChatCanvasInner: React.FC<Props> = ({
               provider: draftProvider,
               model: draftModel,
               effort: draftEffort,
+              ultracode: ultracodeOn,
               permissionMode: draftMode,
               attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
             });
+            setDraftUltracode(false);
           }
         } catch (err) {
           setSendingError(err instanceof Error ? err.message : String(err));
@@ -2952,9 +2960,11 @@ const ChatCanvasInner: React.FC<Props> = ({
           provider: draftProvider,
           model: draftModel,
           effort: draftEffort,
+          ultracode: ultracodeOn,
           permissionMode: draftMode,
           attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
         });
+        setDraftUltracode(false);
       }
     } catch (err) {
       setSendingError(err instanceof Error ? err.message : String(err));
@@ -3939,6 +3949,7 @@ const ChatCanvasInner: React.FC<Props> = ({
                           )}
                         </>
                       ) : (
+                      <>
                       <div className={`grid gap-1 ${effortOptionsShown.length >= 5 ? 'grid-cols-5' : effortOptionsShown.length === 3 ? 'grid-cols-3' : 'grid-cols-4'}`}>
                         {effortOptionsShown.map((opt) => {
                           const active = activeEffort === opt.value;
@@ -3960,11 +3971,30 @@ const ChatCanvasInner: React.FC<Props> = ({
                                   : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.06]'
                               }`}
                             >
-                              {opt.value === 'xhigh' ? 'XHigh' : opt.label}
+                              {opt.value === 'xhigh' && activeProvider !== 'claude' ? 'XHigh' : formatEffortLabel(opt.value, activeProvider)}
                             </button>
                           );
                         })}
                       </div>
+                      {ultracodeOffered && (
+                        <button
+                          type="button"
+                          aria-pressed={ultracodeOn}
+                          title="Ultracode: Claude runs multi-agent workflows for every substantive task, at the effort level above. Uses your limits much faster. This chat only, from the next message."
+                          onClick={() => {
+                            if (session) onUpdateConfig({ ultracode: !ultracodeOn });
+                            else setDraftUltracode(!ultracodeOn);
+                          }}
+                          className={`w-full py-1 rounded-md text-[12px] font-medium transition-colors ${
+                            ultracodeOn
+                              ? 'bg-white/[0.15] text-white'
+                              : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.06]'
+                          }`}
+                        >
+                          Ultracode
+                        </button>
+                      )}
+                      </>
                       )}
                     </div>
                   </div>

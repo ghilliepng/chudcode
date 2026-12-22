@@ -1,7 +1,7 @@
 // The "max" effort level: which chats offer it, and that it never travels to a model without it.
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { claudeSupportsMax, composerEffortLevels, effortFor } from '../../shared/effort';
+import { claudeSupportsMax, claudeSupportsUltracode, composerEffortLevels, effortFor, ultracodeFor } from '../../shared/effort';
 import { LocalStore } from '../../electron/store';
 import { tempDir } from '../helpers/tmp';
 
@@ -34,6 +34,45 @@ describe('menu options', () => {
 
   test('GPT keeps its own levels', () => {
     assert.equal(effortFor('codex', 'gpt-6.3-astra', 'max'), 'max');
+  });
+});
+
+describe('ultracode', () => {
+  test('offered on the models the CLI has it for', () => {
+    for (const model of [
+      'claude-opus-5-6', 'claude-opus-5-6[1m]', 'claude-opus-5', 'claude-opus-4-7', 'claude-opus-4-8', 'claude-sonnet-5',
+      'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2', 'opus', 'sonnet', 'haiku',
+    ]) {
+      assert.equal(claudeSupportsUltracode(model), true, model);
+    }
+    for (const model of ['claude-opus-4-6', 'claude-opus-4-5', 'claude-sonnet-4-6', 'claude-haiku-4-5', 'claude-sonnet-4-20250514', 'qwen3:27b']) {
+      assert.equal(claudeSupportsUltracode(model), false, model);
+    }
+    assert.equal(ultracodeFor('antigravity', 'gemini-4-neon', true), false);
+    assert.equal(ultracodeFor('claude', 'claude-opus-5-6', 'yes'), false, 'only a literal true');
+  });
+
+  test('is kept per chat across a restart, and turns off again', () => {
+    const dir = tempDir('ultracode');
+    const store = new LocalStore(dir);
+    const on = store.createSession({ projectId: 'p', provider: 'claude', model: 'claude-opus-5-6', ultracode: true });
+    const off = store.createSession({ projectId: 'p', provider: 'claude', model: 'claude-opus-5-6' });
+    assert.deepEqual([on.ultracode, off.ultracode], [true, undefined]);
+    store.saveNow();
+    assert.equal(new LocalStore(dir).getSession(on.id)!.ultracode, true);
+    store.updateSessionConfig(on.id, { ultracode: false });
+    assert.ok(!('ultracode' in store.getSession(on.id)!));
+  });
+
+  test('ends when the chat moves to a model or provider without it', () => {
+    const store = new LocalStore(tempDir('ultracode'));
+    for (const patch of [{ model: 'claude-haiku-4-5' }, { provider: 'antigravity' as const, model: 'gemini-4-neon' }]) {
+      const s = store.createSession({ projectId: 'p', provider: 'claude', model: 'claude-opus-5-6', ultracode: true });
+      store.updateSessionConfig(s.id, { model: 'claude-sonnet-5-6' });
+      assert.equal(store.getSession(s.id)!.ultracode, true);
+      store.updateSessionConfig(s.id, patch);
+      assert.ok(!store.getSession(s.id)!.ultracode, JSON.stringify(patch));
+    }
   });
 });
 

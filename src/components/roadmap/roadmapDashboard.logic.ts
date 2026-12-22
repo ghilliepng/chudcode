@@ -62,7 +62,7 @@ export const ROADMAP_EFFORT_ORDER: readonly RoadmapEffortLevel[] = [
   "persistent",
 ];
 
-export const ROADMAP_EFFORT_LABELS: Readonly<Record<RoadmapEffortLevel, string>> = {
+const ROADMAP_EFFORT_LABELS: Readonly<Record<RoadmapEffortLevel, string>> = {
   low: msg("Low"),
   medium: msg("Med"),
   high: msg("High"),
@@ -71,6 +71,12 @@ export const ROADMAP_EFFORT_LABELS: Readonly<Record<RoadmapEffortLevel, string>>
   ultra: msg("Ultra"),
   persistent: msg("Persistent"),
 };
+
+/** The label for a level on this model: Claude calls "xhigh" Extra. */
+export function roadmapEffortLabel(modelKey: RoadmapModelKey, effort: RoadmapEffortLevel): string {
+  if (effort === "xhigh" && ROADMAP_MODELS[modelKey].instanceId === "claude") return msg("Extra");
+  return ROADMAP_EFFORT_LABELS[effort];
+}
 
 const ASTRA_EFFORT_LEVELS: readonly RoadmapEffortLevel[] = [
   "low",

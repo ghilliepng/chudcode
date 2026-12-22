@@ -43,7 +43,7 @@ import {
 
 import {
   PRIORITY_LEVELS,
-  ROADMAP_EFFORT_LABELS,
+  roadmapEffortLabel,
   ROADMAP_MODELS,
   ROADMAP_MODEL_ORDER,
   autoStartIssue,
@@ -735,14 +735,14 @@ function ExpandedQueueCard({
             >
               <SelectValue>
                 <T>
-                  Effort · <Var>{m(ROADMAP_EFFORT_LABELS[task.effort])}</Var>
+                  Effort · <Var>{m(roadmapEffortLabel(task.model, task.effort))}</Var>
                 </T>
               </SelectValue>
             </SelectTrigger>
             <SelectPopup align="start" alignItemWithTrigger={false}>
               {effortLevelsForModel(task.model).map((k) => (
                 <SelectItem key={k} value={k}>
-                  {m(ROADMAP_EFFORT_LABELS[k])}
+                  {m(roadmapEffortLabel(task.model, k))}
                 </SelectItem>
               ))}
             </SelectPopup>
@@ -1935,7 +1935,7 @@ export function LiveQueueWidget({
                     </div>
                     <div className="flex items-center gap-2 text-4xs text-muted-foreground tabular-nums">
                       <span>{m(spec.shortLabel)}</span>
-                      <span>{m(ROADMAP_EFFORT_LABELS[task.effort])}</span>
+                      <span>{m(roadmapEffortLabel(task.model, task.effort))}</span>
                       <span>~{task.estimatedQuotaPercent}%</span>
                       {issue ? <span className="text-warning">{issue}</span> : null}
                     </div>
@@ -2029,7 +2029,7 @@ export function LiveQueueWidget({
                         />
                         {m(spec.shortLabel)}
                       </span>
-                      <span>{m(ROADMAP_EFFORT_LABELS[task.effort])}</span>
+                      <span>{m(roadmapEffortLabel(task.model, task.effort))}</span>
                       <span className="capitalize text-info">{phase}</span>
                       {elapsed ? <span>{elapsed}</span> : null}
                     </div>

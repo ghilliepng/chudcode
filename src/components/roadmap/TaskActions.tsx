@@ -22,7 +22,7 @@ import {
   startNowIssue,
   ROADMAP_MODELS,
   ROADMAP_MODEL_ORDER,
-  ROADMAP_EFFORT_LABELS,
+  roadmapEffortLabel,
   isRoadmapEffortLevel,
   isRoadmapModelKey,
   isRoadmapVerifierKey,
@@ -180,14 +180,14 @@ export function TaskActions({
             >
               <SelectValue>
                 <T>
-                  Effort · <Var>{m(ROADMAP_EFFORT_LABELS[t.effort])}</Var>
+                  Effort · <Var>{m(roadmapEffortLabel(t.model, t.effort))}</Var>
                 </T>
               </SelectValue>
             </SelectTrigger>
             <SelectPopup align="start" alignItemWithTrigger={false}>
               {effortLevelsForModel(t.model).map((k) => (
                 <SelectItem value={k} key={k}>
-                  {m(ROADMAP_EFFORT_LABELS[k])}
+                  {m(roadmapEffortLabel(t.model, k))}
                 </SelectItem>
               ))}
             </SelectPopup>
