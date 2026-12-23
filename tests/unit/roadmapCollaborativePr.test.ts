@@ -268,7 +268,7 @@ describe('collaborative PR roadmap lifecycle & state tracking', () => {
     assert.match(after.note || '', /closed without merging/i);
   });
 
-  it('buckets awaiting remote review separately from ready to merge in Review Inbox', () => {
+  it('excludes passive awaiting remote review PRs from Review Inbox while keeping ready to merge', () => {
     const project: EnvironmentProject = {
       environmentId: 'local',
       id: 'spindle',
@@ -306,6 +306,6 @@ describe('collaborative PR roadmap lifecycle & state tracking', () => {
 
     const entries = collectInboxEntries([project], { 'local:spindle': doc }, () => 'completed');
     assert.equal(entries.find((e) => e.task.id === 'SP-01')?.bucket, 'merge');
-    assert.equal(entries.find((e) => e.task.id === 'SP-02')?.bucket, 'remote_review');
+    assert.equal(entries.find((e) => e.task.id === 'SP-02'), undefined);
   });
 });

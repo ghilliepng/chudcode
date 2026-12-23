@@ -87,6 +87,25 @@ export interface DesignDecision {
   answer?: string;
   answeredAt?: string;
 }
+export interface RoadmapPrConflictRepair {
+  status: "in_progress" | "reviewing" | "ready_to_update" | "blocked";
+  startedAt: string;
+  updatedAt: string;
+  workerId: string;
+  prNumber: number;
+  prUrl: string;
+  headBranch: string;
+  baseBranch: string;
+  /** Remote PR head commit that had verified conflicts when repair began. */
+  conflictHeadOid: string;
+  /** Local worker commit before conflict repair began (old reviewed commit). */
+  previousCommit?: string;
+  /** Newly committed post-merge commit awaiting or having passed fresh independent review. */
+  resolvedCommit?: string;
+  /** Clear explanation when repair hit a genuine ambiguity, blocker, or failed review. */
+  reason?: string;
+}
+
 export interface RoadmapPullRequest {
   url: string;
   commit: string;
@@ -97,6 +116,10 @@ export interface RoadmapPullRequest {
   state?: "draft" | "open" | "changes_requested" | "approved" | "merged" | "closed";
   headOid?: string;
   checkedAt?: string;
+  mergeability?: "mergeable" | "conflicting" | "checking" | "unknown" | "not_applicable";
+  mergeStateStatus?: string;
+  checksState?: "passing" | "failing" | "pending" | "none" | "unknown";
+  conflictRepair?: RoadmapPrConflictRepair;
 }
 export interface Workflow {
   prompt?: string;
@@ -106,6 +129,10 @@ export interface Workflow {
   pullRequest?: RoadmapPullRequest;
   phase?: Phase;
   reviewThreadId?: string;
+  /** Preserved link to the prior review thread when a fresh review cycle starts (e.g. PR conflict repair). */
+  previousReviewThreadId?: string;
+  /** Commit SHA whose local independent review failed; prevents remote PR refresh from overwriting local changes requested. */
+  localReviewFailedCommit?: string;
   reviewBase?: string;
   requestedOperation?: Profile;
   routeAutomatically?: boolean;
@@ -167,6 +194,8 @@ export function resetForNewChat(t: Job, note: string) {
   delete t.integratedCommit;
   delete t.linkedThreadId;
   delete t.reviewThreadId;
+  delete t.previousReviewThreadId;
+  delete t.localReviewFailedCommit;
   delete t.startedAt;
   delete t.finishedAt;
   delete t.queueReason;
@@ -175,6 +204,49 @@ export function resetForNewChat(t: Job, note: string) {
   delete t.reservedUntil;
   delete t.reviewBase;
   transition(t, "ready", note);
+}
+
+/**
+ * Reopens a blocked/changes-requested task from generic UI actions WITHOUT wiping its existing PR,
+ * original worker thread, or review history when any of those links exist.
+ */
+export function reopenPreservingLinks(t: Job, note: string, at = new Date().toISOString()) {
+  const hasLinks = Boolean(
+    t.pullRequest?.url || t.linkedThreadId || t.reviewThreadId || t.previousReviewThreadId || t.reviewedCommit,
+  );
+  if (!hasLinks) {
+    resetForNewChat(t, note);
+    return;
+  }
+  delete t.queueReason;
+  if (t.pullRequest?.url) {
+    const cr = t.pullRequest.conflictRepair;
+    if (cr?.status === "blocked") {
+      delete t.pullRequest.conflictRepair;
+    }
+    const hasFreshReviewedCommit = Boolean(
+      t.reviewedCommit &&
+        t.pullRequest.headOid &&
+        t.reviewedCommit !== t.pullRequest.headOid &&
+        t.localReviewFailedCommit !== t.reviewedCommit,
+    );
+    if (hasFreshReviewedCommit) {
+      transition(t, "ready to merge", note, at);
+    } else if (t.pullRequest.state === "merged") {
+      transition(t, "done", note, at);
+    } else if (t.pullRequest.state === "closed" || t.pullRequest.state === "changes_requested") {
+      transition(t, "changes requested", note, at);
+    } else {
+      transition(t, "awaiting remote review", note, at);
+    }
+    return;
+  }
+  // Preserves linkedThreadId / reviewThreadId / report / reviewedCommit while clearing blocker state.
+  if (t.reviewedCommit && t.report?.commit === t.reviewedCommit && t.localReviewFailedCommit !== t.reviewedCommit) {
+    transition(t, "ready to merge", note, at);
+  } else {
+    transition(t, "changes requested", note, at);
+  }
 }
 /**
  * Whether the user can queue or start this task now: "new" for one that never ran, "again" when its chat

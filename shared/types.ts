@@ -14,6 +14,12 @@ import type {
   ProjectGitWorkflowMode,
 } from './gitActions';
 import type {
+  PullRequestsListRequest,
+  PullRequestsListResponse,
+  ResolvePrConflictsRequest,
+  ResolvePrConflictsResult,
+} from './pullRequests';
+import type {
   RoadmapAnswerRequest,
   RoadmapHostStatus,
   RoadmapKickoffRequest,
@@ -1324,6 +1330,8 @@ export interface CommandDeckAPI {
   gitPushBranch: (req: GitPushRequest) => Promise<GitPushResult>;
   gitCreatePullRequest: (req: GitCreatePrRequest) => Promise<GitCreatePrResult>;
   roadmapRefreshTaskPr: (ref: RoadmapTaskRef) => Promise<{ ok: boolean; pr?: GitPrLookupResult['pr']; phase?: string; error?: string }>;
+  pullRequestsList: (req?: PullRequestsListRequest) => Promise<PullRequestsListResponse>;
+  pullRequestsResolveConflicts: (req: ResolvePrConflictsRequest) => Promise<ResolvePrConflictsResult>;
   pickFolder: () => Promise<string | null>;
   pickFiles: () => Promise<ChatFileAttachment[]>;
   inspectFiles: (filePaths: string[]) => Promise<ChatFileAttachment[]>;

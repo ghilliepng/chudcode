@@ -8,6 +8,7 @@ import {
   Columns2,
   Folder,
   GitBranch,
+  GitPullRequest,
   MailOpen,
   Pencil,
   Pin,
@@ -107,6 +108,9 @@ export interface ThreadsSidebarProps {
   /** Opens the Home (Roadmap) dashboard. */
   onOpenHome?: () => void;
   homeActive?: boolean;
+  /** Opens the dedicated Pull Requests view. */
+  onOpenPullRequests?: () => void;
+  pullRequestsActive?: boolean;
   /** Toggles the floating ChatGPT Dot widget. */
   onToggleRaiden?: () => void;
   dotsOpen?: boolean;
@@ -243,6 +247,8 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
   onOpenNewSessionScreen,
   onOpenHome,
   homeActive,
+  onOpenPullRequests,
+  pullRequestsActive,
   onToggleRaiden,
   dotsOpen,
   dotsCallStatus,
@@ -1326,6 +1332,20 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
                 }`}
               >
                 <House className="w-4 h-4" />
+              </button>
+            )}
+
+            {onOpenPullRequests && (
+              <button
+                type="button"
+                onClick={onOpenPullRequests}
+                title="Pull Requests (Ctrl+Shift+G)"
+                aria-label="Pull Requests"
+                className={`h-7 w-7 inline-flex items-center justify-center rounded-md transition-colors ${
+                  pullRequestsActive ? 'bg-white/[0.11] text-white' : 'text-slate-300 hover:bg-white/[0.08] hover:text-white'
+                }`}
+              >
+                <GitPullRequest className="w-4 h-4" />
               </button>
             )}
 

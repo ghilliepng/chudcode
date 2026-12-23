@@ -26,9 +26,23 @@ interface Ticket {
   repairs?: Array<{ reviewThreadId: string; commit: string; tree: string }>;
 }
 
+export interface ConflictRepairAuthorization {
+  root: string;
+  taskId: string;
+  workerId: string;
+  prNumber: number;
+  prUrl: string;
+  headBranch: string;
+  baseBranch: string;
+  conflictHeadOid: string;
+  expiresAt: string;
+}
+
 export interface Ledger {
   config: Config;
   tickets: Record<string, Ticket>;
+  /** Owner-confirmed PR conflict repairs authorized to run fresh independent review even if the original 24h start ticket expired. */
+  conflictRepairs?: Record<string, ConflictRepairAuthorization>;
 }
 
 export const approvalPath = (stateDir: string) => join(stateDir, 'roadmap-approvals.json');
@@ -74,6 +88,121 @@ export function ticketMatches(ledger: Ledger | null, root: string, t: Job): bool
     Date.parse(a.expiresAt) > Date.now() &&
     !startIssue(t)
   );
+}
+
+const conflictRepairKey = (root: string, taskId: string) => `${root}::${taskId}`;
+
+export function conflictRepairApprovalMatches(ledger: Ledger | null, root: string, t: Job): boolean {
+  const cr = t.pullRequest?.conflictRepair;
+  if (!cr || !ledger?.conflictRepairs || !t.linkedThreadId) return false;
+  const auth = ledger.conflictRepairs[conflictRepairKey(root, t.id)];
+  return (
+    !!auth &&
+    auth.root === root &&
+    auth.taskId === t.id &&
+    auth.workerId === t.linkedThreadId &&
+    auth.prNumber === cr.prNumber &&
+    auth.conflictHeadOid === cr.conflictHeadOid &&
+    Date.parse(auth.expiresAt) > Date.now()
+  );
+}
+
+/**
+ * Registers an owner-confirmed PR conflict-repair review allowance outside the repository so the
+ * host review loop can independently verify the new merge commit even if the original start ticket expired.
+ */
+export async function registerConflictRepairApproval(
+  path: string,
+  root: string,
+  input: {
+    taskId: string;
+    workerId: string;
+    prNumber: number;
+    prUrl: string;
+    headBranch: string;
+    baseBranch: string;
+    conflictHeadOid: string;
+    targetBranch?: string;
+    quota?: Record<string, number>;
+  }
+): Promise<void> {
+  const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
+  const target =
+    input.targetBranch ||
+    (await git(root, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD').then(
+      (ref) => ref.replace(/^origin\//, ''),
+      () => git(root, 'branch', '--show-current').catch(() => input.baseBranch || 'main')
+    ));
+  await update(path, (prev) => {
+    const tickets = prev?.tickets ?? {};
+    const conflictRepairs = { ...(prev?.conflictRepairs ?? {}) };
+    conflictRepairs[conflictRepairKey(root, input.taskId)] = {
+      root,
+      taskId: input.taskId,
+      workerId: input.workerId,
+      prNumber: input.prNumber,
+      prUrl: input.prUrl,
+      headBranch: input.headBranch,
+      baseBranch: input.baseBranch,
+      conflictHeadOid: input.conflictHeadOid,
+      expiresAt,
+    };
+    const projects = { ...(prev?.config.projects ?? {}) };
+    const existingProj = projects[root];
+    const allowedTasks = Array.from(new Set([...(existingProj?.allowedTasks ?? []), input.taskId]));
+    projects[root] = {
+      priority: existingProj?.priority ?? 1,
+      mode: existingProj?.mode ?? 'manual',
+      target: existingProj?.target || target || input.baseBranch || 'main',
+      ...(existingProj?.gate ? { gate: existingProj.gate } : {}),
+      ...(existingProj?.cleanup !== undefined ? { cleanup: existingProj.cleanup } : {}),
+      allowedTasks,
+    };
+    const prevExpiry = prev?.config.expiresAt ? Date.parse(prev.config.expiresAt) : 0;
+    const nextExpiry = prevExpiry > Date.parse(expiresAt) ? prev!.config.expiresAt : expiresAt;
+    return {
+      tickets,
+      conflictRepairs,
+      config: {
+        ...(prev?.config ?? {
+          projects,
+          limits: { cpu: 85, gpu: 85, ram: 85 },
+          windows: [],
+          quota: {
+            astra: 100,
+            gemini: 100,
+            'gemini-helium': 100,
+            'claude-fable': 100,
+            'claude-opus': 100,
+            'claude-sonnet': 100,
+          },
+          expiresAt: nextExpiry,
+        }),
+        projects,
+        quota: {
+          ...(prev?.config.quota ?? {
+            astra: 100,
+            gemini: 100,
+            'gemini-helium': 100,
+            'claude-fable': 100,
+            'claude-opus': 100,
+            'claude-sonnet': 100,
+          }),
+          ...(input.quota ?? {}),
+        },
+        expiresAt: nextExpiry,
+      },
+    };
+  });
+}
+
+export async function clearConflictRepairApproval(path: string, root: string, taskId: string): Promise<void> {
+  await update(path, (prev) => {
+    if (!prev?.conflictRepairs) return prev ?? { tickets: {}, config: { projects: {}, windows: [], quota: {}, expiresAt: new Date(0).toISOString() } };
+    const conflictRepairs = { ...prev.conflictRepairs };
+    delete conflictRepairs[conflictRepairKey(root, taskId)];
+    return { ...prev, conflictRepairs };
+  });
 }
 
 export function repairApprovalMatches(ledger: Ledger | null, root: string, t: Job): boolean {
@@ -163,6 +292,7 @@ export async function registerStarts(
     const paused = settings.paused !== undefined ? settings.paused : prev?.config.paused;
     return {
       tickets,
+      ...(prev?.conflictRepairs ? { conflictRepairs: prev.conflictRepairs } : {}),
       config: {
         projects,
         limits: { ...settings.limits },

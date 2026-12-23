@@ -1,0 +1,1266 @@
+/**
+ * Backend service for the dedicated Pull Requests view:
+ * - Lists real GitHub Pull Requests across configured Chud Code projects via existing `gh` CLI auth (read-only).
+ * - Deduplicates multiple configured projects pointing to the same GitHub repository slug.
+ * - Caches per-repo PR reads with TTL, single-flight coalescing, and exponential backoff on failures.
+ * - Links PRs to ROADMAP.json tasks and exact original Chud Code worker sessions (never reviewers or new workers).
+ * - Validates and dispatches owner-confirmed conflict resolution to the exact original worker with duplicate/in-flight guards.
+ */
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import {
+  isProtectedBranch,
+  isSafeGitBranchName,
+  normalizeWorkflowMode,
+  parseGitHubRepoSlug,
+  sanitizeGitOutput,
+  sanitizeRemoteUrl,
+} from '../shared/gitActions';
+import {
+  PULL_REQUESTS_ALL_PROJECTS,
+  buildConflictResolutionPrompt,
+  mapRemoteMergeability,
+  parseGhListedPr,
+  type ParsedGhListedPr,
+  type ProjectPullRequestSourceStatus,
+  type PullRequestItem,
+  type PullRequestTaskLink,
+  type PullRequestWorkerMatch,
+  type PullRequestsListRequest,
+  type PullRequestsListResponse,
+  type RawGhListedPr,
+  type ResolvePrConflictsRequest,
+  type ResolvePrConflictsResult,
+} from '../shared/pullRequests';
+import { phaseOf, type Job } from '../shared/roadmap';
+import { sessionActivityWithDescendants } from '../shared/roadmapSession';
+import type { Project, Session } from '../shared/types';
+import { getProjectDisplayName } from '../shared/projectName';
+
+const execFileAsync = promisify(execFile);
+
+const SAFE_GIT_PREFIX = ['-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false'];
+const GIT_TIMEOUT_MS = 20_000;
+const GH_TIMEOUT_MS = 45_000;
+const DEFAULT_CACHE_TTL_MS = 30_000;
+const INITIAL_BACKOFF_MS = 30_000;
+const MAX_BACKOFF_MS = 300_000;
+const MAX_UNKNOWN_PROBES_PER_REPO = 5;
+
+export const PR_LIST_JSON_FIELDS =
+  'number,url,title,state,isDraft,reviewDecision,headRefName,baseRefName,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,author,updatedAt,createdAt,mergedAt,closedAt';
+
+export interface CommandOutput {
+  stdout: string;
+  stderr: string;
+}
+
+export interface RoadmapConflictCoordinator {
+  beginPrConflictRepair(input: {
+    projectId: string;
+    taskId: string;
+    workerId: string;
+    prNumber: number;
+    prUrl: string;
+    headBranch: string;
+    baseBranch: string;
+    conflictHeadOid: string;
+    previousCommit?: string;
+  }): Promise<{ ok: boolean; alreadyInProgress?: boolean; error?: string }>;
+  markPrConflictRepairBlocked(projectId: string, taskId: string, reason: string): Promise<void>;
+}
+
+export interface PullRequestsServiceDeps {
+  getProjects: () => readonly Project[];
+  getSessions: () => readonly Session[];
+  isSessionBusy: (sessionId: string) => boolean;
+  hasPendingConfirmation: (sessionId: string) => boolean;
+  sendMessage: (
+    req: { sessionId: string; prompt: string },
+    internal?: { origin?: 'human' | 'peer' | 'side_event' | 'brief' | 'auto' }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  roadmap?: RoadmapConflictCoordinator | null;
+  runGit?: (cwd: string, args: string[]) => Promise<CommandOutput>;
+  runGh?: (cwd: string, args: string[]) => Promise<CommandOutput>;
+  readFile?: (filePath: string) => Promise<string | null>;
+  pathExists?: (targetPath: string) => boolean;
+  now?: () => number;
+  cacheTtlMs?: number;
+}
+
+interface RepoCacheEntry {
+  fetchedAtMs: number;
+  prs: ParsedGhListedPr[];
+  ok: boolean;
+  ghAvailable: boolean;
+  ghAuthenticated: boolean;
+  error?: string;
+  errorKind?: 'gh_missing' | 'gh_unauthenticated' | 'error';
+  consecutiveErrors: number;
+  backoffUntilMs?: number;
+}
+
+interface ProjectRepoInspection {
+  project: Project;
+  projectName: string;
+  status: ProjectPullRequestSourceStatus['status'];
+  repoSlug?: string;
+  remoteUrl?: string;
+  error?: string;
+}
+
+interface RoadmapDocMinimal {
+  version?: number;
+  milestones?: Array<{ tasks?: Job[] }>;
+}
+
+const defaultRunGit = async (cwd: string, args: string[]): Promise<CommandOutput> => {
+  const res = await execFileAsync('git', [...SAFE_GIT_PREFIX, ...args], {
+    cwd,
+    windowsHide: true,
+    timeout: GIT_TIMEOUT_MS,
+    maxBuffer: 4 * 1024 * 1024,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  return { stdout: String(res.stdout || ''), stderr: String(res.stderr || '') };
+};
+
+const defaultRunGh = async (cwd: string, args: string[]): Promise<CommandOutput> => {
+  const res = await execFileAsync('gh', args, {
+    cwd,
+    windowsHide: true,
+    timeout: GH_TIMEOUT_MS,
+    maxBuffer: 8 * 1024 * 1024,
+    env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0' },
+  });
+  return { stdout: String(res.stdout || ''), stderr: String(res.stderr || '') };
+};
+
+const defaultReadFile = async (filePath: string): Promise<string | null> => {
+  try {
+    return await fs.promises.readFile(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+};
+
+function errorText(err: unknown): string {
+  const e = err as { stderr?: string; stdout?: string; message?: string };
+  return sanitizeGitOutput([e?.stderr, e?.stdout, e?.message].filter(Boolean).join('\n'));
+}
+
+function classifyGhListError(err: unknown): {
+  kind: 'gh_missing' | 'gh_unauthenticated' | 'error';
+  ghAvailable: boolean;
+  ghAuthenticated: boolean;
+  message: string;
+} {
+  const e = err as { code?: unknown };
+  const raw = errorText(err);
+  const lower = raw.toLowerCase();
+  if (
+    e?.code === 'ENOENT' ||
+    lower.includes('enoent') ||
+    lower.includes('not recognized as an internal or external command')
+  ) {
+    return {
+      kind: 'gh_missing',
+      ghAvailable: false,
+      ghAuthenticated: false,
+      message: "GitHub CLI ('gh') is not installed or not in PATH. Install it and run 'gh auth login'.",
+    };
+  }
+  if (
+    lower.includes('not logged into') ||
+    lower.includes('gh auth login') ||
+    lower.includes('authentication failed') ||
+    lower.includes('http 401') ||
+    lower.includes('bad credentials') ||
+    lower.includes('to get started with github cli')
+  ) {
+    return {
+      kind: 'gh_unauthenticated',
+      ghAvailable: true,
+      ghAuthenticated: false,
+      message: "GitHub CLI is not authenticated. Run 'gh auth login' in your terminal and refresh.",
+    };
+  }
+  if (lower.includes('rate limit') || lower.includes('http 403') || lower.includes('secondary rate limit')) {
+    return {
+      kind: 'error',
+      ghAvailable: true,
+      ghAuthenticated: true,
+      message: 'GitHub API rate limit reached; polling backed off automatically.',
+    };
+  }
+  if (lower.includes('could not resolve host') || lower.includes('timed out') || lower.includes('dial tcp')) {
+    return {
+      kind: 'error',
+      ghAvailable: true,
+      ghAuthenticated: true,
+      message: 'Could not reach GitHub. Check your network connection and retry.',
+    };
+  }
+  return {
+    kind: 'error',
+    ghAvailable: true,
+    ghAuthenticated: true,
+    message: raw || 'Could not load Pull Requests from GitHub CLI.',
+  };
+}
+
+export class PullRequestsService {
+  private readonly repoCache = new Map<string, RepoCacheEntry>();
+  private readonly inFlightBySlug = new Map<string, Promise<RepoCacheEntry>>();
+  private readonly inFlightConflictDispatches = new Set<string>();
+  /** Tracks active conflict dispatches for non-roadmap PRs while the worker is still running on the same head OID. */
+  private readonly manualConflictRepairs = new Map<string, { workerId: string; headOid: string; startedAt: number }>();
+
+  constructor(private readonly deps: PullRequestsServiceDeps) {}
+
+  private get runGit() {
+    return this.deps.runGit ?? defaultRunGit;
+  }
+
+  private get runGh() {
+    return this.deps.runGh ?? defaultRunGh;
+  }
+
+  private get readFile() {
+    return this.deps.readFile ?? defaultReadFile;
+  }
+
+  private get pathExists() {
+    return this.deps.pathExists ?? ((p: string) => fs.existsSync(p));
+  }
+
+  private get now() {
+    return this.deps.now ?? (() => Date.now());
+  }
+
+  private get cacheTtlMs() {
+    return this.deps.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+  }
+
+  clearCache(repoSlug?: string): void {
+    if (repoSlug) {
+      this.repoCache.delete(repoSlug.toLowerCase());
+    } else {
+      this.repoCache.clear();
+    }
+  }
+
+  private async inspectProjectRepo(project: Project): Promise<ProjectRepoInspection> {
+    const projectName = getProjectDisplayName(project);
+    if (!project.path || !this.pathExists(project.path)) {
+      return {
+        project,
+        projectName,
+        status: 'no_git',
+        error: 'Project folder does not exist on disk.',
+      };
+    }
+
+    try {
+      await this.runGit(project.path, ['rev-parse', '--git-dir']);
+    } catch {
+      return {
+        project,
+        projectName,
+        status: 'no_git',
+        error: 'Folder is not a Git repository.',
+      };
+    }
+
+    let remoteRaw = '';
+    try {
+      remoteRaw = (await this.runGit(project.path, ['remote', 'get-url', 'origin'])).stdout.trim();
+    } catch {
+      return {
+        project,
+        projectName,
+        status: 'no_remote',
+        error: 'No `origin` remote configured.',
+      };
+    }
+
+    const remoteUrl = sanitizeRemoteUrl(remoteRaw.split(/\r?\n/)[0] || '');
+    if (!remoteUrl) {
+      return {
+        project,
+        projectName,
+        status: 'no_remote',
+        error: 'No `origin` remote URL configured.',
+      };
+    }
+
+    const repoSlug = parseGitHubRepoSlug(remoteUrl);
+    if (!repoSlug) {
+      return {
+        project,
+        projectName,
+        status: 'not_github',
+        remoteUrl,
+        error: 'Remote `origin` is not a GitHub repository.',
+      };
+    }
+
+    return {
+      project,
+      projectName,
+      status: 'ready',
+      repoSlug,
+      remoteUrl,
+    };
+  }
+
+  private async fetchRepoPullRequests(
+    repoSlug: string,
+    cwd: string,
+    force: boolean
+  ): Promise<{ entry: RepoCacheEntry; fromCache: boolean }> {
+    const slugKey = repoSlug.toLowerCase();
+    const nowMs = this.now();
+    const cached = this.repoCache.get(slugKey);
+
+    if (!force && cached) {
+      if (cached.ok && nowMs - cached.fetchedAtMs < this.cacheTtlMs) {
+        return { entry: cached, fromCache: true };
+      }
+      if (!cached.ok && cached.backoffUntilMs && nowMs < cached.backoffUntilMs) {
+        return { entry: cached, fromCache: true };
+      }
+    }
+
+    const existingFlight = this.inFlightBySlug.get(slugKey);
+    if (existingFlight) {
+      const entry = await existingFlight;
+      return { entry, fromCache: false };
+    }
+
+    const fetchPromise = (async (): Promise<RepoCacheEntry> => {
+      try {
+        const out = await this.runGh(cwd, [
+          'pr',
+          'list',
+          '--repo',
+          repoSlug,
+          '--state',
+          'all',
+          '--limit',
+          '50',
+          '--json',
+          PR_LIST_JSON_FIELDS,
+        ]);
+        const rawList = JSON.parse(out.stdout || '[]') as RawGhListedPr[];
+        const prs = (Array.isArray(rawList) ? rawList : [])
+          .map(parseGhListedPr)
+          .filter((p): p is ParsedGhListedPr => p !== null);
+
+        // When GitHub hasn't lazily computed mergeability yet ("UNKNOWN"), probe up to a small cap
+        // of open PRs via read-only `gh pr view`. If still UNKNOWN, keep 'checking' (NEVER conflict).
+        const unknownOpenPrs = prs
+          .filter((p) => p.state === 'open' && p.mergeability === 'checking')
+          .slice(0, MAX_UNKNOWN_PROBES_PER_REPO);
+        if (unknownOpenPrs.length > 0) {
+          await Promise.all(
+            unknownOpenPrs.map(async (pr) => {
+              try {
+                const viewOut = await this.runGh(cwd, [
+                  'pr',
+                  'view',
+                  String(pr.number),
+                  '--repo',
+                  repoSlug,
+                  '--json',
+                  'mergeable,mergeStateStatus',
+                ]);
+                const viewData = JSON.parse(viewOut.stdout || '{}') as {
+                  mergeable?: unknown;
+                  mergeStateStatus?: unknown;
+                };
+                const mapped = mapRemoteMergeability({
+                  state: pr.state,
+                  mergeable: viewData.mergeable ?? pr.mergeableRaw,
+                  mergeStateStatus: viewData.mergeStateStatus ?? pr.mergeStateStatus,
+                });
+                if (typeof viewData.mergeable === 'string' && viewData.mergeable.trim()) {
+                  pr.mergeableRaw = viewData.mergeable.trim();
+                }
+                if (typeof viewData.mergeStateStatus === 'string' && viewData.mergeStateStatus.trim()) {
+                  pr.mergeStateStatus = viewData.mergeStateStatus.trim();
+                }
+                pr.mergeability = mapped.mergeability;
+                pr.mergeabilityDetail = mapped.detail;
+              } catch {
+                // Keep honest 'checking' / 'unknown' state on probe error.
+              }
+            })
+          );
+        }
+
+        const next: RepoCacheEntry = {
+          fetchedAtMs: this.now(),
+          prs,
+          ok: true,
+          ghAvailable: true,
+          ghAuthenticated: true,
+          consecutiveErrors: 0,
+        };
+        this.repoCache.set(slugKey, next);
+        return next;
+      } catch (err) {
+        const classified = classifyGhListError(err);
+        const consecutiveErrors = (cached?.consecutiveErrors ?? 0) + 1;
+        const backoffMs = Math.min(MAX_BACKOFF_MS, INITIAL_BACKOFF_MS * Math.pow(2, consecutiveErrors - 1));
+        const next: RepoCacheEntry = {
+          fetchedAtMs: this.now(),
+          prs: [],
+          ok: false,
+          ghAvailable: classified.ghAvailable,
+          ghAuthenticated: classified.ghAuthenticated,
+          error: classified.message,
+          errorKind: classified.kind,
+          consecutiveErrors,
+          backoffUntilMs: this.now() + backoffMs,
+        };
+        this.repoCache.set(slugKey, next);
+        return next;
+      } finally {
+        this.inFlightBySlug.delete(slugKey);
+      }
+    })();
+
+    this.inFlightBySlug.set(slugKey, fetchPromise);
+    const entry = await fetchPromise;
+    return { entry, fromCache: false };
+  }
+
+  private async readProjectTasks(project: Project): Promise<Job[]> {
+    const raw = await this.readFile(path.join(project.path, 'ROADMAP.json'));
+    if (!raw) return [];
+    try {
+      const doc = JSON.parse(raw.replace(/^\uFEFF/, '')) as RoadmapDocMinimal;
+      if (doc.version !== 1 || !Array.isArray(doc.milestones)) return [];
+      return doc.milestones.flatMap((m) => (Array.isArray(m?.tasks) ? m.tasks : []));
+    } catch {
+      return [];
+    }
+  }
+
+  private async inspectSessionBranchAndHead(
+    session: Session,
+    memo: Map<string, Promise<{ exists: boolean; branch?: string; headSha?: string }>>
+  ): Promise<{ exists: boolean; branch?: string; headSha?: string }> {
+    const cwd = session.cwd || session.worktree?.path || '';
+    if (!cwd) return { exists: false };
+    const key = cwd.toLowerCase();
+    const hit = memo.get(key);
+    if (hit) return hit;
+
+    const task = (async () => {
+      if (!this.pathExists(cwd)) return { exists: false };
+      try {
+        const [branchRes, headRes] = await Promise.all([
+          this.runGit(cwd, ['branch', '--show-current']).catch(() => ({ stdout: '', stderr: '' })),
+          this.runGit(cwd, ['rev-parse', 'HEAD']).catch(() => ({ stdout: '', stderr: '' })),
+        ]);
+        const branch = branchRes.stdout.trim() || session.worktree?.branch || undefined;
+        const headSha = headRes.stdout.trim() || undefined;
+        return { exists: true, branch, headSha };
+      } catch {
+        return { exists: true, branch: session.worktree?.branch };
+      }
+    })();
+
+    memo.set(key, task);
+    return task;
+  }
+
+  private matchTaskForPr(
+    pr: ParsedGhListedPr,
+    matchedProjects: readonly Project[],
+    tasksByProject: ReadonlyMap<string, readonly Job[]>,
+    sessionsById: ReadonlyMap<string, Session>
+  ): { project: Project; task: Job } | null {
+    const normalizedPrUrl = pr.url.trim().toLowerCase();
+    // Pass 1: exact PR URL match
+    for (const proj of matchedProjects) {
+      const tasks = tasksByProject.get(proj.id) ?? [];
+      for (const task of tasks) {
+        if (task.pullRequest?.url && task.pullRequest.url.trim().toLowerCase() === normalizedPrUrl) {
+          return { project: proj, task };
+        }
+      }
+    }
+    // Pass 2: PR number match within the same repository
+    for (const proj of matchedProjects) {
+      const tasks = tasksByProject.get(proj.id) ?? [];
+      for (const task of tasks) {
+        if (task.pullRequest?.number && task.pullRequest.number === pr.number) {
+          return { project: proj, task };
+        }
+      }
+    }
+    // Pass 3: exact head branch match on task PR metadata or linked worker worktree branch
+    if (pr.headRefName) {
+      for (const proj of matchedProjects) {
+        const tasks = tasksByProject.get(proj.id) ?? [];
+        for (const task of tasks) {
+          if (task.pullRequest?.headBranch && task.pullRequest.headBranch === pr.headRefName) {
+            return { project: proj, task };
+          }
+          if (task.linkedThreadId) {
+            const linked = sessionsById.get(task.linkedThreadId);
+            if (
+              linked &&
+              !linked.archived &&
+              linked.roadmapTask?.role !== 'reviewer' &&
+              linked.worktree?.branch === pr.headRefName
+            ) {
+              return { project: proj, task };
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  private async matchOriginalWorkerForPr(input: {
+    pr: ParsedGhListedPr;
+    matchedProjectIds: readonly string[];
+    matchedTask: { project: Project; task: Job } | null;
+    allSessions: readonly Session[];
+    sessionsById: ReadonlyMap<string, Session>;
+    gitMemo: Map<string, Promise<{ exists: boolean; branch?: string; headSha?: string }>>;
+  }): Promise<PullRequestWorkerMatch> {
+    const { pr, matchedProjectIds, matchedTask, allSessions, sessionsById, gitMemo } = input;
+    const projectIdSet = new Set(matchedProjectIds);
+
+    const buildBlockedResult = (
+      reason: string,
+      worker?: Session,
+      extra?: { activity?: string; branch?: string; headSha?: string; cwd?: string }
+    ): PullRequestWorkerMatch => ({
+      canResolve: false,
+      hasWorker: Boolean(worker),
+      ...(worker
+        ? {
+            workerSessionId: worker.id,
+            workerTitle: worker.title,
+            workerProvider: worker.provider,
+            workerModel: worker.model,
+            workerCwd: extra?.cwd ?? worker.cwd ?? worker.worktree?.path,
+          }
+        : {}),
+      ...(extra?.activity ? { workerActivity: extra.activity } : {}),
+      ...(extra?.branch ? { workerBranch: extra.branch } : {}),
+      ...(extra?.headSha ? { workerHeadSha: extra.headSha } : {}),
+      disabledReason: reason,
+    });
+
+    const finalizeWorker = async (worker: Session): Promise<PullRequestWorkerMatch> => {
+      if (worker.archived) {
+        return buildBlockedResult('Original worker session is archived.', undefined);
+      }
+      if (worker.originToolUseId) {
+        return buildBlockedResult('Matched session is an internal subagent, not a worker thread.');
+      }
+      if (worker.roadmapTask?.role === 'reviewer') {
+        return buildBlockedResult(
+          'Only a reviewer session was found; conflict resolution must route to the original implementation worker.'
+        );
+      }
+      const cwd = worker.cwd || worker.worktree?.path;
+      const gitState = await this.inspectSessionBranchAndHead(worker, gitMemo);
+      if (!cwd || !gitState.exists) {
+        return buildBlockedResult('Original worker worktree is no longer on disk.', worker, { cwd });
+      }
+      const actualBranch = gitState.branch || worker.worktree?.branch;
+      if (!pr.headRefName || actualBranch !== pr.headRefName) {
+        return buildBlockedResult(
+          actualBranch
+            ? `Original worker is checked out on "${actualBranch}", not PR branch "${pr.headRefName}".`
+            : `Could not verify PR branch "${pr.headRefName}" in the original worker worktree.`,
+          worker,
+          { cwd, branch: actualBranch, headSha: gitState.headSha }
+        );
+      }
+
+      const activity = sessionActivityWithDescendants(worker, allSessions, (sid) =>
+        this.deps.hasPendingConfirmation(sid)
+      );
+      const isBusy = activity === 'active' || this.deps.isSessionBusy(worker.id);
+      const isWaiting = activity === 'waiting' || this.deps.hasPendingConfirmation(worker.id);
+      const crStatus = matchedTask?.task.pullRequest?.conflictRepair?.status;
+      const manualKey = pr.url.trim().toLowerCase();
+      const manualRepair = this.manualConflictRepairs.get(manualKey);
+      const manualInProgress = Boolean(
+        manualRepair && manualRepair.workerId === worker.id && manualRepair.headOid === (pr.headRefOid || '') && isBusy
+      );
+
+      let disabledReason: string | undefined;
+      if (pr.state !== 'open') {
+        disabledReason = `Pull request is ${pr.state}.`;
+      } else if (isProtectedBranch(pr.headRefName, pr.baseRefName)) {
+        disabledReason = `Branch "${pr.headRefName}" is protected and cannot be modified by conflict repair.`;
+      } else if (crStatus === 'in_progress' || manualInProgress) {
+        disabledReason = 'Conflict resolution is already in progress in the original worker.';
+      } else if (crStatus === 'reviewing') {
+        disabledReason = 'Independent review of the conflict-resolution commit is in progress.';
+      } else if (this.inFlightConflictDispatches.has(`worker:${worker.id}`) || this.inFlightConflictDispatches.has(`url:${manualKey}`)) {
+        disabledReason = 'Conflict resolution dispatch is already in flight.';
+      } else if (isBusy) {
+        disabledReason = 'Original worker session is currently running.';
+      } else if (isWaiting) {
+        disabledReason = 'Original worker session is waiting for your confirmation.';
+      } else if (pr.mergeability !== 'conflicting') {
+        disabledReason =
+          pr.mergeability === 'checking' || pr.mergeability === 'unknown'
+            ? 'GitHub mergeability is still being checked; conflicts are not verified.'
+            : 'No merge conflicts reported for this pull request.';
+      }
+
+      return {
+        canResolve: !disabledReason,
+        hasWorker: true,
+        workerSessionId: worker.id,
+        workerTitle: worker.title,
+        workerProvider: worker.provider,
+        workerModel: worker.model,
+        workerActivity: activity,
+        workerCwd: cwd,
+        workerBranch: actualBranch,
+        ...(gitState.headSha ? { workerHeadSha: gitState.headSha } : {}),
+        ...(disabledReason ? { disabledReason } : {}),
+      };
+    };
+
+    // Priority 1: Exact original worker linked on the roadmap task.
+    if (matchedTask?.task.linkedThreadId) {
+      const linked = sessionsById.get(matchedTask.task.linkedThreadId);
+      if (!linked) {
+        return buildBlockedResult(
+          `Original Chud Code worker session for ${matchedTask.task.id} was not found.`
+        );
+      }
+      return finalizeWorker(linked);
+    }
+
+    // Priority 2: Direct Chud Code worker session checked out on this exact PR head branch.
+    const projectSessions = allSessions.filter(
+      (s) => !s.archived && !s.originToolUseId && projectIdSet.has(s.projectId)
+    );
+    const matchingWorkers: Session[] = [];
+    let foundReviewerOnly = false;
+
+    for (const s of projectSessions) {
+      const branchHint = s.worktree?.branch;
+      if (branchHint && branchHint !== pr.headRefName) {
+        continue;
+      }
+      if (!branchHint && !s.worktree?.path) {
+        continue;
+      }
+      const gitState = await this.inspectSessionBranchAndHead(s, gitMemo);
+      const actualBranch = gitState.branch || branchHint;
+      if (actualBranch !== pr.headRefName) continue;
+      if (s.roadmapTask?.role === 'reviewer') {
+        foundReviewerOnly = true;
+        continue;
+      }
+      matchingWorkers.push(s);
+    }
+
+    if (matchingWorkers.length === 1) {
+      return finalizeWorker(matchingWorkers[0]!);
+    }
+    if (matchingWorkers.length > 1) {
+      return buildBlockedResult(
+        `Multiple Chud Code worker sessions match branch "${pr.headRefName}"; open the intended thread directly.`
+      );
+    }
+    if (foundReviewerOnly) {
+      return buildBlockedResult(
+        `Only a reviewer session exists for branch "${pr.headRefName}"; conflict resolution requires the original worker.`
+      );
+    }
+    return buildBlockedResult(
+      pr.headRefName
+        ? `No Chud Code worker session found for branch "${pr.headRefName}".`
+        : 'No Chud Code worker session found for this pull request.'
+    );
+  }
+
+  async listPullRequests(req: PullRequestsListRequest = {}): Promise<PullRequestsListResponse> {
+    const force = req.force === true;
+    const requestedProjectId =
+      req.projectId && req.projectId !== PULL_REQUESTS_ALL_PROJECTS ? req.projectId : undefined;
+
+    const allProjects = [...this.deps.getProjects()];
+    const allSessions = [...this.deps.getSessions()];
+    const sessionsById = new Map(allSessions.map((s) => [s.id, s]));
+
+    const inspections = await Promise.all(allProjects.map((p) => this.inspectProjectRepo(p)));
+
+    // Group ready projects by normalized GitHub repoSlug to detect duplicate repo mappings and
+    // avoid double-querying GitHub for the same repository.
+    const projectsBySlug = new Map<string, ProjectRepoInspection[]>();
+    for (const insp of inspections) {
+      if (insp.status === 'ready' && insp.repoSlug) {
+        const key = insp.repoSlug.toLowerCase();
+        const list = projectsBySlug.get(key) ?? [];
+        list.push(insp);
+        projectsBySlug.set(key, list);
+      }
+    }
+
+    const relevantInspections = requestedProjectId
+      ? inspections.filter((i) => i.project.id === requestedProjectId)
+      : inspections;
+
+    // Collect unique slugs we actually need to query for this request.
+    const slugsToQuery = new Map<string, { repoSlug: string; cwd: string; group: ProjectRepoInspection[] }>();
+    for (const insp of relevantInspections) {
+      if (insp.status === 'ready' && insp.repoSlug) {
+        const key = insp.repoSlug.toLowerCase();
+        if (!slugsToQuery.has(key)) {
+          const group = projectsBySlug.get(key) ?? [insp];
+          slugsToQuery.set(key, { repoSlug: insp.repoSlug, cwd: insp.project.path, group });
+        }
+      }
+    }
+
+    // Read ROADMAP.json once per relevant project (and sibling projects sharing the same repoSlug).
+    const projectsForRoadmaps = new Map<string, Project>();
+    for (const { group } of slugsToQuery.values()) {
+      for (const insp of group) {
+        projectsForRoadmaps.set(insp.project.id, insp.project);
+      }
+    }
+    const tasksByProject = new Map<string, Job[]>();
+    await Promise.all(
+      [...projectsForRoadmaps.values()].map(async (proj) => {
+        tasksByProject.set(proj.id, await this.readProjectTasks(proj));
+      })
+    );
+
+    const repoResults = new Map<string, { entry: RepoCacheEntry; fromCache: boolean }>();
+    await Promise.all(
+      [...slugsToQuery.entries()].map(async ([slugKey, target]) => {
+        const res = await this.fetchRepoPullRequests(target.repoSlug, target.cwd, force);
+        repoResults.set(slugKey, res);
+      })
+    );
+
+    const gitMemo = new Map<string, Promise<{ exists: boolean; branch?: string; headSha?: string }>>();
+    const pullRequests: PullRequestItem[] = [];
+    const seenPrIds = new Set<string>();
+
+    let ghAvailable = true;
+    let ghAuthenticated = true;
+
+    for (const [slugKey, target] of slugsToQuery.entries()) {
+      const result = repoResults.get(slugKey);
+      if (!result) continue;
+      const { entry } = result;
+      if (!entry.ghAvailable) ghAvailable = false;
+      if (!entry.ghAuthenticated) ghAuthenticated = false;
+      if (!entry.ok) continue;
+
+      const matchedProjects = target.group.map((g) => g.project);
+      const matchedProjectIds = matchedProjects.map((p) => p.id);
+
+      for (const pr of entry.prs) {
+        const prId = `${slugKey}#${pr.number}`;
+        if (seenPrIds.has(prId)) continue;
+        seenPrIds.add(prId);
+
+        const matchedTask = this.matchTaskForPr(pr, matchedProjects, tasksByProject, sessionsById);
+        const workerMatch = await this.matchOriginalWorkerForPr({
+          pr,
+          matchedProjectIds,
+          matchedTask,
+          allSessions,
+          sessionsById,
+          gitMemo,
+        });
+
+        // Pick primary owning project: prefer requested project when scoped, else matched task's project,
+        // else matched worker's project, else first project in the repo group.
+        const workerProject = workerMatch.workerSessionId
+          ? matchedProjects.find((p) => p.id === sessionsById.get(workerMatch.workerSessionId!)?.projectId)
+          : undefined;
+        const primaryProject =
+          (requestedProjectId ? matchedProjects.find((p) => p.id === requestedProjectId) : undefined) ??
+          matchedTask?.project ??
+          workerProject ??
+          matchedProjects[0]!;
+
+        let taskLink: PullRequestTaskLink | undefined;
+        if (matchedTask) {
+          const t = matchedTask.task;
+          const workerHead = workerMatch.workerHeadSha;
+          const hasFreshReviewedCommitForPr = Boolean(
+            pr.state === 'open' &&
+              t.reviewedCommit &&
+              pr.headRefOid &&
+              t.reviewedCommit.toLowerCase() !== pr.headRefOid.toLowerCase() &&
+              (!workerHead || t.reviewedCommit.toLowerCase() === workerHead.toLowerCase()) &&
+              t.localReviewFailedCommit?.toLowerCase() !== t.reviewedCommit.toLowerCase() &&
+              t.pullRequest?.conflictRepair?.status !== 'in_progress' &&
+              t.pullRequest?.conflictRepair?.status !== 'reviewing'
+          );
+          taskLink = {
+            projectId: matchedTask.project.id,
+            taskId: t.id,
+            taskTitle: t.title,
+            phase: phaseOf(t),
+            ...(t.note ? { note: t.note } : {}),
+            ...(t.queueReason ? { queueReason: t.queueReason } : {}),
+            ...(t.reviewThreadId ? { reviewThreadId: t.reviewThreadId } : {}),
+            ...(t.previousReviewThreadId ? { previousReviewThreadId: t.previousReviewThreadId } : {}),
+            ...(t.reviewedCommit ? { reviewedCommit: t.reviewedCommit } : {}),
+            ...(t.localReviewFailedCommit ? { localReviewFailedCommit: t.localReviewFailedCommit } : {}),
+            hasFreshReviewedCommitForPr,
+            ...(t.pullRequest?.conflictRepair ? { conflictRepair: t.pullRequest.conflictRepair } : {}),
+            reviewHistoryCount: (t.history ?? []).filter((h) => h.phase === 'verifying').length,
+          };
+        }
+
+        // Determine whether existing Update PR flow should be surfaced.
+        let canUpdatePr = false;
+        let updatePrBlockedReason: string | undefined;
+        const hasLocalAheadCommit = Boolean(
+          pr.state === 'open' &&
+            workerMatch.hasWorker &&
+            workerMatch.workerHeadSha &&
+            pr.headRefOid &&
+            workerMatch.workerHeadSha.toLowerCase() !== pr.headRefOid.toLowerCase()
+        );
+        if (hasLocalAheadCommit) {
+          if (taskLink) {
+            if (taskLink.conflictRepair?.status === 'in_progress') {
+              updatePrBlockedReason = 'Conflict resolution is still running in the original worker.';
+            } else if (taskLink.conflictRepair?.status === 'reviewing') {
+              updatePrBlockedReason = 'Awaiting fresh independent review of the updated commit.';
+            } else if (taskLink.hasFreshReviewedCommitForPr) {
+              canUpdatePr = true;
+            } else if (taskLink.localReviewFailedCommit?.toLowerCase() === workerMatch.workerHeadSha?.toLowerCase()) {
+              updatePrBlockedReason = 'Independent review requested changes on the updated local commit.';
+            } else {
+              updatePrBlockedReason = 'Updated local commit requires a fresh passed independent review before updating PR.';
+            }
+          } else if (workerMatch.workerActivity !== 'active') {
+            canUpdatePr = true;
+          }
+        }
+
+        pullRequests.push({
+          id: prId,
+          projectId: primaryProject.id,
+          projectName: getProjectDisplayName(primaryProject),
+          matchedProjectIds,
+          repoSlug: target.repoSlug,
+          number: pr.number,
+          url: pr.url,
+          title: pr.title,
+          state: pr.state,
+          isDraft: pr.isDraft,
+          ...(pr.reviewDecision !== undefined ? { reviewDecision: pr.reviewDecision } : {}),
+          displayState: pr.displayState,
+          headRefName: pr.headRefName,
+          baseRefName: pr.baseRefName,
+          ...(pr.headRefOid ? { headRefOid: pr.headRefOid } : {}),
+          ...(pr.authorLogin ? { authorLogin: pr.authorLogin } : {}),
+          ...(pr.updatedAt ? { updatedAt: pr.updatedAt } : {}),
+          ...(pr.createdAt ? { createdAt: pr.createdAt } : {}),
+          ...(pr.mergedAt ? { mergedAt: pr.mergedAt } : {}),
+          ...(pr.closedAt ? { closedAt: pr.closedAt } : {}),
+          ...(pr.mergeableRaw ? { mergeableRaw: pr.mergeableRaw } : {}),
+          ...(pr.mergeStateStatus ? { mergeStateStatus: pr.mergeStateStatus } : {}),
+          mergeability: pr.mergeability,
+          ...(pr.mergeabilityDetail ? { mergeabilityDetail: pr.mergeabilityDetail } : {}),
+          checks: pr.checks,
+          ...(taskLink ? { taskLink } : {}),
+          workerMatch,
+          canUpdatePr,
+          ...(updatePrBlockedReason ? { updatePrBlockedReason } : {}),
+        });
+      }
+    }
+
+    // Build per-project status summaries for all configured projects so the UI can show
+    // accurate per-project badges, missing remotes, auth errors, and duplicate repo notices.
+    const projectStatuses: ProjectPullRequestSourceStatus[] = inspections.map((insp) => {
+      const workflowMode = normalizeWorkflowMode(insp.project.gitWorkflowMode);
+      if (insp.status !== 'ready' || !insp.repoSlug) {
+        return {
+          projectId: insp.project.id,
+          projectName: insp.projectName,
+          projectPath: insp.project.path,
+          gitWorkflowMode: workflowMode,
+          status: insp.status,
+          ...(insp.remoteUrl ? { remoteUrl: insp.remoteUrl } : {}),
+          ...(insp.error ? { error: insp.error } : {}),
+          prCount: 0,
+          openCount: 0,
+          conflictingCount: 0,
+        };
+      }
+      const slugKey = insp.repoSlug.toLowerCase();
+      const group = projectsBySlug.get(slugKey) ?? [];
+      const sharedWithProjectIds = group
+        .map((g) => g.project.id)
+        .filter((id) => id !== insp.project.id);
+      const res = repoResults.get(slugKey);
+      const entry = res?.entry ?? this.repoCache.get(slugKey);
+      const prs = entry?.ok ? entry.prs : [];
+      const openCount = prs.filter((p) => p.state === 'open').length;
+      const conflictingCount = prs.filter((p) => p.state === 'open' && p.mergeability === 'conflicting').length;
+
+      return {
+        projectId: insp.project.id,
+        projectName: insp.projectName,
+        projectPath: insp.project.path,
+        gitWorkflowMode: workflowMode,
+        status: !entry ? 'ready' : entry.ok ? 'ready' : (entry.errorKind ?? 'error'),
+        repoSlug: insp.repoSlug,
+        remoteUrl: insp.remoteUrl,
+        ...(entry && !entry.ok && entry.error ? { error: entry.error } : {}),
+        prCount: prs.length,
+        openCount,
+        conflictingCount,
+        ...(entry ? { fetchedAt: new Date(entry.fetchedAtMs).toISOString() } : {}),
+        ...(res ? { fromCache: res.fromCache } : {}),
+        ...(entry?.backoffUntilMs && entry.backoffUntilMs > this.now()
+          ? { backoffUntil: new Date(entry.backoffUntilMs).toISOString() }
+          : {}),
+        ...(sharedWithProjectIds.length > 0 ? { sharedWithProjectIds } : {}),
+      };
+    });
+
+    return {
+      ok: true,
+      fetchedAt: new Date(this.now()).toISOString(),
+      projects: projectStatuses,
+      pullRequests,
+      ghAvailable,
+      ghAuthenticated,
+    };
+  }
+
+  /**
+   * Dispatches owner-confirmed merge-conflict resolution to the EXACT original Chud Code worker
+   * for a verified conflicting PR. Never routes to a reviewer, never creates a new worker, and
+   * prevents duplicate or concurrent dispatches.
+   */
+  async resolveConflicts(req: ResolvePrConflictsRequest): Promise<ResolvePrConflictsResult> {
+    if (req.confirmed !== true) {
+      return {
+        ok: false,
+        errorKind: 'confirmation_required',
+        error: 'Explicit owner confirmation is required before dispatching conflict resolution.',
+      };
+    }
+
+    const headBranch = (req.headBranch || '').trim();
+    const baseBranch = (req.baseBranch || '').trim();
+    const prUrl = (req.prUrl || '').trim();
+    const workerId = (req.expectedWorkerSessionId || '').trim();
+
+    if (!isSafeGitBranchName(headBranch) || !isSafeGitBranchName(baseBranch)) {
+      return {
+        ok: false,
+        errorKind: 'branch_mismatch',
+        error: 'Unsafe or missing PR branch names.',
+      };
+    }
+    if (isProtectedBranch(headBranch, baseBranch) || headBranch === baseBranch) {
+      return {
+        ok: false,
+        errorKind: 'protected_branch',
+        error: `Cannot run conflict resolution on protected branch "${headBranch}".`,
+      };
+    }
+    if (!workerId) {
+      return {
+        ok: false,
+        errorKind: 'no_worker',
+        error: `No Chud Code worker session is linked to branch "${headBranch}".`,
+      };
+    }
+
+    const prLockKey = `pr:${req.projectId}:${req.prNumber}`;
+    const workerLockKey = `worker:${workerId}`;
+    const urlLockKey = `url:${prUrl.toLowerCase()}`;
+    if (
+      this.inFlightConflictDispatches.has(prLockKey) ||
+      this.inFlightConflictDispatches.has(workerLockKey) ||
+      this.inFlightConflictDispatches.has(urlLockKey)
+    ) {
+      return {
+        ok: false,
+        alreadyInProgress: true,
+        errorKind: 'duplicate_in_flight',
+        error: `Conflict resolution for PR #${req.prNumber} is already being dispatched.`,
+      };
+    }
+
+    this.inFlightConflictDispatches.add(prLockKey);
+    this.inFlightConflictDispatches.add(workerLockKey);
+    this.inFlightConflictDispatches.add(urlLockKey);
+
+    try {
+      const allProjects = [...this.deps.getProjects()];
+      const allSessions = [...this.deps.getSessions()];
+      const project = allProjects.find((p) => p.id === req.projectId);
+      if (!project) {
+        return { ok: false, errorKind: 'unknown', error: 'Project was not found.' };
+      }
+
+      const worker = allSessions.find((s) => s.id === workerId);
+      if (!worker || worker.archived) {
+        return {
+          ok: false,
+          errorKind: 'no_worker',
+          error: 'Original worker session is missing or archived.',
+        };
+      }
+      if (worker.originToolUseId || worker.roadmapTask?.role === 'reviewer') {
+        return {
+          ok: false,
+          errorKind: 'reviewer_rejected',
+          error: 'Conflict resolution cannot be dispatched to a reviewer or subagent session.',
+        };
+      }
+
+      // Verify project / repository ownership
+      const projectInsp = await this.inspectProjectRepo(project);
+      const workerProject = allProjects.find((p) => p.id === worker.projectId);
+      const workerProjectInsp =
+        workerProject && workerProject.id !== project.id
+          ? await this.inspectProjectRepo(workerProject)
+          : projectInsp;
+      const sameRepo =
+        worker.projectId === project.id ||
+        Boolean(
+          projectInsp.repoSlug &&
+            workerProjectInsp.repoSlug &&
+            projectInsp.repoSlug.toLowerCase() === workerProjectInsp.repoSlug.toLowerCase()
+        );
+      if (!sameRepo) {
+        return {
+          ok: false,
+          errorKind: 'no_worker',
+          error: 'Selected worker session belongs to a different repository.',
+        };
+      }
+
+      const workerCwd = worker.cwd || worker.worktree?.path || '';
+      if (!workerCwd || !this.pathExists(workerCwd)) {
+        return {
+          ok: false,
+          errorKind: 'no_worker',
+          error: 'Original worker worktree does not exist on disk.',
+        };
+      }
+
+      // Verify exact live checked-out branch matches PR headBranch
+      let liveBranch = '';
+      let liveHeadSha = '';
+      try {
+        liveBranch = (await this.runGit(workerCwd, ['branch', '--show-current'])).stdout.trim();
+        liveHeadSha = (await this.runGit(workerCwd, ['rev-parse', 'HEAD'])).stdout.trim();
+      } catch {
+        return {
+          ok: false,
+          errorKind: 'branch_mismatch',
+          error: 'Could not inspect the original worker Git worktree.',
+        };
+      }
+      if (liveBranch !== headBranch) {
+        return {
+          ok: false,
+          errorKind: 'branch_mismatch',
+          error: `Original worker is checked out on "${liveBranch || '(detached)'}", not PR branch "${headBranch}".`,
+        };
+      }
+
+      // Prevent dispatch while worker is already running or waiting on confirmation
+      const activity = sessionActivityWithDescendants(worker, allSessions, (sid) =>
+        this.deps.hasPendingConfirmation(sid)
+      );
+      if (
+        activity === 'active' ||
+        this.deps.isSessionBusy(worker.id) ||
+        activity === 'waiting' ||
+        this.deps.hasPendingConfirmation(worker.id)
+      ) {
+        return {
+          ok: false,
+          alreadyInProgress: true,
+          errorKind: 'worker_busy',
+          error: 'Original worker session is already busy or waiting for confirmation.',
+        };
+      }
+
+      // Re-verify live GitHub PR is open and genuinely conflicting (NEVER dispatch on UNKNOWN/checking/MERGEABLE)
+      let livePr: ParsedGhListedPr | null = null;
+      try {
+        const viewArgs = [
+          'pr',
+          'view',
+          prUrl || String(req.prNumber),
+          ...(projectInsp.repoSlug ? ['--repo', projectInsp.repoSlug] : []),
+          '--json',
+          PR_LIST_JSON_FIELDS,
+        ];
+        const out = await this.runGh(workerCwd, viewArgs);
+        livePr = parseGhListedPr(JSON.parse(out.stdout) as RawGhListedPr);
+      } catch (err) {
+        const classified = classifyGhListError(err);
+        return {
+          ok: false,
+          errorKind: 'unknown',
+          error: `Could not verify PR #${req.prNumber} conflict status on GitHub: ${classified.message}`,
+        };
+      }
+
+      if (!livePr) {
+        return {
+          ok: false,
+          errorKind: 'unknown',
+          error: `Could not parse live GitHub metadata for PR #${req.prNumber}.`,
+        };
+      }
+      if (livePr.state !== 'open') {
+        return {
+          ok: false,
+          errorKind: 'pr_closed',
+          error: `PR #${livePr.number} is ${livePr.state} and cannot have conflicts resolved.`,
+        };
+      }
+      if (livePr.headRefName !== headBranch || livePr.baseRefName !== baseBranch) {
+        return {
+          ok: false,
+          errorKind: 'branch_mismatch',
+          error: `PR #${livePr.number} branches changed on GitHub (${livePr.headRefName} -> ${livePr.baseRefName}). Refresh and retry.`,
+        };
+      }
+      if (livePr.mergeability !== 'conflicting') {
+        return {
+          ok: false,
+          errorKind: 'not_conflicting',
+          error:
+            livePr.mergeability === 'checking' || livePr.mergeability === 'unknown'
+              ? `GitHub is still checking mergeability for PR #${livePr.number}; wait until conflicts are verified.`
+              : `PR #${livePr.number} is no longer reported as conflicting on GitHub.`,
+        };
+      }
+
+      const conflictHeadOid = livePr.headRefOid || req.expectedHeadOid || liveHeadSha;
+
+      // Resolve linked roadmap task (if any) and verify worker matches task.linkedThreadId
+      const tasks = await this.readProjectTasks(workerProject ?? project);
+      let matchedTask: Job | undefined;
+      if (req.taskId) {
+        matchedTask = tasks.find((t) => t.id === req.taskId);
+      }
+      if (!matchedTask) {
+        const byUrl = tasks.find(
+          (t) => t.pullRequest?.url && t.pullRequest.url.trim().toLowerCase() === livePr!.url.toLowerCase()
+        );
+        const byNumber = tasks.find((t) => t.pullRequest?.number === livePr!.number);
+        const byWorker = tasks.find((t) => t.linkedThreadId === worker.id);
+        matchedTask = byUrl ?? byNumber ?? byWorker;
+      }
+      if (matchedTask?.linkedThreadId && matchedTask.linkedThreadId !== worker.id) {
+        return {
+          ok: false,
+          errorKind: 'no_worker',
+          error: `Task ${matchedTask.id} belongs to a different original worker session.`,
+        };
+      }
+
+      const taskProjectId = matchedTask ? (workerProject ?? project).id : undefined;
+
+      // Atomically mark repair in progress & invalidate stale approval BEFORE sending message
+      if (matchedTask && taskProjectId && this.deps.roadmap) {
+        const begin = await this.deps.roadmap.beginPrConflictRepair({
+          projectId: taskProjectId,
+          taskId: matchedTask.id,
+          workerId: worker.id,
+          prNumber: livePr.number,
+          prUrl: livePr.url,
+          headBranch,
+          baseBranch,
+          conflictHeadOid,
+          previousCommit: liveHeadSha || undefined,
+        });
+        if (!begin.ok) {
+          return {
+            ok: false,
+            ...(begin.alreadyInProgress ? { alreadyInProgress: true } : {}),
+            errorKind: begin.alreadyInProgress ? 'duplicate_in_flight' : 'unknown',
+            error: begin.error || 'Could not start conflict repair on roadmap task.',
+          };
+        }
+      }
+
+      const prompt = buildConflictResolutionPrompt({
+        prNumber: livePr.number,
+        prUrl: livePr.url,
+        repoSlug: projectInsp.repoSlug,
+        headBranch,
+        baseBranch,
+        conflictHeadOid,
+        ...(matchedTask
+          ? {
+              task: {
+                id: matchedTask.id,
+                title: matchedTask.title,
+                summary: matchedTask.summary,
+                acceptance: matchedTask.acceptance,
+              },
+            }
+          : {}),
+      });
+
+      const sendRes = await this.deps.sendMessage({ sessionId: worker.id, prompt }, { origin: 'human' });
+      if (!sendRes.ok) {
+        const errMsg = sendRes.error || 'Could not dispatch conflict resolution to original worker.';
+        if (matchedTask && taskProjectId && this.deps.roadmap) {
+          await this.deps.roadmap.markPrConflictRepairBlocked(taskProjectId, matchedTask.id, errMsg).catch(() => {});
+        }
+        return {
+          ok: false,
+          errorKind: 'dispatch_failed',
+          error: errMsg,
+        };
+      }
+
+      this.manualConflictRepairs.set(livePr.url.toLowerCase(), {
+        workerId: worker.id,
+        headOid: conflictHeadOid,
+        startedAt: this.now(),
+      });
+      if (projectInsp.repoSlug) {
+        this.clearCache(projectInsp.repoSlug);
+      }
+
+      return {
+        ok: true,
+        workerSessionId: worker.id,
+        ...(matchedTask ? { taskId: matchedTask.id } : {}),
+      };
+    } finally {
+      this.inFlightConflictDispatches.delete(prLockKey);
+      this.inFlightConflictDispatches.delete(workerLockKey);
+      this.inFlightConflictDispatches.delete(urlLockKey);
+    }
+  }
+}

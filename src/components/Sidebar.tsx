@@ -75,6 +75,9 @@ interface Props {
   /** Opens the Home (Roadmap) dashboard. */
   onOpenHome?: () => void;
   homeActive?: boolean;
+  /** Opens the dedicated Pull Requests view. */
+  onOpenPullRequests?: () => void;
+  pullRequestsActive?: boolean;
   /** Toggles the floating ChatGPT Dot widget. */
   onToggleRaiden?: () => void;
   dotsOpen?: boolean;
@@ -336,6 +339,8 @@ const SidebarInner: React.FC<Props> = ({
   onOpenNewSessionScreen,
   onOpenHome,
   homeActive,
+  onOpenPullRequests,
+  pullRequestsActive,
   onToggleRaiden,
   dotsOpen,
   dotsCallStatus,
@@ -887,6 +892,8 @@ const SidebarInner: React.FC<Props> = ({
           onOpenNewSessionScreen={onOpenNewSessionScreen}
           onOpenHome={onOpenHome}
           homeActive={homeActive}
+          onOpenPullRequests={onOpenPullRequests}
+          pullRequestsActive={pullRequestsActive}
           onToggleRaiden={onToggleRaiden}
           dotsOpen={dotsOpen}
           dotsCallStatus={dotsCallStatus}
@@ -913,7 +920,7 @@ const SidebarInner: React.FC<Props> = ({
             type="button"
             onClick={onOpenNewSessionScreen}
             className={`flex-1 flex items-center gap-2 px-2.5 py-1.5 rounded-md text-[14px] transition-colors ${
-              activeSessionId === null && !homeActive
+              activeSessionId === null && !homeActive && !pullRequestsActive
                 ? 'bg-white/[0.11] text-white font-medium'
                 : 'text-slate-200 hover:bg-white/[0.07]'
             }`}
@@ -932,6 +939,19 @@ const SidebarInner: React.FC<Props> = ({
               }`}
             >
               <House className="w-4 h-4" />
+            </button>
+          )}
+          {onOpenPullRequests && (
+            <button
+              type="button"
+              onClick={onOpenPullRequests}
+              title="Pull Requests (Ctrl+Shift+G)"
+              aria-label="Pull Requests"
+              className={`p-1.5 rounded-md transition-colors ${
+                pullRequestsActive ? 'bg-white/[0.11] text-white' : 'text-slate-400 hover:bg-white/[0.07] hover:text-white'
+              }`}
+            >
+              <GitPullRequest className="w-4 h-4" />
             </button>
           )}
           {onSetSidebarMode && (

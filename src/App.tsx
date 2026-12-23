@@ -9,6 +9,7 @@ import {
   Columns2,
   Download,
   FolderTree,
+  GitPullRequest,
   Globe,
   House,
   MoreVertical,
@@ -120,6 +121,9 @@ const FileBrowserPane = lazyChunk(() =>
 // Home screen: the Roadmap dashboard (shown when no chat is open)
 const RoadmapPage = lazyChunk(() =>
   import('./components/roadmap/RoadmapPage').then((m) => ({ default: m.RoadmapPage }))
+);
+const PullRequestsPage = lazyChunk(() =>
+  import('./components/pullRequests/PullRequestsPage').then((m) => ({ default: m.PullRequestsPage }))
 );
 const BrowserPane = lazyChunk(() =>
   import('./components/BrowserPane').then((m) => ({ default: m.BrowserPane }))
@@ -349,8 +353,11 @@ export default function App() {
   const [pendingConfirmations, setPendingConfirmations] = useState<
     Record<string, PendingConfirmationRequest[]>
   >({});
-  /** Home (Roadmap dashboard) is shown while no chat is open, unless the user opened a new-chat draft. */
+  /** Home (Roadmap dashboard) or Pull Requests view is shown while no chat is open, unless the user opened a new-chat draft. */
   const [homeOpen, setHomeOpen] = useState(true);
+  const [pullRequestsOpen, setPullRequestsOpen] = useState(false);
+  const [requestedPrProject, setRequestedPrProject] = useState<{ id: string; nonce: number } | null>(null);
+  const [pullRequestsRefreshNonce, setPullRequestsRefreshNonce] = useState(0);
   const [pmThreads] = usePmThreads();
   const [showPmChats] = useShowPmChats();
   const [codexSignedIn, setCodexSignedIn] = useState<boolean | null>(null);
@@ -445,8 +452,21 @@ export default function App() {
 
   const handleOpenHome = useStableHandler(() => {
     setActiveSessionId(null);
+    setPullRequestsOpen(false);
     setHomeOpen(true);
     setFocusedPane('primary');
+  });
+  const handleOpenPullRequests = useStableHandler((projectId?: string) => {
+    setActiveSessionId(null);
+    setHomeOpen(false);
+    setPullRequestsOpen(true);
+    setFocusedPane('primary');
+    if (projectId) {
+      setRequestedPrProject({ id: projectId, nonce: Date.now() });
+    }
+  });
+  const sidebarOpenPullRequests = useStableHandler(() => {
+    handleOpenPullRequests();
   });
   /** Toggles the floating ChatGPT Dot widget; if embedded loading failed, uses the managed browser app window. */
   const handleToggleRaiden = useStableHandler(() => {
@@ -487,9 +507,13 @@ export default function App() {
     setDraftProjectId(projectId);
     setActiveSessionId(null);
     setHomeOpen(false);
+    setPullRequestsOpen(false);
   }, []);
   useEffect(() => {
-    if (activeSessionId) setHomeOpen(true);
+    if (activeSessionId) {
+      setPullRequestsOpen(false);
+      setHomeOpen(true);
+    }
   }, [activeSessionId]);
 
   useEffect(() => {
@@ -515,6 +539,9 @@ export default function App() {
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'm') {
         e.preventDefault();
         handleOpenHome();
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        handleOpenPullRequests();
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'd') {
         e.preventDefault();
         handleToggleRaiden();
@@ -525,7 +552,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleToggleBrowser, handleToggleFileBrowser, handleOpenHome, handleToggleRaiden]);
+  }, [handleToggleBrowser, handleToggleFileBrowser, handleOpenHome, handleOpenPullRequests, handleToggleRaiden]);
 
   // Apply active CSS theme variables live & persist lightweight startup appearance cache
   useEffect(() => {
@@ -1011,8 +1038,10 @@ export default function App() {
     }
     prevActiveRootThreadIdRef.current = activeRootThreadId;
   }, [activeRootThreadId]);
-  /** Home (the Roadmap dashboard) fills the primary pane while no chat is open there. */
-  const showHome = homeOpen && !activeSessionId;
+  /** Home (the Roadmap dashboard) or Pull Requests view fills the primary pane while no chat is open there. */
+  const showPullRequests = pullRequestsOpen && !activeSessionId;
+  const showHome = homeOpen && !pullRequestsOpen && !activeSessionId;
+  const showWorkspacePage = showHome || showPullRequests;
   const dotsOccluded = Boolean(
     settingsTab ||
       usageDashboardOpen ||
@@ -2606,6 +2635,9 @@ export default function App() {
           taskTitle: input.taskTitle,
         });
       },
+      openPullRequests: (projectId) => {
+        handleOpenPullRequests(projectId);
+      },
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
@@ -2784,7 +2816,7 @@ export default function App() {
         <ThemeBackdrop
           settings={settings}
           wallpaperDataUrl={wallpaperPlayable ? wallpaperDataUrl : null}
-          wide={showHome}
+          wide={showWorkspacePage}
           onWallpaperFailed={setFailedWallpaperUrl}
         />
       </div>
@@ -2820,6 +2852,8 @@ export default function App() {
         onOpenNewSessionScreen={sidebarNewSessionScreen}
         onOpenHome={handleOpenHome}
         homeActive={showHome}
+        onOpenPullRequests={sidebarOpenPullRequests}
+        pullRequestsActive={showPullRequests}
         onToggleRaiden={handleToggleRaiden}
         dotsOpen={dotsOpen}
         dotsCallStatus={dotsState.callStatus}
@@ -2842,6 +2876,8 @@ export default function App() {
           <div className="relative top-[5px] flex items-center gap-2 min-w-0 text-[13.5px] titlebar-no-drag">
             {showHome ? (
               <span className="font-medium text-slate-100 truncate">Home</span>
+            ) : showPullRequests ? (
+              <span className="font-medium text-slate-100 truncate">Pull Requests</span>
             ) : (
               <>
                 {activeProject && (
@@ -3023,6 +3059,22 @@ export default function App() {
                   role="menuitem"
                   onClick={() => {
                     setOverflowMenuOpen(false);
+                    handleOpenPullRequests();
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
+                >
+                  <span className="flex items-center gap-2">
+                    <GitPullRequest className="w-3.5 h-3.5 text-slate-400" />
+                    <span>Pull Requests</span>
+                  </span>
+                  <kbd className="text-[10.5px] font-mono text-slate-500">Ctrl+Shift+G</kbd>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOverflowMenuOpen(false);
                     handleToggleRaiden();
                   }}
                   className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
@@ -3087,7 +3139,7 @@ export default function App() {
                   )}
                 </button>
 
-                {!showHome && (
+                {!showWorkspacePage && (
                   <button
                     type="button"
                     role="menuitem"
@@ -3152,6 +3204,26 @@ export default function App() {
                     <RoadmapHostProvider value={roadmapHost}>
                       <RoadmapPage />
                     </RoadmapHostProvider>
+                  </Suspense>
+                </ErrorBoundary>
+              </div>
+            </div>
+          ) : showPullRequests ? (
+            <div className="relative flex min-w-0 flex-1 flex-col">
+              <div className="relative z-10 flex min-h-0 flex-1 flex-col">
+                <ErrorBoundary label="pull requests" className="m-4 self-start flex-1">
+                  <Suspense fallback={null}>
+                    <PullRequestsPage
+                      projects={projects}
+                      projectsHydrated={stateHydrated}
+                      requestedProjectId={requestedPrProject}
+                      refreshNonce={pullRequestsRefreshNonce}
+                      onOpenSession={(sid) => {
+                        setActiveSessionId(sid);
+                        setFocusedPane('primary');
+                      }}
+                      onOpenGitAction={(target) => setGitActionTarget(target)}
+                    />
                   </Suspense>
                 </ErrorBoundary>
               </div>
@@ -3332,7 +3404,7 @@ export default function App() {
           )}
           </div>
 
-          {!showHome && lineageAgentSession && (
+          {!showWorkspacePage && lineageAgentSession && (
             <ErrorBoundary label="lineage agent panel" className="m-4 self-start" onDismiss={handleCloseLineagePanel}>
               <LineageAgentPanel
                 projects={projects}
@@ -3615,6 +3687,7 @@ export default function App() {
           onClose={() => setGitActionTarget(null)}
           onCompleted={() => {
             void refreshGitAndConnectors(activeProjectPath, activeGitCwd);
+            setPullRequestsRefreshNonce((n) => n + 1);
           }}
         />
       )}

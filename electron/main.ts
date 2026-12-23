@@ -75,6 +75,8 @@ import {
   type GitPushRequest,
   type ProjectGitWorkflowMode,
 } from '../shared/gitActions';
+import { PullRequestsService } from './pullRequests';
+import type { PullRequestsListRequest, ResolvePrConflictsRequest } from '../shared/pullRequests';
 import { resolveLocalPaths } from './localPathResolver';
 import { preserveWindowsMicLevel } from './callAudioPolicy';
 import { ThumbnailService } from './imageThumbs';
@@ -219,6 +221,7 @@ const discordRpc = new DiscordRpcService(store);
 let remoteServer: RemoteControlService | null = null;
 let sessionMgmt: SessionMgmtService | null = null;
 let roadmap: RoadmapService | null = null;
+let pullRequests: PullRequestsService | null = null;
 let autoResume: AutoResumeService | null = null;
 let restartResume: RestartResumeService | null = null;
 
@@ -488,6 +491,14 @@ roadmap = new RoadmapService({
         prState: async () => null,
       }
     : {}),
+});
+pullRequests = new PullRequestsService({
+  getProjects: () => store.getSnapshot().projects,
+  getSessions: () => store.getSnapshot().sessions,
+  isSessionBusy: (sessionId) => runner.isSessionBusy(sessionId),
+  hasPendingConfirmation: (sessionId) => Boolean(runner.getPendingConfirmationForSession(sessionId)),
+  sendMessage: (req, internal) => runner.sendMessage(req, internal),
+  roadmap,
 });
 // Continues Claude and GPT sessions after a usage-limit reset, through the same send path as the composer.
 autoResume = new AutoResumeService({
@@ -1179,8 +1190,15 @@ function registerIpcHandlers(): void {
       workflowMode,
       confirmed: req.confirmed === true,
     });
-    if (res.ok && typeof req.projectId === 'string' && typeof req.taskId === 'string' && roadmap) {
-      await roadmap.refreshTaskPr(req.projectId, req.taskId).catch(() => {});
+    if (res.ok) {
+      pullRequests?.clearCache();
+      if (typeof req.projectId === 'string' && typeof req.taskId === 'string' && roadmap) {
+        if (res.headSha && (req.requireOpenPr === true || workflowMode === 'collaborative-pr')) {
+          await roadmap.recordTaskPrPushed(req.projectId, req.taskId, res.headSha, res.pr).catch(() => {});
+        } else {
+          await roadmap.refreshTaskPr(req.projectId, req.taskId).catch(() => {});
+        }
+      }
     }
     return res;
   });
@@ -1201,10 +1219,48 @@ function registerIpcHandlers(): void {
       draft: req.draft === true,
       confirmed: req.confirmed === true,
     });
-    if (res.ok && res.pr && typeof req.projectId === 'string' && typeof req.taskId === 'string' && roadmap) {
-      await roadmap.recordTaskPullRequest(req.projectId, req.taskId, res.pr, String(req.expectedHeadSha || '')).catch(() => {});
+    if (res.ok && res.pr) {
+      pullRequests?.clearCache();
+      if (typeof req.projectId === 'string' && typeof req.taskId === 'string' && roadmap) {
+        await roadmap.recordTaskPullRequest(req.projectId, req.taskId, res.pr, String(req.expectedHeadSha || '')).catch(() => {});
+      }
     }
     return res;
+  });
+  handle('pull-requests:list', async (_e, raw: unknown) => {
+    const req = (raw && typeof raw === 'object' ? raw : {}) as Partial<PullRequestsListRequest>;
+    if (!pullRequests) {
+      return {
+        ok: false,
+        fetchedAt: new Date().toISOString(),
+        projects: [],
+        pullRequests: [],
+        ghAvailable: true,
+        ghAuthenticated: true,
+        error: 'Pull Requests service unavailable.',
+      };
+    }
+    return pullRequests.listPullRequests({
+      ...(typeof req.projectId === 'string' ? { projectId: req.projectId } : {}),
+      force: req.force === true,
+    });
+  });
+  handle('pull-requests:resolve-conflicts', async (_e, raw: unknown) => {
+    const req = (raw && typeof raw === 'object' ? raw : {}) as Partial<ResolvePrConflictsRequest>;
+    if (!pullRequests) {
+      return { ok: false, errorKind: 'unknown', error: 'Pull Requests service unavailable.' };
+    }
+    return pullRequests.resolveConflicts({
+      projectId: String(req.projectId || ''),
+      prNumber: typeof req.prNumber === 'number' ? req.prNumber : Number(req.prNumber || 0),
+      prUrl: String(req.prUrl || ''),
+      headBranch: String(req.headBranch || ''),
+      baseBranch: String(req.baseBranch || ''),
+      ...(typeof req.expectedHeadOid === 'string' ? { expectedHeadOid: req.expectedHeadOid } : {}),
+      expectedWorkerSessionId: String(req.expectedWorkerSessionId || ''),
+      ...(typeof req.taskId === 'string' && req.taskId ? { taskId: req.taskId } : {}),
+      confirmed: req.confirmed === true,
+    });
   });
 
   handle('dialog:pick-folder', async (event) => {
