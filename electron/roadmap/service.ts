@@ -1072,6 +1072,77 @@ export class RoadmapService {
     return { ok: false, error: 'Could not record updated PR push.' };
   }
 
+  /**
+   * Called immediately after a host-executed GitHub PR merge succeeds (or when revalidation detects
+   * the PR was already merged on GitHub). Updates PR metadata to `merged` and transitions the task to `done`.
+   */
+  async recordTaskPrMerged(
+    projectId: string,
+    taskId: string,
+    input: {
+      prNumber: number;
+      prUrl: string;
+      headSha: string;
+      baseBranch: string;
+      headBranch: string;
+      mergeCommitSha?: string;
+    }
+  ): Promise<{ ok: boolean; phase?: string; error?: string }> {
+    const root = this.projectRoot(projectId);
+    if (!root) return { ok: false, error: 'Unknown project.' };
+    const file = path.join(root, ROADMAP_FILE);
+    this.prCache.delete(input.prUrl);
+    await clearConflictRepairApproval(this.approvalsFile, root, taskId).catch(() => {});
+
+    for (let attempt = 1; attempt <= ANSWER_ATTEMPTS; attempt++) {
+      const raw = await readRoadmap(file);
+      if (!raw) return { ok: false, error: 'This project has no ROADMAP.json.' };
+      let doc: RoadmapDoc;
+      try {
+        doc = JSON.parse(raw) as RoadmapDoc;
+      } catch {
+        if (attempt >= ANSWER_ATTEMPTS) return { ok: false, error: 'ROADMAP.json is not valid JSON.' };
+        await new Promise((r) => setTimeout(r, 40 * attempt));
+        continue;
+      }
+      const t = tasksOf(doc).find((j) => j.id === taskId);
+      if (!t) return { ok: false, error: `Task ${taskId} was not found in ROADMAP.json.` };
+      const now = new Date().toISOString();
+      t.pullRequest = {
+        ...(t.pullRequest ?? {
+          url: input.prUrl,
+          commit: input.headSha,
+          baseBranch: input.baseBranch,
+        }),
+        url: input.prUrl,
+        number: input.prNumber,
+        headBranch: input.headBranch,
+        baseBranch: input.baseBranch,
+        commit: input.headSha,
+        headOid: input.headSha,
+        state: 'merged',
+        mergeability: 'not_applicable',
+        checkedAt: now,
+      };
+      delete t.pullRequest.conflictRepair;
+      delete t.localReviewFailedCommit;
+      delete t.queueReason;
+      t.finishedAt = t.finishedAt ?? now;
+      t.integratedCommit = input.mergeCommitSha || input.headSha;
+      transition(t, 'done', `PR #${input.prNumber} merged into ${input.baseBranch}`, now);
+      doc.updatedAt = now;
+      try {
+        await saveRoadmap(file, raw, JSON.stringify(doc, null, 2) + '\n');
+        this.notify({ type: 'roadmap-changed', projectId });
+        return { ok: true, phase: phaseOf(t) };
+      } catch {
+        if (attempt >= ANSWER_ATTEMPTS) return { ok: false, error: 'ROADMAP.json changed while recording PR merge.' };
+        await new Promise((r) => setTimeout(r, 40 * attempt));
+      }
+    }
+    return { ok: false, error: 'Could not record merged PR state.' };
+  }
+
   /** Refreshes a roadmap task's live GitHub PR state and reconciles its phase immediately. */
   async refreshTaskPr(
     projectId: string,

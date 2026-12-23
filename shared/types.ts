@@ -14,6 +14,10 @@ import type {
   ProjectGitWorkflowMode,
 } from './gitActions';
 import type {
+  MergePrRequest,
+  MergePrResult,
+  PreviewMergePrRequest,
+  PreviewMergePrResult,
   PullRequestsListRequest,
   PullRequestsListResponse,
   ResolvePrConflictsRequest,
@@ -1356,6 +1360,8 @@ export interface CommandDeckAPI {
   roadmapRefreshTaskPr: (ref: RoadmapTaskRef) => Promise<{ ok: boolean; pr?: GitPrLookupResult['pr']; phase?: string; error?: string }>;
   pullRequestsList: (req?: PullRequestsListRequest) => Promise<PullRequestsListResponse>;
   pullRequestsResolveConflicts: (req: ResolvePrConflictsRequest) => Promise<ResolvePrConflictsResult>;
+  pullRequestsPreviewMerge: (req: PreviewMergePrRequest) => Promise<PreviewMergePrResult>;
+  pullRequestsMerge: (req: MergePrRequest) => Promise<MergePrResult>;
   pickFolder: () => Promise<string | null>;
   pickFiles: () => Promise<ChatFileAttachment[]>;
   inspectFiles: (filePaths: string[]) => Promise<ChatFileAttachment[]>;

@@ -27,6 +27,7 @@ import {
   PULL_REQUESTS_ALL_PROJECTS,
   countPullRequestStates,
   filterPullRequests,
+  formatMergeMethodLabel,
   readPullRequestsProjectFilter,
   readPullRequestsStateFilter,
   resolvePullRequestsProjectFilter,
@@ -40,6 +41,7 @@ import {
 import { getProjectDisplayName } from '../../../shared/projectName';
 import { Button, ScrollArea, Toggle, ToggleGroup, WorkspacePageContainer, cn } from '../roadmap/ui';
 import type { GitActionConfirmTarget } from '../GitActionConfirmModal';
+import { MergePrConfirmModal } from './MergePrConfirmModal';
 import { ResolveConflictsModal } from './ResolveConflictsModal';
 
 const POLL_INTERVAL_MS = 45_000;
@@ -275,6 +277,7 @@ export const PullRequestsPage: React.FC<Props> = ({
   const [refreshing, setRefreshing] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [resolveTarget, setResolveTarget] = useState<PullRequestItem | null>(null);
+  const [mergeTarget, setMergeTarget] = useState<PullRequestItem | null>(null);
   const [dispatchNotice, setDispatchNotice] = useState<{ kind: 'success' | 'info'; text: string } | null>(null);
   const [inFlightUiIds, setInFlightUiIds] = useState<ReadonlySet<string>>(() => new Set());
   const reqSeqRef = useRef(0);
@@ -634,6 +637,19 @@ export const PullRequestsPage: React.FC<Props> = ({
                 >
                   <Upload className="size-3" />
                   <span>Update PR</span>
+                </Button>
+              ) : null}
+
+              {/* Contextual Merge PR button: ONLY shown when server-verified genuinely ready to merge (CLEAN, approved/reviews & checks satisfied, authorized, no local repair or unpushed commits) */}
+              {pr.canMerge ? (
+                <Button
+                  size="xs"
+                  variant="default"
+                  onClick={() => setMergeTarget(pr)}
+                  title={`Review head SHA and merge method before merging PR #${pr.number} into ${pr.baseRefName}`}
+                >
+                  <GitMerge className="size-3" />
+                  <span>Merge PR → {pr.baseRefName}</span>
                 </Button>
               ) : null}
             </div>
@@ -998,6 +1014,22 @@ export const PullRequestsPage: React.FC<Props> = ({
             if (res.workerSessionId) {
               // Keep user on Pull Requests page with clear live status and Open Thread button available.
             }
+          }}
+        />
+      )}
+
+      {mergeTarget && (
+        <MergePrConfirmModal
+          pr={mergeTarget}
+          onClose={() => setMergeTarget(null)}
+          onMerged={(res) => {
+            const target = mergeTarget;
+            setMergeTarget(null);
+            setDispatchNotice({
+              kind: 'success',
+              text: `Merged PR #${target.number} into ${res.baseBranch || target.baseRefName}${res.mergeMethod ? ` (${formatMergeMethodLabel(res.mergeMethod)})` : ''}.`,
+            });
+            void loadPullRequests(true);
           }}
         />
       )}

@@ -91,6 +91,48 @@ export interface PullRequestTaskLink {
   reviewHistoryCount: number;
 }
 
+export type PullRequestMergeMethod = 'merge' | 'squash' | 'rebase';
+
+export type PullRequestMergeBlockKind =
+  | 'confirmation_required'
+  | 'already_merged'
+  | 'pr_closed'
+  | 'draft'
+  | 'conflicting'
+  | 'behind_base'
+  | 'branch_rules_blocked'
+  | 'review_required'
+  | 'checks_not_satisfied'
+  | 'unknown_state'
+  | 'local_repair_active'
+  | 'unpushed_local_commits'
+  | 'unauthorized'
+  | 'method_not_allowed'
+  | 'head_changed'
+  | 'target_changed'
+  | 'duplicate_in_flight'
+  | 'gh_missing'
+  | 'gh_unauthenticated'
+  | 'network'
+  | 'merge_failed'
+  | 'unknown';
+
+export interface RepoMergeCapabilities {
+  viewerPermission: string;
+  viewerCanMerge: boolean;
+  isArchived: boolean;
+  allowedMergeMethods: PullRequestMergeMethod[];
+  defaultMergeMethod?: PullRequestMergeMethod;
+}
+
+export interface PullRequestMergeEligibility {
+  canMerge: boolean;
+  blockKind?: PullRequestMergeBlockKind;
+  blockReason?: string;
+  allowedMergeMethods: PullRequestMergeMethod[];
+  defaultMergeMethod?: PullRequestMergeMethod;
+}
+
 export interface PullRequestItem {
   /** Stable identifier `${repoSlug.toLowerCase()}#${number}` */
   id: string;
@@ -124,6 +166,9 @@ export interface PullRequestItem {
   canUpdatePr: boolean;
   /** Explains why Update PR is held (e.g. awaiting fresh review of local commit). */
   updatePrBlockedReason?: string;
+  /** Strict server-confirmed readiness for showing the contextual Merge PR button. Fails closed on any ambiguity. */
+  canMerge?: boolean;
+  mergeEligibility?: PullRequestMergeEligibility;
 }
 
 export interface PullRequestsListRequest {
@@ -173,6 +218,71 @@ export interface ResolvePrConflictsResult {
     | 'duplicate_in_flight'
     | 'dispatch_failed'
     | 'unknown';
+}
+
+export interface PreviewMergePrRequest {
+  projectId: string;
+  prNumber: number;
+  prUrl: string;
+  repoSlug?: string;
+  expectedHeadSha?: string;
+  expectedHeadBranch?: string;
+  expectedBaseBranch?: string;
+  taskId?: string;
+}
+
+export interface PreviewMergePrResult {
+  ok: boolean;
+  canMerge: boolean;
+  blockKind?: PullRequestMergeBlockKind;
+  blockReason?: string;
+  repoSlug: string;
+  prNumber: number;
+  prUrl: string;
+  title: string;
+  state: 'open' | 'closed' | 'merged';
+  isDraft: boolean;
+  headRefName: string;
+  baseRefName: string;
+  headRefOid: string;
+  mergeableRaw?: string;
+  mergeStateStatus?: string;
+  reviewDecision?: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | '' | null;
+  checks: PullRequestChecksSummary;
+  allowedMergeMethods: PullRequestMergeMethod[];
+  defaultMergeMethod?: PullRequestMergeMethod;
+  viewerPermission?: string;
+  taskId?: string;
+  fetchedAt: string;
+  error?: string;
+}
+
+export interface MergePrRequest {
+  projectId: string;
+  prNumber: number;
+  prUrl: string;
+  repoSlug?: string;
+  expectedHeadBranch: string;
+  expectedHeadSha: string;
+  expectedBaseBranch: string;
+  mergeMethod: PullRequestMergeMethod;
+  taskId?: string;
+  confirmed: boolean;
+}
+
+export interface MergePrResult {
+  ok: boolean;
+  merged?: boolean;
+  prNumber?: number;
+  prUrl?: string;
+  headSha?: string;
+  baseBranch?: string;
+  mergeMethod?: PullRequestMergeMethod;
+  mergeCommitSha?: string;
+  taskId?: string;
+  alreadyInProgress?: boolean;
+  errorKind?: PullRequestMergeBlockKind;
+  error?: string;
 }
 
 // ── Remote mergeability & checks mapping ────────────────────────────────────────────────────────
@@ -593,6 +703,239 @@ export function filterPullRequests(
     if (Number.isFinite(timeDiff) && timeDiff !== 0) return timeDiff;
     return b.number - a.number;
   });
+}
+
+// ── Strict fail-closed PR merge readiness & repository merge capability parsing ─────────────────
+
+const AUTHORIZED_MERGE_PERMISSIONS = new Set(['ADMIN', 'MAINTAIN', 'WRITE']);
+const SHA_RE = /^[0-9a-f]{40,64}$/i;
+
+export function isPullRequestMergeMethod(value: unknown): value is PullRequestMergeMethod {
+  return value === 'merge' || value === 'squash' || value === 'rebase';
+}
+
+export function formatMergeMethodLabel(method: PullRequestMergeMethod): string {
+  switch (method) {
+    case 'merge':
+      return 'Create a merge commit';
+    case 'squash':
+      return 'Squash and merge';
+    case 'rebase':
+      return 'Rebase and merge';
+  }
+}
+
+/**
+ * Parses `gh repo view --json mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed,viewerDefaultMergeMethod,viewerPermission,isArchived`.
+ * Fails closed (returns null) if permissions or merge settings are missing or malformed.
+ */
+export function parseGhRepoCapabilities(raw: unknown): RepoMergeCapabilities | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (
+    typeof rec.mergeCommitAllowed !== 'boolean' &&
+    typeof rec.squashMergeAllowed !== 'boolean' &&
+    typeof rec.rebaseMergeAllowed !== 'boolean'
+  ) {
+    return null;
+  }
+  const viewerPermission = typeof rec.viewerPermission === 'string' ? rec.viewerPermission.trim().toUpperCase() : '';
+  if (!viewerPermission) return null;
+
+  const isArchived = rec.isArchived === true;
+  const allowedMergeMethods: PullRequestMergeMethod[] = [];
+  if (rec.mergeCommitAllowed === true) allowedMergeMethods.push('merge');
+  if (rec.squashMergeAllowed === true) allowedMergeMethods.push('squash');
+  if (rec.rebaseMergeAllowed === true) allowedMergeMethods.push('rebase');
+
+  const rawDefault =
+    typeof rec.viewerDefaultMergeMethod === 'string' ? rec.viewerDefaultMergeMethod.trim().toUpperCase() : '';
+  let defaultMergeMethod: PullRequestMergeMethod | undefined;
+  if (rawDefault === 'MERGE' && allowedMergeMethods.includes('merge')) defaultMergeMethod = 'merge';
+  else if (rawDefault === 'SQUASH' && allowedMergeMethods.includes('squash')) defaultMergeMethod = 'squash';
+  else if (rawDefault === 'REBASE' && allowedMergeMethods.includes('rebase')) defaultMergeMethod = 'rebase';
+  else defaultMergeMethod = allowedMergeMethods[0];
+
+  const viewerCanMerge = !isArchived && AUTHORIZED_MERGE_PERMISSIONS.has(viewerPermission);
+
+  return {
+    viewerPermission,
+    viewerCanMerge,
+    isArchived,
+    allowedMergeMethods,
+    ...(defaultMergeMethod ? { defaultMergeMethod } : {}),
+  };
+}
+
+export interface EvaluatePrMergeEligibilityInput {
+  pr: Pick<
+    ParsedGhListedPr,
+    | 'state'
+    | 'isDraft'
+    | 'headRefName'
+    | 'baseRefName'
+    | 'headRefOid'
+    | 'mergeableRaw'
+    | 'mergeStateStatus'
+    | 'mergeability'
+    | 'reviewDecision'
+    | 'checks'
+  >;
+  repoCapabilities: RepoMergeCapabilities | null | undefined;
+  taskLink?: Pick<
+    PullRequestTaskLink,
+    'phase' | 'conflictRepair' | 'localReviewFailedCommit' | 'hasFreshReviewedCommitForPr'
+  >;
+  workerMatch?: Pick<PullRequestWorkerMatch, 'hasWorker' | 'workerActivity' | 'workerHeadSha'>;
+  canUpdatePr?: boolean;
+}
+
+/**
+ * Strictly determines whether a Pull Request is verified genuinely ready to merge via GitHub.
+ * Fails closed on any missing, unknown, stale, conflicting, blocked, pending, unapproved,
+ * unauthorized, or locally active/unpushed state.
+ */
+export function evaluatePrMergeEligibility(input: EvaluatePrMergeEligibilityInput): PullRequestMergeEligibility {
+  const { pr, repoCapabilities, taskLink, workerMatch, canUpdatePr } = input;
+  const allowedMethods = repoCapabilities?.allowedMergeMethods ?? [];
+  const defaultMethod = repoCapabilities?.defaultMergeMethod;
+
+  const blocked = (blockKind: PullRequestMergeBlockKind, blockReason: string): PullRequestMergeEligibility => ({
+    canMerge: false,
+    blockKind,
+    blockReason,
+    allowedMergeMethods: allowedMethods,
+    ...(defaultMethod ? { defaultMergeMethod: defaultMethod } : {}),
+  });
+
+  if (pr.state === 'merged') {
+    return blocked('already_merged', 'Pull request is already merged.');
+  }
+  if (pr.state === 'closed') {
+    return blocked('pr_closed', 'Pull request is closed and cannot be merged.');
+  }
+  if (pr.isDraft) {
+    return blocked('draft', 'Draft pull requests cannot be merged. Mark it ready for review first.');
+  }
+  if (!pr.headRefOid || !SHA_RE.test(pr.headRefOid)) {
+    return blocked('unknown_state', 'PR head commit SHA is missing or invalid; refresh to verify.');
+  }
+  if (!pr.headRefName || !pr.baseRefName) {
+    return blocked('unknown_state', 'PR head or target branch is missing; refresh to verify.');
+  }
+
+  // Local safety guards: never merge while local conflict repair/review/work is active or local commits are unpushed.
+  if (taskLink?.conflictRepair) {
+    return blocked(
+      'local_repair_active',
+      `Local conflict repair (${taskLink.conflictRepair.status.replace(/_/g, ' ')}) is active; finish and push updates before merging.`
+    );
+  }
+  if (
+    taskLink &&
+    (taskLink.phase === 'running' ||
+      taskLink.phase === 'verifying' ||
+      taskLink.phase === 'blocked' ||
+      taskLink.phase === 'changes requested')
+  ) {
+    return blocked(
+      'local_repair_active',
+      `Linked task is currently in "${taskLink.phase}" state and must be resolved before merging.`
+    );
+  }
+  if (taskLink?.localReviewFailedCommit) {
+    return blocked('local_repair_active', 'Linked task has an unresolved local independent review failure.');
+  }
+  if (workerMatch?.workerActivity === 'active' || workerMatch?.workerActivity === 'waiting') {
+    return blocked('local_repair_active', 'Linked worker session is currently active or awaiting confirmation.');
+  }
+  if (
+    canUpdatePr ||
+    taskLink?.hasFreshReviewedCommitForPr ||
+    (workerMatch?.hasWorker &&
+      workerMatch.workerHeadSha &&
+      workerMatch.workerHeadSha.toLowerCase() !== pr.headRefOid.toLowerCase())
+  ) {
+    const localShort = workerMatch?.workerHeadSha ? workerMatch.workerHeadSha.slice(0, 7) : 'local';
+    const remoteShort = pr.headRefOid.slice(0, 7);
+    return blocked(
+      'unpushed_local_commits',
+      `Local branch head (${localShort}) differs from remote PR head (${remoteShort}). Review and Update PR first.`
+    );
+  }
+
+  // Server-confirmed mergeability & mergeStateStatus === CLEAN (strict fail-closed).
+  const mergeableUpper = (pr.mergeableRaw || '').trim().toUpperCase();
+  const mergeStateUpper = (pr.mergeStateStatus || '').trim().toUpperCase();
+
+  if (pr.mergeability === 'conflicting' || mergeableUpper === 'CONFLICTING' || mergeStateUpper === 'DIRTY') {
+    return blocked('conflicting', 'Pull request has merge conflicts with the target branch.');
+  }
+  if (mergeableUpper !== 'MERGEABLE' || pr.mergeability !== 'mergeable') {
+    return blocked('unknown_state', 'GitHub has not confirmed mergeability as MERGEABLE; refresh to check.');
+  }
+  if (mergeStateUpper !== 'CLEAN') {
+    switch (mergeStateUpper) {
+      case 'BEHIND':
+        return blocked('behind_base', `Branch is behind ${pr.baseRefName} and must be updated before merging.`);
+      case 'BLOCKED':
+        return blocked('branch_rules_blocked', 'Merge is blocked by branch protection rules, required reviews, or required checks.');
+      case 'UNSTABLE':
+        return blocked('checks_not_satisfied', 'Required or reported status checks are failing or unstable.');
+      case 'DRAFT':
+        return blocked('draft', 'Draft pull requests cannot be merged.');
+      case 'HAS_HOOKS':
+        return blocked('branch_rules_blocked', 'Repository pre-receive hooks require merging directly on GitHub.');
+      default:
+        return blocked('unknown_state', 'GitHub merge state is not confirmed CLEAN; refresh to verify.');
+    }
+  }
+
+  // Required review approval state (fail closed on CHANGES_REQUESTED, REVIEW_REQUIRED, or unexpected values).
+  const reviewUpper = typeof pr.reviewDecision === 'string' ? pr.reviewDecision.trim().toUpperCase() : '';
+  if (reviewUpper === 'CHANGES_REQUESTED') {
+    return blocked('review_required', 'Changes have been requested by a reviewer.');
+  }
+  if (reviewUpper === 'REVIEW_REQUIRED') {
+    return blocked('review_required', 'Required approving review is still pending.');
+  }
+  if (reviewUpper && reviewUpper !== 'APPROVED') {
+    return blocked('review_required', `Review decision "${reviewUpper}" does not authorize merge.`);
+  }
+
+  // Status checks must be satisfied (passing or none when repo has no checks configured & CLEAN).
+  if (pr.checks.state === 'failing') {
+    return blocked('checks_not_satisfied', `Status checks are failing (${pr.checks.failed}/${pr.checks.total}).`);
+  }
+  if (pr.checks.state === 'pending') {
+    return blocked('checks_not_satisfied', `Status checks are still running (${pr.checks.pending}/${pr.checks.total}).`);
+  }
+  if (pr.checks.state === 'unknown') {
+    return blocked('unknown_state', 'Status check results are unknown; refresh to verify.');
+  }
+
+  // Repository merge settings & viewer authorization (fail closed if missing or unauthorized).
+  if (!repoCapabilities) {
+    return blocked('unknown_state', 'Repository merge settings and permissions could not be verified.');
+  }
+  if (repoCapabilities.isArchived) {
+    return blocked('unauthorized', 'Repository is archived and read-only.');
+  }
+  if (!repoCapabilities.viewerCanMerge) {
+    return blocked(
+      'unauthorized',
+      `Your GitHub role (${repoCapabilities.viewerPermission || 'unknown'}) does not have permission to merge PRs in this repository.`
+    );
+  }
+  if (repoCapabilities.allowedMergeMethods.length === 0) {
+    return blocked('method_not_allowed', 'No merge methods are allowed by repository settings.');
+  }
+
+  return {
+    canMerge: true,
+    allowedMergeMethods: allowedMethods,
+    ...(defaultMethod ? { defaultMergeMethod: defaultMethod } : {}),
+  };
 }
 
 // ── Conflict-resolution worker prompt ───────────────────────────────────────────────────────────

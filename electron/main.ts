@@ -76,7 +76,13 @@ import {
   type ProjectGitWorkflowMode,
 } from '../shared/gitActions';
 import { PullRequestsService } from './pullRequests';
-import type { PullRequestsListRequest, ResolvePrConflictsRequest } from '../shared/pullRequests';
+import {
+  isPullRequestMergeMethod,
+  type MergePrRequest,
+  type PreviewMergePrRequest,
+  type PullRequestsListRequest,
+  type ResolvePrConflictsRequest,
+} from '../shared/pullRequests';
 import { resolveLocalPaths } from './localPathResolver';
 import { preserveWindowsMicLevel } from './callAudioPolicy';
 import { ThumbnailService } from './imageThumbs';
@@ -1298,6 +1304,68 @@ function registerIpcHandlers(): void {
       baseBranch: String(req.baseBranch || ''),
       ...(typeof req.expectedHeadOid === 'string' ? { expectedHeadOid: req.expectedHeadOid } : {}),
       expectedWorkerSessionId: String(req.expectedWorkerSessionId || ''),
+      ...(typeof req.taskId === 'string' && req.taskId ? { taskId: req.taskId } : {}),
+      confirmed: req.confirmed === true,
+    });
+  });
+  handle('pull-requests:preview-merge', async (_e, raw: unknown) => {
+    const req = (raw && typeof raw === 'object' ? raw : {}) as Partial<PreviewMergePrRequest>;
+    if (!pullRequests) {
+      return {
+        ok: false,
+        canMerge: false,
+        blockKind: 'unknown',
+        blockReason: 'Pull Requests service unavailable.',
+        repoSlug: '',
+        prNumber: Number(req.prNumber || 0),
+        prUrl: String(req.prUrl || ''),
+        title: '',
+        state: 'open',
+        isDraft: false,
+        headRefName: '',
+        baseRefName: '',
+        headRefOid: '',
+        checks: { state: 'unknown', total: 0, passed: 0, failed: 0, pending: 0 },
+        allowedMergeMethods: [],
+        fetchedAt: new Date().toISOString(),
+        error: 'Pull Requests service unavailable.',
+      };
+    }
+    return pullRequests.previewMergePullRequest({
+      projectId: String(req.projectId || ''),
+      prNumber: typeof req.prNumber === 'number' ? req.prNumber : Number(req.prNumber || 0),
+      prUrl: String(req.prUrl || ''),
+      ...(typeof req.repoSlug === 'string' && req.repoSlug ? { repoSlug: req.repoSlug } : {}),
+      ...(typeof req.expectedHeadSha === 'string' && req.expectedHeadSha
+        ? { expectedHeadSha: req.expectedHeadSha }
+        : {}),
+      ...(typeof req.expectedHeadBranch === 'string' && req.expectedHeadBranch
+        ? { expectedHeadBranch: req.expectedHeadBranch }
+        : {}),
+      ...(typeof req.expectedBaseBranch === 'string' && req.expectedBaseBranch
+        ? { expectedBaseBranch: req.expectedBaseBranch }
+        : {}),
+      ...(typeof req.taskId === 'string' && req.taskId ? { taskId: req.taskId } : {}),
+    });
+  });
+  // Host-only desktop IPC: never exposed to workers, session tools, Raiden bridge, or remote messages.
+  handle('pull-requests:merge', async (_e, raw: unknown) => {
+    const req = (raw && typeof raw === 'object' ? raw : {}) as Partial<MergePrRequest>;
+    if (!pullRequests) {
+      return { ok: false, errorKind: 'unknown', error: 'Pull Requests service unavailable.' };
+    }
+    if (!isPullRequestMergeMethod(req.mergeMethod)) {
+      return { ok: false, errorKind: 'method_not_allowed', error: 'Invalid merge method selected.' };
+    }
+    return pullRequests.mergePullRequest({
+      projectId: String(req.projectId || ''),
+      prNumber: typeof req.prNumber === 'number' ? req.prNumber : Number(req.prNumber || 0),
+      prUrl: String(req.prUrl || ''),
+      ...(typeof req.repoSlug === 'string' && req.repoSlug ? { repoSlug: req.repoSlug } : {}),
+      expectedHeadBranch: String(req.expectedHeadBranch || ''),
+      expectedHeadSha: String(req.expectedHeadSha || ''),
+      expectedBaseBranch: String(req.expectedBaseBranch || ''),
+      mergeMethod: req.mergeMethod,
       ...(typeof req.taskId === 'string' && req.taskId ? { taskId: req.taskId } : {}),
       confirmed: req.confirmed === true,
     });

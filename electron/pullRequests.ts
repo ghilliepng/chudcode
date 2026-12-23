@@ -21,16 +21,24 @@ import {
 import {
   PULL_REQUESTS_ALL_PROJECTS,
   buildConflictResolutionPrompt,
-  mapRemoteMergeability,
+  evaluatePrMergeEligibility,
+  isPullRequestMergeMethod,
   parseGhListedPr,
+  parseGhRepoCapabilities,
+  type MergePrRequest,
+  type MergePrResult,
   type ParsedGhListedPr,
+  type PreviewMergePrRequest,
+  type PreviewMergePrResult,
   type ProjectPullRequestSourceStatus,
   type PullRequestItem,
+  type PullRequestMergeBlockKind,
   type PullRequestTaskLink,
   type PullRequestWorkerMatch,
   type PullRequestsListRequest,
   type PullRequestsListResponse,
   type RawGhListedPr,
+  type RepoMergeCapabilities,
   type ResolvePrConflictsRequest,
   type ResolvePrConflictsResult,
 } from '../shared/pullRequests';
@@ -45,12 +53,16 @@ const SAFE_GIT_PREFIX = ['-c', 'core.fsmonitor=false', '-c', 'log.showSignature=
 const GIT_TIMEOUT_MS = 20_000;
 const GH_TIMEOUT_MS = 45_000;
 const DEFAULT_CACHE_TTL_MS = 30_000;
+const REPO_CAPABILITIES_TTL_MS = 5 * 60_000;
 const INITIAL_BACKOFF_MS = 30_000;
 const MAX_BACKOFF_MS = 300_000;
 const MAX_UNKNOWN_PROBES_PER_REPO = 5;
 
 export const PR_LIST_JSON_FIELDS =
   'number,url,title,state,isDraft,reviewDecision,headRefName,baseRefName,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,author,updatedAt,createdAt,mergedAt,closedAt';
+
+export const REPO_CAPABILITIES_JSON_FIELDS =
+  'mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed,viewerDefaultMergeMethod,viewerPermission,isArchived';
 
 export interface CommandOutput {
   stdout: string;
@@ -70,6 +82,18 @@ export interface RoadmapConflictCoordinator {
     previousCommit?: string;
   }): Promise<{ ok: boolean; alreadyInProgress?: boolean; error?: string }>;
   markPrConflictRepairBlocked(projectId: string, taskId: string, reason: string): Promise<void>;
+  recordTaskPrMerged?(
+    projectId: string,
+    taskId: string,
+    input: {
+      prNumber: number;
+      prUrl: string;
+      headSha: string;
+      baseBranch: string;
+      headBranch: string;
+      mergeCommitSha?: string;
+    }
+  ): Promise<{ ok: boolean; phase?: string; error?: string }>;
 }
 
 export interface PullRequestsServiceDeps {
@@ -211,10 +235,75 @@ function classifyGhListError(err: unknown): {
   };
 }
 
+function classifyGhMergeError(err: unknown): { kind: PullRequestMergeBlockKind; message: string } {
+  const base = classifyGhListError(err);
+  if (base.kind === 'gh_missing') return { kind: 'gh_missing', message: base.message };
+  if (base.kind === 'gh_unauthenticated') return { kind: 'gh_unauthenticated', message: base.message };
+  const raw = errorText(err);
+  const lower = raw.toLowerCase();
+  if (lower.includes('already merged') || lower.includes('pull request is already merged')) {
+    return { kind: 'already_merged', message: 'Pull request was already merged on GitHub.' };
+  }
+  if (
+    lower.includes('head branch was modified') ||
+    lower.includes('match-head-commit') ||
+    lower.includes('head commit') ||
+    lower.includes('expected head sha') ||
+    lower.includes('http 409')
+  ) {
+    return {
+      kind: 'head_changed',
+      message: 'Pull request head commit changed on GitHub since confirmation. Refresh and review the latest commit.',
+    };
+  }
+  if (
+    lower.includes('must have write') ||
+    lower.includes('resource not accessible') ||
+    lower.includes('permission') ||
+    lower.includes('not authorized') ||
+    lower.includes('forbidden') ||
+    lower.includes('http 403')
+  ) {
+    return { kind: 'unauthorized', message: raw || 'Your GitHub account is not authorized to merge this pull request.' };
+  }
+  if (
+    lower.includes('merge method') ||
+    lower.includes('squash merges are not allowed') ||
+    lower.includes('rebase merges are not allowed') ||
+    lower.includes('merge commits are not allowed')
+  ) {
+    return { kind: 'method_not_allowed', message: raw || 'Selected merge method is not allowed by repository settings.' };
+  }
+  if (
+    lower.includes('required status check') ||
+    lower.includes('checks') ||
+    lower.includes('protected branch') ||
+    lower.includes('branch protection') ||
+    lower.includes('review') ||
+    lower.includes('not mergeable') ||
+    lower.includes('base branch policy') ||
+    lower.includes('http 405')
+  ) {
+    return { kind: 'branch_rules_blocked', message: raw || 'GitHub blocked the merge due to branch rules, reviews, or checks.' };
+  }
+  if (lower.includes('could not resolve host') || lower.includes('timed out') || lower.includes('dial tcp')) {
+    return { kind: 'network', message: raw || 'Could not reach GitHub. Check your network connection and retry.' };
+  }
+  return { kind: 'merge_failed', message: raw || 'GitHub rejected the pull request merge.' };
+}
+
+interface RepoCapabilitiesCacheEntry {
+  fetchedAtMs: number;
+  capabilities: RepoMergeCapabilities | null;
+}
+
 export class PullRequestsService {
   private readonly repoCache = new Map<string, RepoCacheEntry>();
+  private readonly repoCapabilitiesCache = new Map<string, RepoCapabilitiesCacheEntry>();
   private readonly inFlightBySlug = new Map<string, Promise<RepoCacheEntry>>();
+  private readonly inFlightCapabilitiesBySlug = new Map<string, Promise<RepoMergeCapabilities | null>>();
   private readonly inFlightConflictDispatches = new Set<string>();
+  private readonly inFlightMerges = new Set<string>();
   /** Tracks active conflict dispatches for non-roadmap PRs while the worker is still running on the same head OID. */
   private readonly manualConflictRepairs = new Map<string, { workerId: string; headOid: string; startedAt: number }>();
 
@@ -247,9 +336,52 @@ export class PullRequestsService {
   clearCache(repoSlug?: string): void {
     if (repoSlug) {
       this.repoCache.delete(repoSlug.toLowerCase());
+      this.repoCapabilitiesCache.delete(repoSlug.toLowerCase());
     } else {
       this.repoCache.clear();
+      this.repoCapabilitiesCache.clear();
     }
+  }
+
+  private async fetchRepoCapabilities(
+    repoSlug: string,
+    cwd: string,
+    force: boolean
+  ): Promise<RepoMergeCapabilities | null> {
+    const slugKey = repoSlug.toLowerCase();
+    const nowMs = this.now();
+    const cached = this.repoCapabilitiesCache.get(slugKey);
+    if (!force && cached && nowMs - cached.fetchedAtMs < REPO_CAPABILITIES_TTL_MS) {
+      return cached.capabilities;
+    }
+
+    const inFlight = this.inFlightCapabilitiesBySlug.get(slugKey);
+    if (inFlight && !force) {
+      return inFlight;
+    }
+
+    const work = (async (): Promise<RepoMergeCapabilities | null> => {
+      try {
+        const out = await this.runGh(cwd, [
+          'repo',
+          'view',
+          repoSlug,
+          '--json',
+          REPO_CAPABILITIES_JSON_FIELDS,
+        ]);
+        const capabilities = parseGhRepoCapabilities(JSON.parse(out.stdout || '{}'));
+        this.repoCapabilitiesCache.set(slugKey, { fetchedAtMs: this.now(), capabilities });
+        return capabilities;
+      } catch {
+        // Fail closed: do NOT guess permissions or merge methods if gh repo view fails.
+        return null;
+      } finally {
+        this.inFlightCapabilitiesBySlug.delete(slugKey);
+      }
+    })();
+
+    this.inFlightCapabilitiesBySlug.set(slugKey, work);
+    return work;
   }
 
   private async inspectProjectRepo(project: Project): Promise<ProjectRepoInspection> {
@@ -359,10 +491,17 @@ export class PullRequestsService {
           .map(parseGhListedPr)
           .filter((p): p is ParsedGhListedPr => p !== null);
 
-        // When GitHub hasn't lazily computed mergeability yet ("UNKNOWN"), probe up to a small cap
-        // of open PRs via read-only `gh pr view`. If still UNKNOWN, keep 'checking' (NEVER conflict).
+        // When GitHub hasn't lazily computed mergeability/mergeStateStatus yet ("UNKNOWN"), probe up to a small cap
+        // of open PRs via read-only `gh pr view`. If still UNKNOWN, keep 'checking' (NEVER conflict, NEVER mergeable).
         const unknownOpenPrs = prs
-          .filter((p) => p.state === 'open' && p.mergeability === 'checking')
+          .filter(
+            (p) =>
+              p.state === 'open' &&
+              (p.mergeability === 'checking' ||
+                p.mergeability === 'unknown' ||
+                !p.mergeStateStatus ||
+                p.mergeStateStatus.toUpperCase() === 'UNKNOWN')
+          )
           .slice(0, MAX_UNKNOWN_PROBES_PER_REPO);
         if (unknownOpenPrs.length > 0) {
           await Promise.all(
@@ -375,25 +514,12 @@ export class PullRequestsService {
                   '--repo',
                   repoSlug,
                   '--json',
-                  'mergeable,mergeStateStatus',
+                  PR_LIST_JSON_FIELDS,
                 ]);
-                const viewData = JSON.parse(viewOut.stdout || '{}') as {
-                  mergeable?: unknown;
-                  mergeStateStatus?: unknown;
-                };
-                const mapped = mapRemoteMergeability({
-                  state: pr.state,
-                  mergeable: viewData.mergeable ?? pr.mergeableRaw,
-                  mergeStateStatus: viewData.mergeStateStatus ?? pr.mergeStateStatus,
-                });
-                if (typeof viewData.mergeable === 'string' && viewData.mergeable.trim()) {
-                  pr.mergeableRaw = viewData.mergeable.trim();
+                const refreshed = parseGhListedPr(JSON.parse(viewOut.stdout || '{}') as RawGhListedPr);
+                if (refreshed) {
+                  Object.assign(pr, refreshed);
                 }
-                if (typeof viewData.mergeStateStatus === 'string' && viewData.mergeStateStatus.trim()) {
-                  pr.mergeStateStatus = viewData.mergeStateStatus.trim();
-                }
-                pr.mergeability = mapped.mergeability;
-                pr.mergeabilityDetail = mapped.detail;
               } catch {
                 // Keep honest 'checking' / 'unknown' state on probe error.
               }
@@ -749,10 +875,29 @@ export class PullRequestsService {
     );
 
     const repoResults = new Map<string, { entry: RepoCacheEntry; fromCache: boolean }>();
+    const repoCapabilitiesBySlug = new Map<string, RepoMergeCapabilities | null>();
     await Promise.all(
       [...slugsToQuery.entries()].map(async ([slugKey, target]) => {
         const res = await this.fetchRepoPullRequests(target.repoSlug, target.cwd, force);
         repoResults.set(slugKey, res);
+        // Only query repo merge settings when there is at least one open non-draft PR that might be eligible.
+        const hasCandidateOpenPr =
+          res.entry.ok &&
+          res.entry.prs.some(
+            (p) =>
+              p.state === 'open' &&
+              !p.isDraft &&
+              p.mergeability === 'mergeable' &&
+              (p.mergeStateStatus || '').toUpperCase() === 'CLEAN'
+          );
+        if (hasCandidateOpenPr) {
+          repoCapabilitiesBySlug.set(
+            slugKey,
+            await this.fetchRepoCapabilities(target.repoSlug, target.cwd, force)
+          );
+        } else {
+          repoCapabilitiesBySlug.set(slugKey, this.repoCapabilitiesCache.get(slugKey)?.capabilities ?? null);
+        }
       })
     );
 
@@ -859,6 +1004,14 @@ export class PullRequestsService {
           }
         }
 
+        const mergeEligibility = evaluatePrMergeEligibility({
+          pr,
+          repoCapabilities: repoCapabilitiesBySlug.get(slugKey) ?? null,
+          taskLink,
+          workerMatch,
+          canUpdatePr,
+        });
+
         pullRequests.push({
           id: prId,
           projectId: primaryProject.id,
@@ -889,6 +1042,8 @@ export class PullRequestsService {
           workerMatch,
           canUpdatePr,
           ...(updatePrBlockedReason ? { updatePrBlockedReason } : {}),
+          canMerge: mergeEligibility.canMerge,
+          mergeEligibility,
         });
       }
     }
@@ -1261,6 +1416,516 @@ export class PullRequestsService {
       this.inFlightConflictDispatches.delete(prLockKey);
       this.inFlightConflictDispatches.delete(workerLockKey);
       this.inFlightConflictDispatches.delete(urlLockKey);
+    }
+  }
+
+  /**
+   * Shared fresh-state loader for merge preview & merge execution.
+   * Always reads fresh GitHub PR metadata, fresh repository merge settings/permissions,
+   * and fresh local roadmap/worker HEAD state without using stale caches.
+   */
+  private async loadFreshPrMergeContext(req: {
+    projectId: string;
+    prNumber: number;
+    prUrl: string;
+    repoSlug?: string;
+    taskId?: string;
+  }): Promise<
+    | {
+        ok: true;
+        project: Project;
+        repoSlug: string;
+        livePr: ParsedGhListedPr;
+        repoCapabilities: RepoMergeCapabilities | null;
+        matchedTask: { project: Project; task: Job } | null;
+        taskLink?: PullRequestTaskLink;
+        workerMatch: PullRequestWorkerMatch;
+        canUpdatePr: boolean;
+      }
+    | { ok: false; errorKind: PullRequestMergeBlockKind; error: string }
+  > {
+    const allProjects = [...this.deps.getProjects()];
+    const allSessions = [...this.deps.getSessions()];
+    const sessionsById = new Map(allSessions.map((s) => [s.id, s]));
+    const project = allProjects.find((p) => p.id === req.projectId);
+    if (!project) {
+      return { ok: false, errorKind: 'unknown', error: 'Project was not found.' };
+    }
+
+    const projectInsp = await this.inspectProjectRepo(project);
+    if (projectInsp.status !== 'ready' || !projectInsp.repoSlug) {
+      return {
+        ok: false,
+        errorKind: 'unknown',
+        error: projectInsp.error || 'Project does not have a GitHub origin remote.',
+      };
+    }
+    const repoSlug = projectInsp.repoSlug;
+    if (req.repoSlug && req.repoSlug.trim().toLowerCase() !== repoSlug.toLowerCase()) {
+      return {
+        ok: false,
+        errorKind: 'target_changed',
+        error: `Repository mismatch (${req.repoSlug} vs ${repoSlug}).`,
+      };
+    }
+
+    // Fetch FRESH live PR state and FRESH repository merge settings/permissions in parallel.
+    let livePr: ParsedGhListedPr | null = null;
+    let ghViewError: { kind: PullRequestMergeBlockKind; message: string } | null = null;
+    const [prViewRes, repoCapabilities] = await Promise.all([
+      this.runGh(project.path, [
+        'pr',
+        'view',
+        String(req.prNumber),
+        '--repo',
+        repoSlug,
+        '--json',
+        PR_LIST_JSON_FIELDS,
+      ])
+        .then((out) => parseGhListedPr(JSON.parse(out.stdout || '{}') as RawGhListedPr))
+        .catch((err) => {
+          const classified = classifyGhMergeError(err);
+          ghViewError = classified;
+          return null;
+        }),
+      this.fetchRepoCapabilities(repoSlug, project.path, true),
+    ]);
+    livePr = prViewRes;
+
+    if (ghViewError) {
+      const errInfo = ghViewError as { kind: PullRequestMergeBlockKind; message: string };
+      return { ok: false, errorKind: errInfo.kind, error: errInfo.message };
+    }
+    if (!livePr) {
+      return {
+        ok: false,
+        errorKind: 'unknown_state',
+        error: `Could not read live metadata for PR #${req.prNumber} from GitHub.`,
+      };
+    }
+
+    // Collect all configured projects mapped to this same repoSlug to detect local tasks/workers accurately.
+    const inspections = await Promise.all(allProjects.map((p) => this.inspectProjectRepo(p)));
+    const matchedProjects = inspections
+      .filter((i) => i.status === 'ready' && i.repoSlug?.toLowerCase() === repoSlug.toLowerCase())
+      .map((i) => i.project);
+    const matchedProjectIds = matchedProjects.map((p) => p.id);
+
+    const tasksByProject = new Map<string, Job[]>();
+    await Promise.all(
+      matchedProjects.map(async (proj) => {
+        tasksByProject.set(proj.id, await this.readProjectTasks(proj));
+      })
+    );
+
+    let matchedTask = this.matchTaskForPr(livePr, matchedProjects, tasksByProject, sessionsById);
+    if (!matchedTask && req.taskId) {
+      for (const proj of matchedProjects) {
+        const found = (tasksByProject.get(proj.id) ?? []).find((t) => t.id === req.taskId);
+        if (found) {
+          matchedTask = { project: proj, task: found };
+          break;
+        }
+      }
+    }
+
+    const gitMemo = new Map<string, Promise<{ exists: boolean; branch?: string; headSha?: string }>>();
+    const workerMatch = await this.matchOriginalWorkerForPr({
+      pr: livePr,
+      matchedProjectIds,
+      matchedTask,
+      allSessions,
+      sessionsById,
+      gitMemo,
+    });
+
+    let taskLink: PullRequestTaskLink | undefined;
+    if (matchedTask) {
+      const t = matchedTask.task;
+      const workerHead = workerMatch.workerHeadSha;
+      const hasFreshReviewedCommitForPr = Boolean(
+        livePr.state === 'open' &&
+          t.reviewedCommit &&
+          livePr.headRefOid &&
+          t.reviewedCommit.toLowerCase() !== livePr.headRefOid.toLowerCase() &&
+          (!workerHead || t.reviewedCommit.toLowerCase() === workerHead.toLowerCase()) &&
+          t.localReviewFailedCommit?.toLowerCase() !== t.reviewedCommit.toLowerCase() &&
+          t.pullRequest?.conflictRepair?.status !== 'in_progress' &&
+          t.pullRequest?.conflictRepair?.status !== 'reviewing'
+      );
+      taskLink = {
+        projectId: matchedTask.project.id,
+        taskId: t.id,
+        taskTitle: t.title,
+        phase: phaseOf(t),
+        ...(t.note ? { note: t.note } : {}),
+        ...(t.queueReason ? { queueReason: t.queueReason } : {}),
+        ...(t.reviewThreadId ? { reviewThreadId: t.reviewThreadId } : {}),
+        ...(t.previousReviewThreadId ? { previousReviewThreadId: t.previousReviewThreadId } : {}),
+        ...(t.reviewedCommit ? { reviewedCommit: t.reviewedCommit } : {}),
+        ...(t.localReviewFailedCommit ? { localReviewFailedCommit: t.localReviewFailedCommit } : {}),
+        hasFreshReviewedCommitForPr,
+        ...(t.pullRequest?.conflictRepair ? { conflictRepair: t.pullRequest.conflictRepair } : {}),
+        reviewHistoryCount: (t.history ?? []).filter((h) => h.phase === 'verifying').length,
+      };
+    }
+
+    const hasLocalAheadCommit = Boolean(
+      livePr.state === 'open' &&
+        workerMatch.hasWorker &&
+        workerMatch.workerHeadSha &&
+        livePr.headRefOid &&
+        workerMatch.workerHeadSha.toLowerCase() !== livePr.headRefOid.toLowerCase()
+    );
+    const canUpdatePr = Boolean(
+      hasLocalAheadCommit && (taskLink ? taskLink.hasFreshReviewedCommitForPr : workerMatch.workerActivity !== 'active')
+    );
+
+    return {
+      ok: true,
+      project,
+      repoSlug,
+      livePr,
+      repoCapabilities,
+      matchedTask,
+      ...(taskLink ? { taskLink } : {}),
+      workerMatch,
+      canUpdatePr,
+    };
+  }
+
+  /**
+   * Read-only pre-flight merge preview shown in the explicit owner confirmation dialog.
+   * Re-fetches fresh GitHub PR status, repository merge settings/permissions, and local worker HEAD.
+   */
+  async previewMergePullRequest(req: PreviewMergePrRequest): Promise<PreviewMergePrResult> {
+    const fetchedAt = new Date(this.now()).toISOString();
+    const failResult = (errorKind: PullRequestMergeBlockKind, error: string): PreviewMergePrResult => ({
+      ok: false,
+      canMerge: false,
+      blockKind: errorKind,
+      blockReason: error,
+      repoSlug: req.repoSlug || '',
+      prNumber: req.prNumber,
+      prUrl: req.prUrl,
+      title: `PR #${req.prNumber}`,
+      state: 'open',
+      isDraft: false,
+      headRefName: req.expectedHeadBranch || '',
+      baseRefName: req.expectedBaseBranch || '',
+      headRefOid: req.expectedHeadSha || '',
+      checks: { state: 'unknown', total: 0, passed: 0, failed: 0, pending: 0 },
+      allowedMergeMethods: [],
+      fetchedAt,
+      error,
+    });
+
+    if (!Number.isFinite(req.prNumber) || req.prNumber <= 0) {
+      return failResult('unknown', 'Invalid pull request number.');
+    }
+
+    const ctx = await this.loadFreshPrMergeContext(req);
+    if (!ctx.ok) {
+      return failResult(ctx.errorKind, ctx.error);
+    }
+
+    const { livePr, repoSlug, repoCapabilities, matchedTask, taskLink, workerMatch, canUpdatePr } = ctx;
+    let eligibility = evaluatePrMergeEligibility({
+      pr: livePr,
+      repoCapabilities,
+      taskLink,
+      workerMatch,
+      canUpdatePr,
+    });
+
+    // Surface head/target drift since the list row was rendered as an explicit warning/block until re-reviewed.
+    if (
+      eligibility.canMerge &&
+      req.expectedHeadSha &&
+      livePr.headRefOid &&
+      req.expectedHeadSha.toLowerCase() !== livePr.headRefOid.toLowerCase()
+    ) {
+      eligibility = {
+        ...eligibility,
+        canMerge: false,
+        blockKind: 'head_changed',
+        blockReason: `PR head commit changed on GitHub (${req.expectedHeadSha.slice(0, 7)} → ${livePr.headRefOid.slice(0, 7)}). Close and inspect the latest commit before merging.`,
+      };
+    } else if (
+      eligibility.canMerge &&
+      req.expectedBaseBranch &&
+      livePr.baseRefName &&
+      req.expectedBaseBranch !== livePr.baseRefName
+    ) {
+      eligibility = {
+        ...eligibility,
+        canMerge: false,
+        blockKind: 'target_changed',
+        blockReason: `PR target branch changed on GitHub (${req.expectedBaseBranch} → ${livePr.baseRefName}). Refresh and review before merging.`,
+      };
+    }
+
+    return {
+      ok: true,
+      canMerge: eligibility.canMerge,
+      ...(eligibility.blockKind ? { blockKind: eligibility.blockKind } : {}),
+      ...(eligibility.blockReason ? { blockReason: eligibility.blockReason } : {}),
+      repoSlug,
+      prNumber: livePr.number,
+      prUrl: livePr.url,
+      title: livePr.title,
+      state: livePr.state,
+      isDraft: livePr.isDraft,
+      headRefName: livePr.headRefName,
+      baseRefName: livePr.baseRefName,
+      headRefOid: livePr.headRefOid || '',
+      ...(livePr.mergeableRaw ? { mergeableRaw: livePr.mergeableRaw } : {}),
+      ...(livePr.mergeStateStatus ? { mergeStateStatus: livePr.mergeStateStatus } : {}),
+      ...(livePr.reviewDecision !== undefined ? { reviewDecision: livePr.reviewDecision } : {}),
+      checks: livePr.checks,
+      allowedMergeMethods: eligibility.allowedMergeMethods,
+      ...(eligibility.defaultMergeMethod ? { defaultMergeMethod: eligibility.defaultMergeMethod } : {}),
+      ...(repoCapabilities?.viewerPermission ? { viewerPermission: repoCapabilities.viewerPermission } : {}),
+      ...(matchedTask ? { taskId: matchedTask.task.id } : {}),
+      fetchedAt: new Date(this.now()).toISOString(),
+    };
+  }
+
+  /**
+   * Host-only explicit Pull Request merge via authenticated GitHub CLI (`gh pr merge --match-head-commit`).
+   * Never auto-merges, never uses --admin or --auto, never deletes branches, never force-pushes, and
+   * revalidates fresh server status, exact head SHA, target branch, permissions, and local state before executing.
+   */
+  async mergePullRequest(req: MergePrRequest): Promise<MergePrResult> {
+    if (req.confirmed !== true) {
+      return {
+        ok: false,
+        errorKind: 'confirmation_required',
+        error: 'Explicit owner confirmation is required before merging a pull request.',
+      };
+    }
+    if (!Number.isFinite(req.prNumber) || req.prNumber <= 0) {
+      return { ok: false, errorKind: 'unknown', error: 'Invalid pull request number.' };
+    }
+    if (!isPullRequestMergeMethod(req.mergeMethod)) {
+      return {
+        ok: false,
+        errorKind: 'method_not_allowed',
+        error: 'Invalid merge method selected.',
+      };
+    }
+    const expectedHeadSha = (req.expectedHeadSha || '').trim();
+    const expectedHeadBranch = (req.expectedHeadBranch || '').trim();
+    const expectedBaseBranch = (req.expectedBaseBranch || '').trim();
+    const prUrl = (req.prUrl || '').trim();
+
+    if (!/^[0-9a-f]{40,64}$/i.test(expectedHeadSha)) {
+      return {
+        ok: false,
+        errorKind: 'head_changed',
+        error: 'Expected head commit SHA is missing or invalid.',
+      };
+    }
+    if (!isSafeGitBranchName(expectedHeadBranch) || !isSafeGitBranchName(expectedBaseBranch)) {
+      return {
+        ok: false,
+        errorKind: 'target_changed',
+        error: 'Invalid pull request head or target branch.',
+      };
+    }
+
+    const prLockKey = `merge:${req.projectId}:${req.prNumber}`;
+    const urlLockKey = prUrl ? `merge-url:${prUrl.toLowerCase()}` : '';
+    if (this.inFlightMerges.has(prLockKey) || (urlLockKey && this.inFlightMerges.has(urlLockKey))) {
+      return {
+        ok: false,
+        alreadyInProgress: true,
+        errorKind: 'duplicate_in_flight',
+        error: `Merge for PR #${req.prNumber} is already in progress.`,
+      };
+    }
+
+    this.inFlightMerges.add(prLockKey);
+    if (urlLockKey) this.inFlightMerges.add(urlLockKey);
+
+    try {
+      const ctx = await this.loadFreshPrMergeContext({
+        projectId: req.projectId,
+        prNumber: req.prNumber,
+        prUrl,
+        repoSlug: req.repoSlug,
+        taskId: req.taskId,
+      });
+      if (!ctx.ok) {
+        return { ok: false, errorKind: ctx.errorKind, error: ctx.error };
+      }
+
+      const { project, repoSlug, livePr, repoCapabilities, matchedTask, taskLink, workerMatch, canUpdatePr } = ctx;
+
+      // If GitHub reports already merged, refresh cache/task honestly and return already_merged (not ok: true).
+      if (livePr.state === 'merged') {
+        this.clearCache(repoSlug);
+        if (matchedTask && this.deps.roadmap?.recordTaskPrMerged) {
+          await this.deps.roadmap
+            .recordTaskPrMerged(matchedTask.project.id, matchedTask.task.id, {
+              prNumber: livePr.number,
+              prUrl: livePr.url,
+              headSha: livePr.headRefOid || expectedHeadSha,
+              baseBranch: livePr.baseRefName || expectedBaseBranch,
+              headBranch: livePr.headRefName || expectedHeadBranch,
+            })
+            .catch(() => {});
+        }
+        return {
+          ok: false,
+          errorKind: 'already_merged',
+          error: `PR #${livePr.number} is already merged on GitHub.`,
+        };
+      }
+
+      if (livePr.state === 'closed') {
+        this.clearCache(repoSlug);
+        return {
+          ok: false,
+          errorKind: 'pr_closed',
+          error: `PR #${livePr.number} is closed and cannot be merged.`,
+        };
+      }
+
+      // Guard against head commit or target/head branch changes since preview/confirmation.
+      if (!livePr.headRefOid || livePr.headRefOid.toLowerCase() !== expectedHeadSha.toLowerCase()) {
+        return {
+          ok: false,
+          errorKind: 'head_changed',
+          error: `PR #${livePr.number} head commit changed on GitHub (${expectedHeadSha.slice(0, 7)} → ${(livePr.headRefOid || 'unknown').slice(0, 7)}). Re-open confirmation and review before merging.`,
+        };
+      }
+      if (livePr.baseRefName !== expectedBaseBranch) {
+        return {
+          ok: false,
+          errorKind: 'target_changed',
+          error: `PR #${livePr.number} target branch changed on GitHub (${expectedBaseBranch} → ${livePr.baseRefName}). Re-open confirmation before merging.`,
+        };
+      }
+      if (livePr.headRefName !== expectedHeadBranch) {
+        return {
+          ok: false,
+          errorKind: 'target_changed',
+          error: `PR #${livePr.number} head branch changed on GitHub (${expectedHeadBranch} → ${livePr.headRefName}).`,
+        };
+      }
+
+      // Re-run full strict fail-closed eligibility right before executing GitHub merge.
+      const eligibility = evaluatePrMergeEligibility({
+        pr: livePr,
+        repoCapabilities,
+        taskLink,
+        workerMatch,
+        canUpdatePr,
+      });
+      if (!eligibility.canMerge) {
+        return {
+          ok: false,
+          errorKind: eligibility.blockKind || 'unknown_state',
+          error: eligibility.blockReason || `PR #${livePr.number} is not verified ready to merge.`,
+        };
+      }
+      if (!eligibility.allowedMergeMethods.includes(req.mergeMethod)) {
+        return {
+          ok: false,
+          errorKind: 'method_not_allowed',
+          error: `Merge method "${req.mergeMethod}" is not enabled in repository settings for ${repoSlug}.`,
+        };
+      }
+
+      // Execute authenticated GitHub merge with exact head SHA lock.
+      // Explicitly NEVER passes --admin, --auto, or --delete-branch.
+      const methodFlag =
+        req.mergeMethod === 'squash' ? '--squash' : req.mergeMethod === 'rebase' ? '--rebase' : '--merge';
+      try {
+        await this.runGh(project.path, [
+          'pr',
+          'merge',
+          String(livePr.number),
+          '--repo',
+          repoSlug,
+          methodFlag,
+          '--match-head-commit',
+          expectedHeadSha,
+        ]);
+      } catch (err) {
+        const classified = classifyGhMergeError(err);
+        if (classified.kind === 'already_merged') {
+          this.clearCache(repoSlug);
+          if (matchedTask && this.deps.roadmap?.recordTaskPrMerged) {
+            await this.deps.roadmap
+              .recordTaskPrMerged(matchedTask.project.id, matchedTask.task.id, {
+                prNumber: livePr.number,
+                prUrl: livePr.url,
+                headSha: expectedHeadSha,
+                baseBranch: livePr.baseRefName,
+                headBranch: livePr.headRefName,
+              })
+              .catch(() => {});
+          }
+        }
+        return {
+          ok: false,
+          errorKind: classified.kind,
+          error: classified.message,
+        };
+      }
+
+      // Merge succeeded on GitHub: invalidate cache, read merge commit OID if available, and mark linked task merged.
+      this.clearCache(repoSlug);
+      let mergeCommitSha: string | undefined;
+      try {
+        const postView = await this.runGh(project.path, [
+          'pr',
+          'view',
+          String(livePr.number),
+          '--repo',
+          repoSlug,
+          '--json',
+          'state,mergeCommit,mergedAt',
+        ]);
+        const postData = JSON.parse(postView.stdout || '{}') as {
+          mergeCommit?: { oid?: unknown } | null;
+        };
+        if (postData?.mergeCommit && typeof postData.mergeCommit.oid === 'string' && postData.mergeCommit.oid.trim()) {
+          mergeCommitSha = postData.mergeCommit.oid.trim();
+        }
+      } catch {
+        // Post-merge metadata read is best-effort; GitHub merge already succeeded.
+      }
+
+      if (matchedTask && this.deps.roadmap?.recordTaskPrMerged) {
+        await this.deps.roadmap
+          .recordTaskPrMerged(matchedTask.project.id, matchedTask.task.id, {
+            prNumber: livePr.number,
+            prUrl: livePr.url,
+            headSha: expectedHeadSha,
+            baseBranch: livePr.baseRefName,
+            headBranch: livePr.headRefName,
+            ...(mergeCommitSha ? { mergeCommitSha } : {}),
+          })
+          .catch(() => {});
+      }
+
+      return {
+        ok: true,
+        merged: true,
+        prNumber: livePr.number,
+        prUrl: livePr.url,
+        headSha: expectedHeadSha,
+        baseBranch: livePr.baseRefName,
+        mergeMethod: req.mergeMethod,
+        ...(mergeCommitSha ? { mergeCommitSha } : {}),
+        ...(matchedTask ? { taskId: matchedTask.task.id } : {}),
+      };
+    } finally {
+      this.inFlightMerges.delete(prLockKey);
+      if (urlLockKey) this.inFlightMerges.delete(urlLockKey);
     }
   }
 }
