@@ -734,6 +734,8 @@ export interface AppSettings {
   remoteControl?: RemoteControlSettings;
   /** Opt-in, same-PC Raiden control capability; disabled unless explicitly enabled. */
   raidenControlEnabled?: boolean;
+  /** Owner-selected permission defaults only for newly created Raiden threads. */
+  raidenPreferredPermissions?: boolean;
   ollamaBaseUrl?: string;
   /** Local Qwen backend: 'ollama' (default) or an OpenAI-compatible server such as Unsloth Studio. */
   localQwenBackend?: 'ollama' | 'openai';

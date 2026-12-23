@@ -5,6 +5,9 @@ import path from 'node:path';
 import type { CreateSessionRequest, Project, Session } from '../shared/types';
 
 export const RAIDEN_BRIDGE_FILE = 'raiden-control.json';
+export function raidenThreadPermissions(provider: CreateSessionRequest['provider'], ownerOptIn: boolean) {
+  return { permissionMode: ownerOptIn ? 'auto' as const : 'manual' as const, codexFullAccess: ownerOptIn && provider === 'codex' };
+}
 type Reply = { ok: boolean; delivery?: 'delivered' | 'queued'; error?: string; messageId?: string };
 type Deps = {
   dataDir: string;
@@ -25,6 +28,7 @@ const idPattern = /^[A-Za-z0-9_-]{1,128}$/;
 const maxBody = 256 * 1024;
 const thread = (s: Session) => ({
   id: s.id, title: s.title, projectId: s.projectId, provider: s.provider, model: s.model,
+  permissionMode: s.codexFullAccess === true && s.provider === 'codex' ? 'fullAccess' : s.permissionMode,
   status: s.status, archived: !!s.archived, updatedAt: s.updatedAt,
   activeSubagents: (s.activeBackgroundTasks || []).filter(t => t.status === 'running' && t.taskType === 'local_agent').length,
 });

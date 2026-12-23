@@ -38,7 +38,7 @@ import { DotsService } from './dotsService';
 import { DiscordRpcService } from './discordRpc';
 import { RemoteControlService } from './remoteServer';
 import { SessionMgmtService } from './sessionMgmt';
-import { RaidenBridge } from './raidenBridge';
+import { RaidenBridge, raidenThreadPermissions } from './raidenBridge';
 import { RoadmapService } from './roadmap/service';
 import { publishDryRun, type PublishRequest } from './roadmap/pullRequest';
 import {
@@ -446,7 +446,9 @@ const raidenBridge = new RaidenBridge({
   sessions: () => store.getSnapshot().sessions,
   getSession: (id) => store.getSessionSummary(id),
   create: (req) => {
-    const s = store.createSession(req);
+    const defaults = raidenThreadPermissions(req.provider, store.getSettings().raidenPreferredPermissions === true);
+    const created = store.createSession({ ...req, permissionMode: defaults.permissionMode });
+    const s = defaults.codexFullAccess ? store.updateSessionConfig(created.id, { codexFullAccess: true })! : created;
     broadcast({ type: 'session-created', session: s });
     return s;
   },
@@ -1334,6 +1336,7 @@ function registerIpcHandlers(): void {
   handle('voice:delete-models', () => deleteVoiceModels(voiceModelsDir));
   handle('settings:update', (_e, patch: Partial<AppSettings>) => {
     const safePatch: Partial<AppSettings> = { ...patch };
+    if ('raidenPreferredPermissions' in safePatch && typeof safePatch.raidenPreferredPermissions !== 'boolean') delete safePatch.raidenPreferredPermissions;
     if ('raidenControlEnabled' in safePatch && typeof safePatch.raidenControlEnabled !== 'boolean') delete safePatch.raidenControlEnabled;
     if ('projectGroups' in safePatch) safePatch.projectGroups = sanitizeProjectGroups(safePatch.projectGroups);
     if ('idleCompactTest' in safePatch) safePatch.idleCompactTest = sanitizeIdleCompactTest(safePatch.idleCompactTest);

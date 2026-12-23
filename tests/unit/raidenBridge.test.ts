@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { tempDir } from '../helpers/tmp';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { RaidenBridge, RAIDEN_BRIDGE_FILE } from '../../electron/raidenBridge';
+import { RaidenBridge, RAIDEN_BRIDGE_FILE, raidenThreadPermissions } from '../../electron/raidenBridge';
 import type { Session, Project } from '../../shared/types';
 
 async function main() {
@@ -77,3 +77,10 @@ async function main() {
   console.log('Raiden bridge: real HTTP/client, authentication, origin, opt-in, permissions, duplicate requests and revoke passed.');
 }
 test('Raiden bridge authenticates the local client and deduplicates mutations', main);
+
+ test('Only owner opt-in changes new-thread provider defaults', () => {
+  for (const provider of ['claude','antigravity','codex'] as const) {
+    assert.deepEqual(raidenThreadPermissions(provider, false), { permissionMode: 'manual', codexFullAccess: false });
+    assert.deepEqual(raidenThreadPermissions(provider, true), { permissionMode: 'auto', codexFullAccess: provider === 'codex' });
+  }
+});
