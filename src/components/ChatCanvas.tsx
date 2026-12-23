@@ -82,6 +82,13 @@ import { useCodexStatus } from './hooks/useCodexStatus';
 import { useModelCatalog } from './hooks/useModelCatalog';
 import type { ModelCatalog } from '../../shared/modelCatalog';
 import {
+  filterModelOptions,
+  isProviderConfirmed,
+  isProviderDisconnected,
+  isProviderOffered,
+  providerConnectionNotice,
+} from '../../shared/providerAvailability';
+import {
   CODEX_FALLBACK_LABEL,
   CODEX_PERSISTENT_EFFORT,
   codexEffortLabel,
@@ -2606,6 +2613,7 @@ const ChatComposer = React.memo<ChatComposerProps>(function ChatComposer({
       codexFullAccess: sessionCodexFullAccess,
     });
 
+  const providerStatuses = useMemo(() => Array.from(statusMap.values()), [statusMap]);
   const allModelOptions = useMemo(() => {
     if (claudeOnly) {
       return modelOptions.filter((o) => o.provider === 'claude').map((o) => ({
@@ -2652,12 +2660,12 @@ const ChatComposer = React.memo<ChatComposerProps>(function ChatComposer({
             },
           ]
     ) as { provider: ProviderId; model: string; label: string; subtitle: string | undefined; group: string }[];
-    return [
-      ...modelOptions.map((o) => ({ ...o, subtitle: undefined as string | undefined })),
-      ...gptList,
-      ...localList,
-    ];
-  }, [ollamaModels, claudeOnly, codexModels, modelOptions]);
+    return filterModelOptions(
+      [...modelOptions.map((o) => ({ ...o, subtitle: undefined as string | undefined })), ...gptList, ...localList],
+      providerStatuses,
+      { provider: activeProvider, model: activeModel }
+    );
+  }, [ollamaModels, claudeOnly, codexModels, modelOptions, providerStatuses, activeProvider, activeModel]);
 
   const addAttachments = useCallback((incoming: ChatFileAttachment[]) => {
     if (incoming.length === 0) return;
@@ -3260,7 +3268,13 @@ const ChatComposer = React.memo<ChatComposerProps>(function ChatComposer({
                           </div>
                         )}
                         {groupItems.map((o) => {
-                          const avail = o.provider === 'codex' ? true : statusMap.get(o.provider)?.available;
+                          const note = isProviderDisconnected(providerStatuses, o.provider)
+                            ? '(not connected)'
+                            : o.provider !== 'codex' && !statusMap.get(o.provider)?.available
+                              ? '(offline)'
+                              : isProviderConfirmed(providerStatuses, o.provider)
+                                ? null
+                                : '(sign-in not checked)';
                           const isSelected =
                             activeProvider === o.provider &&
                             (activeModel === o.model ||
@@ -3292,9 +3306,7 @@ const ChatComposer = React.memo<ChatComposerProps>(function ChatComposer({
                               <span className="flex items-center gap-2 min-w-0">
                                 <ProviderMark provider={o.provider} className="w-3.5 h-3.5 shrink-0" />
                                 <span className="truncate">{o.label}</span>
-                                {!avail && (
-                                  <span className="text-[11px] text-slate-500 shrink-0">(offline)</span>
-                                )}
+                                {note && <span className="text-[11px] text-slate-500 shrink-0">{note}</span>}
                               </span>
                               {isSelected && (
                                 <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
@@ -3739,10 +3751,10 @@ const ChatCanvasInner: React.FC<Props> = ({
     text: string;
     isError?: boolean;
   } | null>(null);
-  const handleInstallProvider = useCallback(async (provider: ProviderId) => {
+  const handleInstallProvider = useCallback(async (provider: ProviderId, action: 'install' | 'login' = 'install') => {
     setSetupNotice(null);
     try {
-      const res = await window.commandDeck.openProviderSetup(provider, 'install');
+      const res = await window.commandDeck.openProviderSetup(provider, action);
       if (!res.ok) {
         setSetupNotice({ provider, text: res.error || 'Could not launch setup.', isError: true });
       } else {
@@ -3750,7 +3762,9 @@ const ChatCanvasInner: React.FC<Props> = ({
           provider,
           text: res.openedExternal
             ? 'Opened download page. Switch back to Chud Code once installed.'
-            : 'Setup window opened — finish installing & signing in there, then switch back to Chud Code to auto-detect.',
+            : action === 'login'
+              ? 'Sign-in window opened — finish signing in there. Chud Code notices by itself.'
+              : 'Setup window opened — finish installing & signing in there, then switch back to Chud Code to auto-detect.',
         });
       }
     } catch (err) {
@@ -3967,12 +3981,18 @@ const ChatCanvasInner: React.FC<Props> = ({
   }, [providerStatuses]);
 
   const currentProviderStatus = session ? statusMap.get(session.provider) : undefined;
+  const connectionNotice = providerConnectionNotice(currentProviderStatus);
+  const nothingConnected =
+    providerStatuses.length > 0 &&
+    providerStatuses.every(
+      (p) => isProviderDisconnected(providerStatuses, p.provider) || (p.provider === 'ollama' && !p.available)
+    );
 
   const availableFallbacks = useMemo(() => {
     if (!session?.provider) return [];
     const order: ProviderId[] = ['antigravity', 'claude', 'codex', 'ollama', 'gemini'];
     return order
-      .filter((p) => p !== session.provider && statusMap.get(p)?.available)
+      .filter((p) => p !== session.provider && statusMap.get(p)?.available && isProviderOffered(providerStatuses, p))
       .map((p) => ({
         provider: p,
         label:
@@ -3986,7 +4006,7 @@ const ChatCanvasInner: React.FC<Props> = ({
                   ? `Local Qwen (${ollamaModels[0] || 'no model'})`
                   : 'Gemini CLI',
       }));
-  }, [session?.provider, statusMap, ollamaModels]);
+  }, [session?.provider, statusMap, providerStatuses, ollamaModels]);
 
   const scrollToBottomOnSubmit = useStableHandler(() => {
     stickToBottomRef.current = true;
@@ -4278,37 +4298,34 @@ const ChatCanvasInner: React.FC<Props> = ({
                   </div>
                 </div>
 
-                {providerStatuses.length > 0 && providerStatuses.every((p) => !p.available) && (
+                {nothingConnected && (
                   <div className="mt-3 p-3 rounded-xl bg-amber-500/10 border border-amber-400/25 text-[12px] text-amber-100 space-y-2">
                     <div className="font-medium text-amber-200">
                       Connect an AI provider to start chatting
                     </div>
                     <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void handleInstallProvider('claude')}
-                        style={{ backgroundColor: 'var(--accent)' }}
-                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11.5px] font-semibold text-primary-foreground hover:opacity-90 transition-opacity"
-                      >
-                        <Terminal className="w-3.5 h-3.5" />
-                        <span>Install Claude Code</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleInstallProvider('antigravity')}
-                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-white/[0.08] hover:bg-white/[0.15] border border-white/10 text-[11.5px] font-medium text-white transition-colors"
-                      >
-                        <Terminal className="w-3.5 h-3.5" />
-                        <span>Install Antigravity</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleInstallProvider('codex')}
-                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-white/[0.08] hover:bg-white/[0.15] border border-white/10 text-[11.5px] font-medium text-white transition-colors"
-                      >
-                        <Terminal className="w-3.5 h-3.5" />
-                        <span>Install Codex</span>
-                      </button>
+                      {([['claude', 'Claude Code'], ['antigravity', 'Antigravity'], ['codex', 'Codex']] as const).map(
+                        ([provider, name]) => {
+                          const signedOut = statusMap.get(provider)?.connection?.state === 'signed_out';
+                          const primary = provider === 'claude';
+                          return (
+                            <button
+                              key={provider}
+                              type="button"
+                              onClick={() => void handleInstallProvider(provider, signedOut ? 'login' : 'install')}
+                              style={primary ? { backgroundColor: 'var(--accent)' } : undefined}
+                              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11.5px] ${
+                                primary
+                                  ? 'font-semibold text-primary-foreground hover:opacity-90 transition-opacity'
+                                  : 'bg-white/[0.08] hover:bg-white/[0.15] border border-white/10 font-medium text-white transition-colors'
+                              }`}
+                            >
+                              <Terminal className="w-3.5 h-3.5" />
+                              <span>{signedOut ? `Sign in to ${name}` : `Install ${name}`}</span>
+                            </button>
+                          );
+                        }
+                      )}
                     </div>
                     {setupNotice && (
                       <div
@@ -4368,18 +4385,16 @@ const ChatCanvasInner: React.FC<Props> = ({
                 </div>
               )}
 
-              {/* Provider Missing Hint Banner */}
-              {currentProviderStatus && !currentProviderStatus.available && (
+              {/* Provider signed out or missing: the chat stays readable, with the step that reconnects it */}
+              {currentProviderStatus && connectionNotice && (
                 <div className="mb-4 p-3 rounded-lg bg-amber-500/10 border border-amber-400/30 text-[12px] text-amber-200 flex items-start gap-2.5">
                   <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
                   <div className="space-y-1.5 flex-1 min-w-0">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-medium">
-                        {currentProviderStatus.label} CLI isn&apos;t connected on your PC yet.
-                      </span>
+                      <span className="font-medium">{connectionNotice.text}</span>
                       <button
                         type="button"
-                        onClick={() => void handleInstallProvider(currentProviderStatus.provider)}
+                        onClick={() => void handleInstallProvider(currentProviderStatus.provider, connectionNotice.action)}
                         style={{ backgroundColor: 'var(--accent)' }}
                         className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] font-semibold text-primary-foreground hover:opacity-90 transition-opacity shrink-0"
                       >
@@ -4388,11 +4403,7 @@ const ChatCanvasInner: React.FC<Props> = ({
                         ) : (
                           <Terminal className="w-3 h-3" />
                         )}
-                        <span>
-                          {currentProviderStatus.provider === 'ollama'
-                            ? 'Download Ollama'
-                            : 'Install & Connect'}
-                        </span>
+                        <span>{connectionNotice.actionLabel}</span>
                       </button>
                     </div>
                     {setupNotice?.provider === currentProviderStatus.provider ? (
@@ -4403,7 +4414,7 @@ const ChatCanvasInner: React.FC<Props> = ({
                       >
                         {setupNotice.text}
                       </div>
-                    ) : (
+                    ) : connectionNotice.action === 'login' ? null : (
                       <div className="text-[11px] text-amber-100/80">
                         Chud Code will auto-detect it when you switch back. Manual command:{' '}
                         <span className="font-mono select-all">{currentProviderStatus.installHint}</span>

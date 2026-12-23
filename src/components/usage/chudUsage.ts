@@ -5,6 +5,7 @@
  */
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { ClaudeUsageSnapshot } from '../../../shared/types';
+import { filterUsageLimits, isProviderConfirmed } from '../../../shared/providerAvailability';
 import { useRoadmapHost } from '../roadmap/roadmapHost';
 import { buildChudLimitPools, dailyTotalsFromSeries, type DailyTotals, type LimitPool } from './usageLimits';
 
@@ -68,7 +69,17 @@ export function useUsage(): ChudUsage {
   }, []);
 
   const summary = host.usageSummary;
-  const pools = useMemo(() => buildChudLimitPools(claude?.limits ?? null, summary?.limits ?? [], now, claude?.source === 'cached'), [claude, summary, now]);
+  const statuses = host.providerStatuses;
+  const pools = useMemo(
+    () =>
+      buildChudLimitPools(
+        isProviderConfirmed(statuses, 'claude') ? (claude?.limits ?? null) : null,
+        filterUsageLimits(summary?.limits ?? [], statuses),
+        now,
+        claude?.source === 'cached'
+      ),
+    [claude, summary, statuses, now]
+  );
   const daily = useMemo(() => dailyTotalsFromSeries(summary?.series ?? []), [summary]);
 
   const refresh = async () => {

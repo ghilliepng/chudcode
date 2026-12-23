@@ -10,12 +10,14 @@ import {
 } from 'lucide-react';
 import type {
   ProviderId,
+  ProviderStatus,
   UsageAnalyticsResponse,
   UsageTimeBucket,
   UsageTimeframe,
 } from '../../shared/types';
 import { formatCountdown, formatTokens, formatUsd } from '../../shared/pricing';
 import { claudeUsageNote, useClaudeUsage } from './hooks/useClaudeUsage';
+import { filterUsageLimits, isProviderConfirmed } from '../../shared/providerAvailability';
 import { AGY_LIVE_MS, geminiCheckLabel } from '../../shared/geminiCalibration';
 import {
   USAGE_BAR_CRITICAL_COLOR,
@@ -26,6 +28,8 @@ import { ClaudePlanSection } from './usage/ClaudePlanSection';
 
 interface Props {
   onClose: () => void;
+  /** Limits are shown for the connected ones; past usage of the others stays. */
+  providerStatuses: ProviderStatus[];
 }
 
 const PROVIDER_COLORS: Record<ProviderId, string> = {
@@ -206,6 +210,7 @@ const AreaChart: React.FC<{
 
 export const UsageDashboardModal: React.FC<Props> = ({
   onClose,
+  providerStatuses,
 }) => {
   const [timeframe, setTimeframe] = useState<UsageTimeframe>('90d');
   const [providerFilter, setProviderFilter] = useState<'all' | ProviderId>('all');
@@ -294,7 +299,7 @@ export const UsageDashboardModal: React.FC<Props> = ({
   const limitsByProvider = useMemo(() => {
     if (!data) return [];
     const grouped = new Map<ProviderId, typeof data.limits>();
-    for (const l of data.limits) {
+    for (const l of filterUsageLimits(data.limits, providerStatuses)) {
       const arr = grouped.get(l.provider) || [];
       arr.push(l);
       grouped.set(l.provider, arr);
@@ -328,7 +333,16 @@ export const UsageDashboardModal: React.FC<Props> = ({
       }
     }
     return Array.from(grouped.entries());
-  }, [data, claudeLive.data, nowTick]);
+  }, [data, claudeLive.data, nowTick, providerStatuses]);
+
+  // A provider without an account is listed only where it has recorded usage.
+  const [providersWithHistory, setProvidersWithHistory] = useState<ReadonlySet<ProviderId>>(() => new Set());
+  useEffect(() => {
+    const used = (data?.providers ?? []).filter((p) => p.sessions > 0 || p.tokens > 0).map((p) => p.provider);
+    if (used.length > 0) setProvidersWithHistory((prev) => (used.every((p) => prev.has(p)) ? prev : new Set([...prev, ...used])));
+  }, [data]);
+  const isListed = (p: ProviderId) =>
+    p === providerFilter || providersWithHistory.has(p) || isProviderConfirmed(providerStatuses, p);
 
   const typeBar = useMemo(() => {
     if (!data) return null;
@@ -385,10 +399,11 @@ export const UsageDashboardModal: React.FC<Props> = ({
               className="bg-transparent text-white font-medium focus:outline-none cursor-pointer"
             >
               <option value="all" className="bg-popover">All providers</option>
-              <option value="claude" className="bg-popover">Claude Code</option>
-              <option value="antigravity" className="bg-popover">Gemini</option>
-              <option value="codex" className="bg-popover">GPT (Codex)</option>
-              <option value="ollama" className="bg-popover">Local Qwen</option>
+              {(['claude', 'antigravity', 'codex', 'ollama'] as const).filter(isListed).map((p) => (
+                <option key={p} value={p} className="bg-popover">
+                  {PROVIDER_LABELS[p]}
+                </option>
+              ))}
             </select>
           </div>
 
@@ -463,6 +478,9 @@ export const UsageDashboardModal: React.FC<Props> = ({
                 Tracks usage across your rolling session and weekly reset windows. Vertical marker shows expected pace.
               </p>
 
+              {limitsByProvider.length === 0 && (
+                <p className="text-[12.5px] text-slate-500">No connected provider has reported limits yet.</p>
+              )}
               {limitsByProvider.map(([prov, bars]) => (
                 <div key={prov} className="space-y-3">
                   <div className="flex items-center gap-2 text-[13.5px] font-semibold text-white">
@@ -633,7 +651,7 @@ export const UsageDashboardModal: React.FC<Props> = ({
                   </div>
 
                   <div className="space-y-3.5">
-                    {data.providers.map((p) => (
+                    {data.providers.filter((p) => p.sessions > 0 || isListed(p.provider)).map((p) => (
                       <div key={p.provider} className="space-y-0.5">
                         <div className="flex items-center justify-between gap-2 text-[13.5px]">
                           <span className="flex items-center gap-2 text-white font-medium truncate">

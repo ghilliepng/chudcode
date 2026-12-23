@@ -142,6 +142,12 @@ export class UsageAnalyticsService {
     }
   }
 
+  /** When a provider's quota was last read live from its account (not estimated); survives restarts. */
+  lastLiveReadingAt(provider: 'claude' | 'antigravity'): number | undefined {
+    if (provider === 'claude') return this.claudeCache?.fetchedAt;
+    return [...this.geminiHistory].reverse().find((e) => e.source === 'agy')?.at;
+  }
+
   private savePersistedCache(): void {
     const payload: PersistedUsageSummaryCache = {
       version: SUMMARY_CACHE_VERSION,

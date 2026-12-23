@@ -1,12 +1,14 @@
 import type {
   AppSettings,
   ProviderId,
+  ProviderStatus,
   UsageAnalyticsResponse,
   UsageLedgerEntry,
   UsageLimitBar,
 } from '../../../shared/types';
 import { formatCountdown, getWindowStartAndNextReset } from '../../../shared/pricing';
 import { claudePlanSubtitle, type ClaudePlanSnapshot } from '../../../shared/claudePlan';
+import { isProviderConfirmed } from '../../../shared/providerAvailability';
 
 export type StatusCardProvider = 'claude' | 'antigravity' | 'codex';
 
@@ -160,8 +162,10 @@ export function buildProviderUsageBlocks(params: {
   nowTick: number;
   usageCapturedAt: number;
   claudePlan?: ClaudePlanSnapshot | null;
+  /** Only providers with an account connected get rows (omit to show all). */
+  providerStatuses?: readonly ProviderStatus[];
 }): ProviderUsageBlock[] {
-  const { usageSummary, ledger, settings, nowTick, usageCapturedAt, claudePlan } = params;
+  const { usageSummary, ledger, settings, nowTick, usageCapturedAt, claudePlan, providerStatuses } = params;
   const limits = usageSummary?.limits || [];
 
   const specs: Array<{
@@ -176,7 +180,8 @@ export function buildProviderUsageBlocks(params: {
     { provider: 'codex', title: 'GPT (Codex)', shortLabel: '5-hour', weeklyLabel: 'Weekly', useLedgerFallback: false },
   ];
 
-  return specs.map(({ provider, title, shortLabel, weeklyLabel, useLedgerFallback }) => {
+  const shown = providerStatuses ? specs.filter((s) => isProviderConfirmed(providerStatuses, s.provider)) : specs;
+  return shown.map(({ provider, title, shortLabel, weeklyLabel, useLedgerFallback }) => {
     const cfg = settings.budgets[provider];
     const provBars = limits.filter((b) => b.provider === provider);
 

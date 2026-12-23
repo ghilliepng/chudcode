@@ -81,6 +81,8 @@ export interface SessionMgmtDeps {
   getCodexBars?: () => UsageLimitBar[];
   /** The signed-in user's Dot name, '' or undefined while unknown. Only labels messages; grants nothing. */
   getDotName?: () => string | undefined;
+  /** True when a provider is known to be signed out or not installed: its models are not offered. */
+  isProviderDisconnected?: (provider: ProviderId) => boolean;
   /** Where export_transcript writes (default: ~/Downloads). */
   exportDir?: string;
   /** Approval cards time out after this long (default 30 minutes). */
@@ -899,6 +901,8 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
       caller.provider === 'codex' ? 'codex' : caller.provider === 'antigravity' ? 'antigravity' : 'claude';
     const reqModel = asString(args.model)?.trim();
     if (reqModel && context === 'fresh') {
+      const disconnected = this.disconnectedModelNote(reqModel);
+      if (disconnected) return { text: disconnected, isError: true };
       if (!this.isKnownModel(reqModel)) {
         return { text: `Unknown model "${reqModel.slice(0, 60)}". Use one of: ${this.modelChoices().join(', ')}.`, isError: true };
       }
@@ -1139,13 +1143,24 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
     return this.modelChoices().includes(model);
   }
 
+  private isModelDisconnected(model: string): boolean {
+    const provider: ProviderId = isGeminiModel(model) ? 'antigravity' : isCodexModel(model) ? 'codex' : 'claude';
+    return this.deps.isProviderDisconnected?.(provider) === true;
+  }
+
+  /** Refusal for a Gemini or GPT model whose account isn't connected here (null: go ahead). */
+  private disconnectedModelNote(model: string): string | null {
+    if (!SAFE_MODEL_RE.test(model) || (!isGeminiModel(model) && !isCodexModel(model)) || !this.isModelDisconnected(model)) return null;
+    return `"${model.slice(0, 60)}" can't be used: ${isGeminiModel(model) ? 'Gemini (Antigravity)' : 'GPT (Codex)'} is not signed in on this PC. The user can connect it in Chud Code's Settings. Models available now: ${this.modelChoices().join(', ')}.`;
+  }
+
   private modelChoices(): string[] {
     const prices = Object.values({ ...DEFAULT_PRICING, ...this.store.getSettings().pricing });
     const claude = prices.filter((p) => p && p.provider === 'claude').map((p) => p.id);
     const gemini = prices.filter((p) => p && p.provider === 'antigravity' && isGeminiModel(String(p.id))).map((p) => p.id);
     const gpt = (this.deps.getCodexModels?.() || []).filter((m) => isCodexModel(m) && SAFE_MODEL_RE.test(m));
     const live = (this.deps.getCatalogModels?.() || []).filter((m) => SAFE_MODEL_RE.test(m));
-    return [...new Set([...claude, ...GEMINI_PICKER_MODELS, ...gemini, ...live, ...gpt])];
+    return [...new Set([...claude, ...GEMINI_PICKER_MODELS, ...gemini, ...live, ...gpt])].filter((m) => !this.isModelDisconnected(m));
   }
 
   // ── worktrees ──────────────────────────────────────────────────────────
@@ -1537,6 +1552,8 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
       return { text: `Session ${this.label(s)} runs on ${s.provider}; only Claude, Gemini (Antigravity) and GPT (Codex) sessions can be switched here.`, isError: true };
     }
     const model = (asString(args.model) || '').trim();
+    const disconnected = this.disconnectedModelNote(model);
+    if (disconnected) return { text: disconnected, isError: true };
     if (!this.isKnownModel(model)) {
       return { text: `"${model.slice(0, 60)}" is not a model Chud Code's picker offers. Use one of: ${this.modelChoices().join(', ')}.`, isError: true };
     }
@@ -2002,7 +2019,9 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
       }
     }
     // Gemini: local tracking only (never the agy CLI).
-    if (this.deps.getLocalGeminiBars) {
+    if (this.deps.isProviderDisconnected?.('antigravity')) {
+      out.gemini = { status: 'unavailable', note: 'Gemini is not signed in on this PC.' };
+    } else if (this.deps.getLocalGeminiBars) {
       try {
         const bars = await this.deps.getLocalGeminiBars();
         out.gemini = {
@@ -2021,7 +2040,7 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
     }
     // GPT: Codex's own reading of the ChatGPT plan limits (account/rateLimits/read).
     if (this.deps.getCodexBars) {
-      const bars = this.deps.getCodexBars();
+      const bars = this.deps.isProviderDisconnected?.('codex') ? [] : this.deps.getCodexBars();
       out.gpt = bars.length
         ? {
             status: 'live',

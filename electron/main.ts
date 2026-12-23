@@ -87,6 +87,8 @@ import {
 } from './providerSetup';
 import { listClaudeMcpServers, sanitizeGeminiMcpShare } from './claudeMcpServers';
 import { isValidImportSource } from './providerImporter';
+import { ProviderConnectionService } from './providerConnections';
+import { isProviderDisconnected } from '../shared/providerAvailability';
 import {
   discoverLocalConnectors,
   importClaudeChats,
@@ -374,7 +376,10 @@ const codexService = new CodexService({
   killTree: (child) => killProcessTree(child),
   dataDir: store.getDataDir(),
   onRateLimits: () => analytics.refreshCodexBars(),
-  onStatus: (codexStatus) => broadcast({ type: 'codex-status', codexStatus }),
+  onStatus: (codexStatus) => {
+    broadcast({ type: 'codex-status', codexStatus });
+    providerConnections.applyCodexStatus(codexStatus);
+  },
 });
 runner.setCodexService(codexService);
 // Claude and Gemini model lists, read from their CLIs so new releases show up without a rebuild.
@@ -382,6 +387,32 @@ const modelCatalog = new ModelCatalogService(
   () => store.getSettings().customCliPaths?.antigravity,
   () => discordRpc.notifyStateChanged()
 );
+// Which providers have an account connected: decides the models and usage shown (shared/providerAvailability.ts).
+const providerConnections: ProviderConnectionService = new ProviderConnectionService({
+  dataDir: store.getDataDir(),
+  getBaseStatuses: (force) => runner.getProviderStatuses(force),
+  resolveBinary: (provider, force) => resolveProviderBinary(provider, store.getSettings().customCliPaths[provider], force),
+  getCodexStatus: (force) => {
+    // A running app-server keeps the sign-in it started with, so ask a fresh one while GPT isn't connected.
+    if (force && !['ok', 'unknown'].includes(codexService.getCachedStatus().state)) codexService.dispose();
+    return codexService.getStatus(force);
+  },
+  lastLiveReadingAt: (provider) =>
+    provider === 'codex'
+      ? codexService.getCachedStatus().modelsFetchedAt // only set while signed in
+      : provider === 'claude' || provider === 'antigravity'
+        ? analytics.lastLiveReadingAt(provider)
+        : undefined,
+  onChange: (providerStatuses) => broadcast({ type: 'provider-status', providerStatuses }),
+  onConnected: (provider) => {
+    if (provider === 'antigravity') void analytics.refreshGeminiLive(0).catch(() => {});
+    if (provider === 'claude') logClaudeLimits();
+    // The model list was read at startup, before this account was there; the event makes the window re-read it.
+    if (provider === 'claude' || provider === 'antigravity') {
+      void modelCatalog.refresh().then(() => broadcast({ type: 'provider-status', providerStatuses: providerConnections.current() }));
+    }
+  },
+});
 discordRpc.setModelSources({
   getModelCatalog: () => modelCatalog.get(),
   getCodexModels: () => codexService.getModels(),
@@ -466,6 +497,7 @@ sessionMgmt = new SessionMgmtService(store, runner, broadcast, {
   getCodexModelInfo: (id) => codexService.getModelInfo(id),
   getCodexBars: () => codexService.getRateLimitBars(),
   getDotName: () => dotsService.getState().dotName,
+  isProviderDisconnected: (provider) => isProviderDisconnected(providerConnections.current(), provider),
 });
 runner.setSdkMcpHost(sessionMgmt);
 // Roadmap dashboard host: ROADMAP.json access, start approvals and the background scheduler.
@@ -529,7 +561,7 @@ restartResume = new RestartResumeService({
 });
 // Now, before anything below touches the sessions as they were saved.
 restartResume.start();
-remoteServer = new RemoteControlService(store, runner, broadcast, undefined, analytics);
+remoteServer = new RemoteControlService(store, runner, broadcast, undefined, analytics, providerConnections);
 const raidenBridge = new RaidenBridge({
   dataDir: store.getDataDir(),
   enabled: () => store.getSettings().raidenControlEnabled === true && store.getSettings().raidenPreferredPermissions === true,
@@ -545,7 +577,7 @@ const raidenBridge = new RaidenBridge({
   },
   send: (id, message, queue, attachments) => sessionMgmt!.sendRaidenMessage(id, message, queue, attachments),
   revokeQueued: () => sessionMgmt?.revokeRaidenQueue(),
-  models: (provider) => [...new Set([
+  models: (provider) => isProviderDisconnected(providerConnections.current(), provider) ? [] : [...new Set([
     ...(provider === 'codex' ? codexService.getModels().map(m => m.id) :
       provider === 'claude' ? modelCatalog.get().claude.map(m => m.id) : modelCatalog.get().gemini.map(m => m.id)),
     ...store.getSnapshot().sessions.filter(s => s.provider === provider).map(s => s.model),
@@ -1028,7 +1060,7 @@ function registerIpcHandlers(): void {
       settings: sanitizeSettingsForRenderer(snap.settings),
     };
   });
-  handle('providers:status', (_e, force?: boolean) => runner.getProviderStatuses(force === true));
+  handle('providers:status', (_e, force?: boolean) => providerConnections.getStatuses(force === true));
   handle('providers:open-setup', async (_e, provider: unknown, action: unknown) => {
     if (!isValidProviderId(provider) || !isValidSetupAction(action)) {
       return { ok: false, error: 'Unsupported provider or action.' };
@@ -1038,9 +1070,11 @@ function registerIpcHandlers(): void {
       action === 'login' && provider !== 'ollama'
         ? await resolveProviderBinary(provider, customPath, false).catch(() => null)
         : null;
-    return openProviderSetup(provider, action, resolved?.path, {
+    const opened = await openProviderSetup(provider, action, resolved?.path, {
       openExternal: (url) => shell.openExternal(url),
     });
+    if (opened.ok) providerConnections.watch(provider);
+    return opened;
   });
   handle('providers:ollama-models', () => runner.getOllamaModels());
   handle('connectors:list', (_e, projectPath?: string) =>
@@ -2672,7 +2706,7 @@ app.whenReady().then(() => {
     dotsService.prewarm();
     discordRpc.start();
     analytics.prewarm();
-    runner.prewarmStatuses();
+    void providerConnections.getStatuses(false).catch(() => {});
     void codexService.getStatus(false).catch(() => {});
     void autoUpdater.checkAndStage(false);
     // No /context prewarm: the renderer asks when the Inspector overview is shown (and the disk

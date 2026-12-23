@@ -483,6 +483,17 @@ describe('approval gating', () => {
     assert.equal(t.cards.length, 0);
   });
 
+  test('start_session refuses Gemini and GPT models while their accounts are not connected', async () => {
+    const t = setup({
+      deps: { getCodexModels: () => ['gpt-6.3-astra'], isProviderDisconnected: (p) => p === 'antigravity' || p === 'codex' },
+    });
+    for (const model of ['gemini-4-neon', 'gpt-6.3-astra']) {
+      const res = await t.start({ model });
+      err(res, /is not signed in on this PC/);
+      assert.doesNotMatch(res.text.split('Models available now:')[1], /gemini|gpt/);
+    }
+  });
+
   test('GPT ids from Codex: start_session runs on codex, set_session_model moves an own child without a card', async () => {
     const t = setup({ caller: { model: 'claude-opus-5-5', effort: 'high' }, deps: { getCodexModels: () => ['gpt-6.3-astra', 'gpt-6-luna'] } });
     const child = t.childOf(t.caller, 'gptchild', { model: 'claude-sonnet-5-5', cliSessionId: 'claude-conv' });

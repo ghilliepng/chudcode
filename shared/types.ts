@@ -840,15 +840,30 @@ export interface AppStateSnapshot {
 
 export type ProviderSetupAction = 'install' | 'login';
 
+export type ProviderConnectionState = 'connected' | 'signed_out' | 'not_installed' | 'unverified' | 'checking';
+
+/** Whether a provider has an account connected here (electron/providerConnections.ts). Never holds account details. */
+export interface ProviderConnection {
+  state: ProviderConnectionState;
+  /** When the state was found (ms). */
+  checkedAt: number;
+  /** Last time it was seen connected (ms); absent once signed out. */
+  lastConnectedAt?: number;
+  /** Why the sign-in couldn't be checked. */
+  message?: string;
+}
+
 export interface ProviderStatus {
   provider: ProviderId;
   label: string;
+  /** The CLI was found. Says nothing about an account: see `connection` and shared/providerAvailability.ts. */
   available: boolean;
   path?: string;
   version?: string;
   installHint: string;
   /** Local Qwen only: whether an API key was found for the OpenAI-compatible backend (never the key). */
   keyFound?: boolean;
+  connection?: ProviderConnection;
 }
 
 export interface GitWorktreeInfo {
@@ -1004,6 +1019,7 @@ export interface StreamEventPayload {
     | 'idle-compact-status'
     | 'main-focus-session'
     | 'codex-status'
+    | 'provider-status'
     | 'auto-update-status'
     | 'interrupted-chats'
     | 'roadmap-changed'
@@ -1042,6 +1058,8 @@ export interface StreamEventPayload {
   sessionApprovalId?: string;
   /** 'codex-status': Codex CLI path, version, sign-in, models and rate limits. */
   codexStatus?: CodexStatus;
+  /** 'provider-status': every provider's CLI and connection, after one of them changed. */
+  providerStatuses?: ProviderStatus[];
 }
 
 export interface SendMessageRequest {

@@ -5,6 +5,7 @@ import type {
   AppSettings,
   BackdropStyle,
   CustomThemeColors,
+  ProviderStatus,
   SessionContextBreakdown,
   ThemePresetId,
   UsageAnalyticsResponse,
@@ -12,6 +13,7 @@ import type {
 
 const APPEARANCE_KEY = 'chudcode:startup:appearance:v1';
 const USAGE_KEY = 'chudcode:startup:usage:v1';
+const PROVIDERS_KEY = 'chudcode:startup:providers:v1';
 const CONTEXT_KEY = 'chudcode:startup:context:v1';
 
 export interface CachedAppearance {
@@ -123,6 +125,24 @@ export function applyCachedThemeSync(): void {
   const cached = readCachedAppearance();
   if (cached) {
     applyThemeCssVars(cached);
+  }
+}
+
+/** The provider list from the last run, so models and usage rows don't appear or vanish while CLIs are checked. */
+export function readCachedProviderStatuses(): ProviderStatus[] {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(PROVIDERS_KEY) || '[]') as ProviderStatus[];
+    return Array.isArray(parsed) ? parsed.filter((s) => s && typeof s.provider === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function writeCachedProviderStatuses(statuses: readonly ProviderStatus[]): void {
+  try {
+    window.localStorage.setItem(PROVIDERS_KEY, JSON.stringify(statuses));
+  } catch {
+    // ignore
   }
 }
 
