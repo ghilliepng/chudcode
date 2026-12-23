@@ -1,5 +1,5 @@
-// Built-in Discord Rich Presence application and settings cleanup.
-import { DEFAULT_DISCORD_RPC, DEFAULT_DISCORD_RPC_STATE_IMAGES } from './pricing';
+// Built-in Discord Rich Presence branding (fixed) and settings cleanup.
+import { DEFAULT_DISCORD_RPC } from './pricing';
 import type { DiscordRpcActivityState, DiscordRpcSettings } from './types';
 
 /**
@@ -8,30 +8,30 @@ import type { DiscordRpcActivityState, DiscordRpcSettings } from './types';
  */
 export const DISCORD_APPLICATION_ID = '1576017459180474398';
 
-export const DISCORD_RPC_STATES = Object.keys(DEFAULT_DISCORD_RPC_STATE_IMAGES) as DiscordRpcActivityState[];
+/** Logo uploaded to that application; the fallback for a state without its own image. */
+export const DISCORD_LARGE_IMAGE_KEY = 'chudcode';
+
+export const DISCORD_STATE_IMAGES: Readonly<Record<DiscordRpcActivityState, string>> = {
+  idle: 'https://raw.githubusercontent.com/ghilliepng/chud-rpc/main/idle.gif',
+  thinking: 'https://raw.githubusercontent.com/ghilliepng/chud-rpc/main/thinking.gif',
+  coding: 'https://raw.githubusercontent.com/ghilliepng/chud-rpc/main/coding.gif',
+  running: 'https://raw.githubusercontent.com/ghilliepng/chud-rpc/main/running.gif',
+  reading: 'https://raw.githubusercontent.com/ghilliepng/chud-rpc/main/reading.gif',
+  subagents: 'https://raw.githubusercontent.com/ghilliepng/chud-rpc/main/subagents.gif',
+};
 
 /**
- * Keeps only the known display settings, with defaults for missing or malformed ones. Anything else
- * is dropped, including the per-user `clientId` that older versions asked for.
+ * Keeps only the on/off and display switches, with defaults for missing or malformed ones. Anything
+ * else is dropped, including the `clientId`, `largeImageKey` and `stateImages` of older versions.
  */
-export function normalizeDiscordRpcSettings(
-  raw: unknown
-): DiscordRpcSettings & { stateImages: Record<DiscordRpcActivityState, string> } {
+export function normalizeDiscordRpcSettings(raw: unknown): DiscordRpcSettings {
   const src = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-  const images = (src.stateImages && typeof src.stateImages === 'object' ? src.stateImages : {}) as Record<string, unknown>;
-  const flag = (key: 'enabled' | 'showProjectName' | 'showModel' | 'showLiveActivity' | 'showTokens') => {
+  const flag = (key: keyof DiscordRpcSettings) => {
     const value = src[key];
     return typeof value === 'boolean' ? value : DEFAULT_DISCORD_RPC[key];
   };
-  const stateImages = { ...DEFAULT_DISCORD_RPC_STATE_IMAGES };
-  for (const key of DISCORD_RPC_STATES) {
-    const value = images[key];
-    if (typeof value === 'string') stateImages[key] = value;
-  }
   return {
     enabled: flag('enabled'),
-    largeImageKey: typeof src.largeImageKey === 'string' ? src.largeImageKey : DEFAULT_DISCORD_RPC.largeImageKey,
-    stateImages,
     showProjectName: flag('showProjectName'),
     showModel: flag('showModel'),
     showLiveActivity: flag('showLiveActivity'),

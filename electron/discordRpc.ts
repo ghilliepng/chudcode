@@ -3,7 +3,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { estimateCostUsd, formatTokens, formatUsd } from '../shared/pricing';
-import { DISCORD_APPLICATION_ID } from '../shared/discordRpc';
+import { DISCORD_APPLICATION_ID, DISCORD_LARGE_IMAGE_KEY, DISCORD_STATE_IMAGES } from '../shared/discordRpc';
 import { getDiscordProjectLabel } from '../shared/projectName';
 import { formatDiscordModelAndEffort, type ModelDisplayContext } from '../shared/modelDisplay';
 import type { CodexModelInfo } from '../shared/codex';
@@ -146,8 +146,6 @@ export class DiscordRpcService {
     const cfg = this.store.getSettings().discordRpc;
     return {
       enabled: Boolean(cfg?.enabled),
-      largeImageKey: (cfg?.largeImageKey || 'chudcode').trim() || 'chudcode',
-      stateImages: cfg?.stateImages || {},
       showProjectName: cfg?.showProjectName !== false,
       showModel: cfg?.showModel !== false,
       showLiveActivity: cfg?.showLiveActivity !== false,
@@ -291,8 +289,7 @@ export class DiscordRpcService {
           ? 'Agent active'
           : 'Nothing Ever compiles';
 
-    const stateOverride = (cfg.stateImages?.[activityState] || '').trim();
-    const largeImage = stateOverride || cfg.largeImageKey || 'chudcode';
+    const largeImage = DISCORD_STATE_IMAGES[activityState] || DISCORD_LARGE_IMAGE_KEY;
 
     return {
       activityState,

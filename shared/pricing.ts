@@ -361,19 +361,8 @@ export function resolveThemeColors(
   return THEME_PRESETS[s.themePreset]?.colors || fallback;
 }
 
-export const DEFAULT_DISCORD_RPC_STATE_IMAGES = {
-  idle: 'https://raw.githubusercontent.com/ghilliepng/chud-rpc/main/idle.gif',
-  thinking: 'https://raw.githubusercontent.com/ghilliepng/chud-rpc/main/thinking.gif',
-  coding: 'https://raw.githubusercontent.com/ghilliepng/chud-rpc/main/coding.gif',
-  running: 'https://raw.githubusercontent.com/ghilliepng/chud-rpc/main/running.gif',
-  reading: 'https://raw.githubusercontent.com/ghilliepng/chud-rpc/main/reading.gif',
-  subagents: 'https://raw.githubusercontent.com/ghilliepng/chud-rpc/main/subagents.gif',
-};
-
 export const DEFAULT_DISCORD_RPC = {
   enabled: false,
-  largeImageKey: 'chudcode',
-  stateImages: DEFAULT_DISCORD_RPC_STATE_IMAGES,
   showProjectName: true,
   showModel: true,
   showLiveActivity: true,

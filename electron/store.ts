@@ -14,11 +14,10 @@ import {
   isAutoSettlementCandidate,
   isSessionActivelyWorking,
 } from '../shared/threadList';
-import { DISCORD_RPC_STATES, normalizeDiscordRpcSettings } from '../shared/discordRpc';
+import { normalizeDiscordRpcSettings } from '../shared/discordRpc';
 import { externalizeMessageImages } from './imageStorage';
 import {
   DEFAULT_BUDGETS,
-  DEFAULT_DISCORD_RPC_STATE_IMAGES,
   DEFAULT_PRICING,
   DEFAULT_REMOTE_CONTROL,
   DEFAULT_SETTINGS,
@@ -542,18 +541,7 @@ export class LocalStore {
         ...DEFAULT_SETTINGS.customTheme,
         ...(parsed.settings?.customTheme || {}),
       },
-      discordRpc: (() => {
-        const rpc = normalizeDiscordRpcSettings(parsed.settings?.discordRpc);
-        for (const key of DISCORD_RPC_STATES) {
-          const val = rpc.stateImages[key].trim();
-          // Auto-replace empty or blocked catbox.moe links with the working GitHub raw GIF URLs
-          rpc.stateImages[key] =
-            !val || val.includes('catbox.moe')
-              ? DEFAULT_DISCORD_RPC_STATE_IMAGES[key]
-              : val;
-        }
-        return rpc;
-      })(),
+      discordRpc: normalizeDiscordRpcSettings(parsed.settings?.discordRpc),
       remoteControl: {
         ...DEFAULT_REMOTE_CONTROL,
         ...(parsed.settings?.remoteControl || {}),
@@ -1151,14 +1139,7 @@ export class LocalStore {
         ? { ...this.state.settings.customTheme, ...patch.customTheme }
         : this.state.settings.customTheme,
       discordRpc: patch.discordRpc
-        ? normalizeDiscordRpcSettings({
-            ...this.state.settings.discordRpc,
-            ...patch.discordRpc,
-            stateImages: {
-              ...this.state.settings.discordRpc?.stateImages,
-              ...patch.discordRpc.stateImages,
-            },
-          })
+        ? normalizeDiscordRpcSettings({ ...this.state.settings.discordRpc, ...patch.discordRpc })
         : this.state.settings.discordRpc,
       remoteControl: patch.remoteControl
         ? {

@@ -1181,16 +1181,6 @@ export const SettingsModal: React.FC<Props> = ({
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={() => {
-                      void window.commandDeck.refreshDiscordRpc().then(setRpcStatus);
-                    }}
-                    className="p-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 hover:text-white"
-                    title="Reconnect / refresh Discord RPC"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
                     role="switch"
                     aria-checked={rpcCfg.enabled}
                     onClick={() => updateRpc({ enabled: !rpcCfg.enabled })}
@@ -1227,68 +1217,6 @@ export const SettingsModal: React.FC<Props> = ({
                     </div>
                     <div className="text-[11px] font-mono text-emerald-400/90">00:42 elapsed</div>
                   </div>
-                </div>
-              </div>
-
-              {/* Default Asset Key */}
-              <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08]">
-                <label className="block space-y-1">
-                  <span className="text-[11.5px] text-slate-300 font-medium">Large Image Asset Key</span>
-                  <input
-                    value={rpcCfg.largeImageKey}
-                    onChange={(e) => updateRpc({ largeImageKey: e.target.value.trim() })}
-                    placeholder="chudcode"
-                    className="w-full bg-white/[0.05] border border-white/10 rounded-md px-2.5 py-1.5 text-[12px] font-mono text-white placeholder:text-slate-600"
-                  />
-                </label>
-              </div>
-
-              {/* Per-State Animated GIFs / Assets */}
-              <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-3">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
-                      Animated State Images (GIF URLs or Asset Keys)
-                    </div>
-                    <div className="text-[11px] text-slate-500 mt-0.5">
-                      Paste any direct <span className="font-mono text-slate-300">https://...gif</span> URL (or built-in asset key) per state — blank falls back to your default logo.
-                    </div>
-                  </div>
-                  {rpcStatus?.preview.activityState && (
-                    <span className="text-[10.5px] font-mono px-2 py-0.5 rounded bg-white/[0.07] text-slate-300 shrink-0">
-                      now: {rpcStatus.preview.activityState}
-                    </span>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-2 gap-2.5">
-                  {(
-                    [
-                      ['idle', 'Idle'],
-                      ['thinking', 'Thinking'],
-                      ['coding', 'Writing Code'],
-                      ['running', 'Running Commands'],
-                      ['reading', 'Reading / Searching'],
-                      ['subagents', 'Subagents / Multi-session'],
-                    ] as const
-                  ).map(([stateKey, label]) => (
-                    <label key={stateKey} className="space-y-1">
-                      <span className="text-[11px] text-slate-300">{label}</span>
-                      <input
-                        value={rpcCfg.stateImages?.[stateKey] || ''}
-                        onChange={(e) =>
-                          updateRpc({
-                            stateImages: {
-                              ...(rpcCfg.stateImages || {}),
-                              [stateKey]: e.target.value.trim(),
-                            },
-                          })
-                        }
-                        placeholder="https://...gif or asset key"
-                        className="w-full bg-white/[0.05] border border-white/10 rounded-md px-2.5 py-1.5 text-[11.5px] font-mono text-white placeholder:text-slate-600"
-                      />
-                    </label>
-                  ))}
                 </div>
               </div>
 

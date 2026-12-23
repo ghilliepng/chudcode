@@ -538,8 +538,6 @@ export type DiscordRpcActivityState =
 
 export interface DiscordRpcSettings {
   enabled: boolean;
-  largeImageKey: string;
-  stateImages?: Partial<Record<DiscordRpcActivityState, string>>;
   showProjectName: boolean;
   showModel: boolean;
   showLiveActivity: boolean;
