@@ -5,6 +5,7 @@
  * reviewed commit to the task branch and opens a PR with `gh`. Never merges and never force-pushes.
  */
 import { createHash } from 'node:crypto';
+import { isProtectedBranch, isValidPrUrl } from '../../shared/gitActions';
 import { git, run } from './host';
 
 export interface Delivery {
@@ -31,6 +32,13 @@ export interface PullRequestState {
   state: 'open' | 'closed' | 'merged';
   baseBranch: string;
   headBranch: string;
+  number?: number;
+  title?: string;
+  url?: string;
+  isDraft?: boolean;
+  reviewDecision?: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | '' | null;
+  headOid?: string;
+  updatedAt?: string;
 }
 
 /** Branch a PR-delivered task's worker commits on. */
@@ -98,6 +106,8 @@ const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 export async function publishWithGh(req: PublishRequest, ghPath = 'gh'): Promise<string> {
   if (!SAFE_BRANCH_RE.test(req.branch) || !SAFE_BRANCH_RE.test(req.baseBranch) || req.branch.includes('..'))
     throw Error('Unsafe branch name');
+  if (isProtectedBranch(req.branch, req.baseBranch) || req.branch === req.baseBranch)
+    throw Error('Cannot push or publish from protected/default branch');
   if (!/^[0-9a-f]{40,64}$/.test(req.head)) throw Error('Invalid commit');
   await git(req.cwd, 'push', 'origin', req.head + ':refs/heads/' + req.branch);
   const out = await run(
@@ -110,7 +120,7 @@ export async function publishWithGh(req: PublishRequest, ghPath = 'gh'): Promise
     .split(/\r?\n/)
     .map((l) => l.trim())
     .reverse()
-    .find((l) => /^https:\/\/\S+\/pull\/\d+$/.test(l));
+    .find((l) => isValidPrUrl(l));
   if (!url) throw Error('Check the published branch. No PR URL returned.');
   return url;
 }
@@ -129,20 +139,46 @@ export async function publishDryRun(req: PublishRequest, log: (line: string) => 
   return 'https://pr-dry-run.invalid/' + req.branch;
 }
 
-/** The PR's state as `gh pr view` reports it (open, closed or merged). */
+/** The PR's state as `gh pr view` reports it (open, closed or merged, plus draft/review/head metadata). */
 export async function pullRequestStateWithGh(url: string, cwd: string, ghPath = 'gh'): Promise<PullRequestState | null> {
-  if (!/^https:\/\/\S+\/pull\/\d+$/.test(url)) return null;
+  if (!isValidPrUrl(url)) return null;
   try {
-    const out = await run(ghPath, ['pr', 'view', url, '--json', 'state,baseRefName,headRefName'], {
-      cwd,
-      windowsHide: true,
-      timeout: 30000,
-      env: { ...process.env, GH_PROMPT_DISABLED: '1' },
-    });
-    const data = JSON.parse(out.stdout) as { state?: string; baseRefName?: string; headRefName?: string };
+    const out = await run(
+      ghPath,
+      ['pr', 'view', url, '--json', 'number,title,url,state,isDraft,reviewDecision,baseRefName,headRefName,headRefOid,updatedAt'],
+      {
+        cwd,
+        windowsHide: true,
+        timeout: 30000,
+        env: { ...process.env, GH_PROMPT_DISABLED: '1' },
+      }
+    );
+    const data = JSON.parse(out.stdout) as {
+      number?: number;
+      title?: string;
+      url?: string;
+      state?: string;
+      isDraft?: boolean;
+      reviewDecision?: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | '' | null;
+      baseRefName?: string;
+      headRefName?: string;
+      headRefOid?: string;
+      updatedAt?: string;
+    };
     const state = String(data.state || '').toLowerCase();
     if (state !== 'open' && state !== 'closed' && state !== 'merged') return null;
-    return { state, baseBranch: String(data.baseRefName || ''), headBranch: String(data.headRefName || '') };
+    return {
+      state,
+      baseBranch: String(data.baseRefName || ''),
+      headBranch: String(data.headRefName || ''),
+      ...(typeof data.number === 'number' ? { number: data.number } : {}),
+      ...(typeof data.title === 'string' ? { title: data.title } : {}),
+      ...(typeof data.url === 'string' ? { url: data.url } : {}),
+      ...(typeof data.isDraft === 'boolean' ? { isDraft: data.isDraft } : {}),
+      ...(data.reviewDecision !== undefined ? { reviewDecision: data.reviewDecision } : {}),
+      ...(typeof data.headRefOid === 'string' && data.headRefOid ? { headOid: data.headRefOid } : {}),
+      ...(typeof data.updatedAt === 'string' && data.updatedAt ? { updatedAt: data.updatedAt } : {}),
+    };
   } catch {
     return null;
   }

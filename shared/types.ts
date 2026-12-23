@@ -2,6 +2,16 @@ import type { VoiceDictationSettings, VoiceModelKey } from './voice';
 import type { CodexSkillInfo, CodexStatus } from './codex';
 import type { ModelCatalog } from './modelCatalog';
 import type {
+  GitActionPreviewRequest,
+  GitActionPreviewResult,
+  GitCreatePrRequest,
+  GitCreatePrResult,
+  GitPrLookupResult,
+  GitPushRequest,
+  GitPushResult,
+  ProjectGitWorkflowMode,
+} from './gitActions';
+import type {
   RoadmapAnswerRequest,
   RoadmapHostStatus,
   RoadmapKickoffRequest,
@@ -142,7 +152,9 @@ export interface FilePreviewResult {
   path: string;
   name: string;
   ext: string;
-  kind: 'markdown' | 'code' | 'image' | 'video' | 'model3d' | 'binary';
+  kind: 'markdown' | 'code' | 'image' | 'video' | 'model3d' | 'binary' | 'directory';
+  directoryEntries?: Array<{ name: string; path: string; isDirectory: boolean }>;
+  directoryTruncated?: boolean;
   content?: string;
   dataUrl?: string;
   fileUrl?: string;
@@ -212,6 +224,12 @@ export interface Project {
   path: string;
   createdAt: number;
   collapsed?: boolean;
+  /**
+   * Delivery workflow mode for this project:
+   * - 'solo' (default): existing local merge workflow
+   * - 'collaborative-pr': branch + GitHub PR review workflow (never direct-merges or pushes default branch)
+   */
+  gitWorkflowMode?: ProjectGitWorkflowMode;
 }
 
 export interface ProjectGroup {
@@ -716,6 +734,8 @@ export interface AppSettings {
   projectGroups?: ProjectGroup[];
   /** Sidebar layout mode: 'threads' (t3code inbox view, default) or 'projects' (classic folder tree). */
   sidebarMode?: 'threads' | 'projects';
+  /** Show compact Git actions row in the floating Environment / thread details card (default true). */
+  showGitActions?: boolean;
   /** In Threads mode, collapse running unpinned threads into the Working shelf until they finish or need input (default true). */
   workingShelfEnabled?: boolean;
   /** Auto-settle inactive threads after N days (default 7; null = disabled). */
@@ -793,6 +813,17 @@ export interface GitInfo {
   isRepo: boolean;
   branch: string;
   headShort: string;
+  headFull?: string;
+  cwd?: string;
+  isWorktree?: boolean;
+  worktreeName?: string;
+  upstream?: string;
+  remoteName?: string;
+  remoteUrl?: string;
+  defaultBranch?: string;
+  isProtectedBranch?: boolean;
+  hasRemote?: boolean;
+  commitsAheadOfBase?: number;
   ahead?: number;
   behind?: number;
   worktrees: GitWorktreeInfo[];
@@ -1213,6 +1244,11 @@ export interface CommandDeckAPI {
   getGitInfo: (projectPath: string) => Promise<GitInfo>;
   getGitDiff: (projectPath: string, filePath?: string) => Promise<string>;
   gitCommit: (projectPath: string, message: string) => Promise<{ ok: boolean; output: string }>;
+  getGitPrStatus: (cwd: string) => Promise<GitPrLookupResult>;
+  previewGitAction: (req: GitActionPreviewRequest) => Promise<GitActionPreviewResult>;
+  gitPushBranch: (req: GitPushRequest) => Promise<GitPushResult>;
+  gitCreatePullRequest: (req: GitCreatePrRequest) => Promise<GitCreatePrResult>;
+  roadmapRefreshTaskPr: (ref: RoadmapTaskRef) => Promise<{ ok: boolean; pr?: GitPrLookupResult['pr']; phase?: string; error?: string }>;
   pickFolder: () => Promise<string | null>;
   pickFiles: () => Promise<ChatFileAttachment[]>;
   inspectFiles: (filePaths: string[]) => Promise<ChatFileAttachment[]>;
@@ -1236,6 +1272,7 @@ export interface CommandDeckAPI {
   }) => Promise<{ ok: boolean; project?: Project; error?: string; gitWarning?: string }>;
   removeProject: (projectId: string) => Promise<void>;
   renameProject: (projectId: string, displayName: string) => Promise<Project | null>;
+  setProjectWorkflowMode: (projectId: string, mode: ProjectGitWorkflowMode) => Promise<Project | null>;
   toggleProjectCollapsed: (projectId: string, collapsed: boolean) => Promise<void>;
   reorderProjects: (orderedProjectIds: string[]) => Promise<Project[]>;
   createSession: (req: CreateSessionRequest) => Promise<Session>;

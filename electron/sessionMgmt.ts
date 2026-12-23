@@ -609,8 +609,9 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
             else this.scheduleFlush(sessionId);
             return;
           }
-          // Never send over a pending owner confirmation or active background work.
-          if (this.runner.getPendingConfirmationForSession(sessionId) || this.runner.getBackgroundTaskCount(sessionId) > 0) {
+          // Only foreground turns and pending owner confirmations block Raiden delivery.
+          // A warm idle parent can receive a message while its background agents continue.
+          if (this.runner.getPendingConfirmationForSession(sessionId)) {
             this.scheduleFlush(sessionId, 2000);
             return;
           }
@@ -1434,12 +1435,13 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
       this.scheduleFlush(id, 1500);
       return { ok: true as const, delivery: 'queued' as const, messageId };
     };
-    if (this.isWorking(target) || this.delivering.has(id) || (this.queues.get(id)?.length || 0) > 0 || (this.autoTurns.get(id) || 0) >= MAX_AUTO_TURNS) return enqueue();
+    // Match the normal composer: an idle parent with running subagents can still accept a turn.
+    if (this.runner.isSessionBusy(id) || this.delivering.has(id) || (this.queues.get(id)?.length || 0) > 0 || (this.autoTurns.get(id) || 0) >= MAX_AUTO_TURNS) return enqueue();
     this.delivering.add(id);
     try {
       const res = await this.deliver(target, prompt, 'peer', attachments);
       if (res.ok) return { ok: true, delivery: 'delivered', messageId };
-      if (this.isWorking(target) || /running|background task/i.test(res.error || '')) return enqueue();
+      if (this.runner.isSessionBusy(id) || /running|background task/i.test(res.error || '')) return enqueue();
       return { ok: false, error: res.error || 'Message not delivered.' };
     } finally { this.delivering.delete(id); }
   }

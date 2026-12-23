@@ -6,6 +6,7 @@ import {
   Columns2,
   FolderPlus,
   GitBranch,
+  GitPullRequest,
   GripVertical,
   Plus,
   Search,
@@ -66,6 +67,7 @@ interface Props {
   onAddProject: () => void;
   onNewProject?: () => void;
   onRenameProject?: (project: Project) => void;
+  onSetProjectWorkflowMode?: (projectId: string, mode: 'solo' | 'collaborative-pr') => void;
   onRemoveProject: (projectId: string) => void;
   onToggleProject: (projectId: string, collapsed: boolean) => void;
   onReorderProjects?: (orderedProjectIds: string[]) => void;
@@ -327,6 +329,7 @@ const SidebarInner: React.FC<Props> = ({
   onAddProject,
   onNewProject,
   onRenameProject,
+  onSetProjectWorkflowMode,
   onRemoveProject,
   onToggleProject,
   onReorderProjects,
@@ -1193,6 +1196,33 @@ const SidebarInner: React.FC<Props> = ({
             >
               <Pencil className="w-3.5 h-3.5 text-slate-400" />
               <span>Rename project</span>
+            </button>
+          )}
+          {onSetProjectWorkflowMode && (
+            <button
+              type="button"
+              onClick={() => {
+                const target = projectContextMenu.project;
+                const next = target.gitWorkflowMode === 'collaborative-pr' ? 'solo' : 'collaborative-pr';
+                setProjectContextMenu(null);
+                onSetProjectWorkflowMode(target.id, next);
+              }}
+              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 hover:bg-white/[0.08] text-left"
+              title="Collaborative PR mode uses GitHub Pull Requests instead of direct local merges"
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <GitPullRequest className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <span className="truncate">Collaborative PR</span>
+              </span>
+              <span
+                className={`text-[10px] font-semibold px-1.5 py-0.5 rounded shrink-0 ${
+                  projectContextMenu.project.gitWorkflowMode === 'collaborative-pr'
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : 'bg-white/[0.06] text-slate-400'
+                }`}
+              >
+                {projectContextMenu.project.gitWorkflowMode === 'collaborative-pr' ? 'ON' : 'OFF'}
+              </span>
             </button>
           )}
           <button

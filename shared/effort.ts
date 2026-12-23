@@ -3,6 +3,30 @@ import type { EffortLevel, ProviderId } from './types';
 
 const BASE_LEVELS: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh'];
 
+export const EFFORT_LABELS: Readonly<Record<EffortLevel, string>> = {
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra High',
+  max: 'Max',
+};
+
+/**
+ * Canonical effort display label: Claude calls `xhigh` "Extra"; other providers use "XHigh" in
+ * compact UI (effort picker buttons, Discord Rich Presence) and "Extra High" in full labels.
+ */
+export function formatEffortLabel(
+  effort: EffortLevel,
+  provider: ProviderId,
+  opts?: { compact?: boolean }
+): string {
+  if (effort === 'xhigh') {
+    if (provider === 'claude') return 'Extra';
+    if (opts?.compact) return 'XHigh';
+  }
+  return EFFORT_LABELS[effort] || 'High';
+}
+
 /**
  * Claude models the CLI really runs at `max`: Opus and Sonnet from 4.6, Haiku from 5, Fable and Mythos,
  * and the bare aliases. Older ones are silently lowered (Opus 4.5) or take no effort at all (Haiku 4.5).

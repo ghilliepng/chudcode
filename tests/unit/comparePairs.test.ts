@@ -1,7 +1,8 @@
 // Images saved as `x_before.png` + `x_after.png` show as one tile that opens the before/after slider.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { collectFolderMentions, findComparePairs, pairPartnerPaths } from '../../src/components/MarkdownView';
+import { marked } from 'marked';
+import { collectLinkedFolders, collectFolderMentions, findComparePairs, pairPartnerPaths } from '../../src/components/MarkdownView';
 
 test('folders named as inline code with a trailing slash get an image grid', () => {
   const msg = [
@@ -11,6 +12,13 @@ test('folders named as inline code with a trailing slash get an image grid', () 
   ].join('\n');
   assert.deepEqual(collectFolderMentions(msg), ['Docs/Reports/Pairs/', 'Saved\\renders\\', 'C:\\Shots\\']);
   assert.deepEqual(collectFolderMentions(msg, ['Docs/Reports/Pairs']), ['Docs/Reports/Pairs', 'Saved\\renders\\', 'C:\\Shots\\'], 'linked folders first, no repeats');
+});
+
+test('explicit dotted screenshot directory links are collected; exact image links are not folders', () => {
+  const folder = 'C:/Users/Cam/Spindle/.claude/worktrees/load-the-game-faster-7b4e07/.shots/';
+  const html = marked.parse('[before and after](' + folder + ') [shot](' + folder + 'poker-zoom_before.png) [relative](.shots/)', { async: false }) as string;
+  assert.deepEqual(collectLinkedFolders(html), [folder, '.shots']);
+  assert.deepEqual(collectFolderMentions('See `.shots/`'), ['.shots/']);
 });
 
 test('naming one half: the path the other half would have, next to it', () => {

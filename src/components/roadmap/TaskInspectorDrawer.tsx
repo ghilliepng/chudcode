@@ -1,5 +1,7 @@
-import { useOpenThread, type EnvironmentProject } from "./roadmapHost";
+import { useState } from "react";
+import { useOpenThread, useRoadmapHost, type EnvironmentProject } from "./roadmapHost";
 import { holdReason, openDecisions, phaseOf, type Job } from "../../../shared/roadmap";
+import { formatPrStateLabel } from "../../../shared/gitActions";
 import { T, useGT, Var } from "./i18n";
 import {
   AlertTriangleIcon,
@@ -8,14 +10,18 @@ import {
   CheckCircle2Icon,
   CircleDotIcon,
   CircleIcon,
+  ExternalLinkIcon,
   FolderIcon,
   GitBranchIcon,
+  GitPullRequestIcon,
   Link2Icon,
   PlusIcon,
+  RefreshCwIcon,
+  UploadIcon,
   XIcon,
 } from "lucide-react";
 
-import { cn } from "./ui";
+import { cn, toastManager } from "./ui";
 import { Button } from "./ui";
 import { ScrollArea } from "./ui";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "./ui";
@@ -113,8 +119,10 @@ export function TaskInspectorDrawer({
   readonly onRemove: () => void;
 }) {
   const gt = useGT();
+  const host = useRoadmapHost();
   const openThread = useOpenThread();
   const planStatusOf = usePlanStatusOf();
+  const [refreshingPr, setRefreshingPr] = useState(false);
 
   if (!project || !milestone || !task) {
     return <Sheet open={false} onOpenChange={onOpenChange} />;
@@ -122,6 +130,7 @@ export function TaskInspectorDrawer({
 
   const live = busyTasks.includes(task);
   const phase = phaseOf(task);
+  const collaborativePr = project.gitWorkflowMode === "collaborative-pr";
   const autoQueued = scheduled(task, now);
   const editable = task.status === "todo" && !live;
   const hold = holdReason(task, allProjectTasks, busyTasks);
@@ -258,6 +267,10 @@ export function TaskInspectorDrawer({
                     <Var>{pendingDecisions.length}</Var> decision
                   </T>
                 </span>
+              ) : phase === "awaiting remote review" ? (
+                <span className="rounded border border-info/35 bg-info/15 px-1.5 py-0.5 text-4xs font-medium text-info">
+                  <T>Awaiting remote review</T>
+                </span>
               ) : (
                 <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-4xs capitalize text-muted-foreground">
                   {phase}
@@ -292,6 +305,125 @@ export function TaskInspectorDrawer({
               task={task}
               onAnswerDecision={onAnswerDecision}
             />
+
+            {/* Pull Request / Collaborative Delivery Bar */}
+            {(task.pullRequest ||
+              (collaborativePr &&
+                (phase === "ready to merge" || phase === "awaiting remote review"))) && (
+              <div className="rounded-xl border border-info/30 bg-info/5 p-3 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
+                    <GitPullRequestIcon className="size-3.5 text-info" />
+                    {task.pullRequest ? (
+                      <span>
+                        {task.pullRequest.number ? `PR #${task.pullRequest.number}` : "Pull Request"}
+                        {task.pullRequest.state
+                          ? ` · ${formatPrStateLabel(task.pullRequest.state)}`
+                          : ""}
+                      </span>
+                    ) : (
+                      <T>Ready for Pull Request</T>
+                    )}
+                  </span>
+                  {task.pullRequest?.baseBranch ? (
+                    <span className="font-mono text-3xs text-muted-foreground">
+                      {task.pullRequest.headBranch ? `${task.pullRequest.headBranch} → ` : "→ "}
+                      {task.pullRequest.baseBranch}
+                    </span>
+                  ) : null}
+                </div>
+
+                {task.pullRequest ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {task.pullRequest.url.startsWith("https://") && (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() => void window.commandDeck.openExternalUrl(task.pullRequest!.url)}
+                      >
+                        <ExternalLinkIcon className="size-3" />
+                        <T>Open on GitHub</T>
+                      </Button>
+                    )}
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={refreshingPr}
+                      onClick={async () => {
+                        setRefreshingPr(true);
+                        try {
+                          const res = await window.commandDeck.roadmapRefreshTaskPr({
+                            projectId: project.id,
+                            taskId: task.id,
+                          });
+                          if (!res.ok) {
+                            toastManager.add({
+                              type: "warning",
+                              title: gt`PR refresh failed`,
+                              description: res.error,
+                            });
+                          } else {
+                            toastManager.add({
+                              type: res.phase === "done" ? "success" : "info",
+                              title:
+                                res.phase === "done"
+                                  ? gt`PR merged — task marked done`
+                                  : gt`PR status refreshed`,
+                            });
+                          }
+                        } finally {
+                          setRefreshingPr(false);
+                        }
+                      }}
+                    >
+                      <RefreshCwIcon className={cn("size-3", refreshingPr && "animate-spin")} />
+                      <T>Refresh PR status</T>
+                    </Button>
+                    {task.pullRequest.state !== "merged" && task.pullRequest.state !== "closed" && (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() =>
+                          host.openTaskGitAction({
+                            projectId: project.id,
+                            taskId: task.id,
+                            taskTitle: task.title,
+                            mode: "update-pr",
+                          })
+                        }
+                      >
+                        <UploadIcon className="size-3" />
+                        <T>Update PR</T>
+                      </Button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-3xs text-muted-foreground">
+                      <T>
+                        Collaborative PR mode: review branch, base, and PR details before pushing.
+                      </T>
+                    </span>
+                    <Button
+                      size="xs"
+                      variant="default"
+                      disabled={saving || live}
+                      onClick={() =>
+                        host.openTaskGitAction({
+                          projectId: project.id,
+                          taskId: task.id,
+                          taskTitle: task.title,
+                          mode: "create-pr",
+                        })
+                      }
+                    >
+                      <GitPullRequestIcon className="size-3" />
+                      <T>Create Pull Request</T>
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Primary Controls (Model, Effort, Load, Priority, Triage, Prompt Editor, Queue) */}
             <div className="rounded-xl border border-border/80 bg-card/40 p-3">
@@ -598,6 +730,7 @@ export function TaskInspectorDrawer({
                 task={task}
                 activity={activityLabel}
                 hold={hold}
+                collaborativePr={collaborativePr}
                 change={onChangeTask}
               />
             </div>

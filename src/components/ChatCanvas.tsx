@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ReviewStatusCard } from './roadmap/ReviewStatusCard';
+import { sessionActivity } from '../../shared/roadmapSession';
 import {
   ArrowDown,
   ArrowRightLeft,
@@ -59,7 +61,7 @@ import type {
 } from '../../shared/types';
 import { formatTokens, formatUsd } from '../../shared/pricing';
 import { getProjectDisplayName } from '../../shared/projectName';
-import { claudeSupportsUltracode, composerEffortLevels, effortFor, ultracodeFor } from '../../shared/effort';
+import { claudeSupportsUltracode, composerEffortLevels, effortFor, formatEffortLabel, ultracodeFor } from '../../shared/effort';
 import {
   formatTurnTimestamp,
   formatTurnTimestampFull,
@@ -349,11 +351,6 @@ const PERMISSION_OPTIONS: { value: PermissionMode; label: string; desc: string }
   { value: 'manual', label: 'Ask', desc: 'Confirm file edits and commands with cards' },
   { value: 'plan', label: 'Plan', desc: 'Read-only planning, approve plan before editing' },
 ];
-
-function formatEffortLabel(effort: EffortLevel, provider: ProviderId): string {
-  if (effort === 'xhigh' && provider === 'claude') return 'Extra';
-  return EFFORT_OPTIONS_ALL.find((e) => e.value === effort)?.label || 'High';
-}
 
 // Display names of the Codex models, filled from the Codex status hook while ChatCanvas renders.
 let codexModelNames = new Map<string, string>();
@@ -3383,7 +3380,7 @@ const ChatComposer = React.memo<ChatComposerProps>(function ChatComposer({
                               : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.06]'
                           }`}
                         >
-                          {opt.value === 'xhigh' && activeProvider !== 'claude' ? 'XHigh' : formatEffortLabel(opt.value, activeProvider)}
+                          {formatEffortLabel(opt.value, activeProvider, { compact: true })}
                         </button>
                       );
                     })}
@@ -4441,6 +4438,19 @@ const ChatCanvasInner: React.FC<Props> = ({
               )}
 
               <AutoResumeBanner key={session.id} session={session} />
+
+              {session.roadmapTask?.role === 'worker' && session.projectId && !readOnly && (
+                <ReviewStatusCard
+                  key={`review:${session.projectId}:${session.roadmapTask.id}:${session.id}`}
+                  projectId={session.projectId}
+                  taskId={session.roadmapTask.id}
+                  workerId={session.id}
+                  workerRunning={session.status === 'running'}
+                  activeReviewerIds={childSessions.filter(c => c.roadmapTask?.role === 'reviewer' && sessionActivity(c, false) === 'active').map(c => c.id)}
+                  collaborative={project?.gitWorkflowMode === 'collaborative-pr'}
+                  onOpenReview={stableOpenChildSession}
+                />
+              )}
 
               {/* 1-Click Rate-Limit Handoff Banner */}
               {session.status === 'rate_limited' && availableFallbacks.length > 0 && onQuickHandoff && (

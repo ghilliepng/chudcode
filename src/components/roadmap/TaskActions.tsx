@@ -11,6 +11,7 @@ import {
   RotateCcwIcon,
 } from "lucide-react";
 import { NO_VERIFIER, phaseOf, startScope } from "../../../shared/roadmap";
+import { formatPrStateLabel } from "../../../shared/gitActions";
 import { Button } from "./ui";
 import { Select, SelectTrigger, SelectValue, SelectPopup, SelectItem } from "./ui";
 import { ProviderInstanceIcon } from "./ui";
@@ -520,11 +521,17 @@ export function TaskActions({
         </div>
       )}
       {t.pullRequest?.url?.startsWith("https://") && (
-        <a className="text-xs underline" href={t.pullRequest.url} target="_blank" rel="noreferrer">
+        <button
+          type="button"
+          className="text-xs underline text-left"
+          onClick={() => void window.commandDeck.openExternalUrl(t.pullRequest!.url)}
+        >
           <T>
-            View PR to <Var>{t.pullRequest.baseBranch}</Var>
+            View {t.pullRequest.number ? `PR #${t.pullRequest.number}` : "PR"}
+            {t.pullRequest.state ? ` (${formatPrStateLabel(t.pullRequest.state)})` : ""} to{" "}
+            <Var>{t.pullRequest.baseBranch}</Var>
           </T>
-        </a>
+        </button>
       )}
       {editable && (
         <div className="flex flex-wrap items-center gap-x-2 text-3xs text-muted-foreground">

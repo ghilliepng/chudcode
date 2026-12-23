@@ -60,6 +60,8 @@ import { LineageAgentPanel } from './components/LineageAgentPanel';
 import { InlineTitleInput } from './components/InlineTitleInput';
 import { NewProjectModal } from './components/NewProjectModal';
 import { RenameProjectModal } from './components/RenameProjectModal';
+import { GitActionConfirmModal, type GitActionConfirmTarget } from './components/GitActionConfirmModal';
+import type { GitActionMode, GitPrLookupResult, ProjectGitWorkflowMode } from '../shared/gitActions';
 import { getProjectDisplayName } from '../shared/projectName';
 import type { DockTab } from './components/DockPanel';
 import type { CompareImageItem } from './components/ImageCompareModal';
@@ -234,6 +236,10 @@ export default function App() {
   const [ollamaModels, setOllamaModels] = useState<string[]>([]);
   const [connectors, setConnectors] = useState<ConnectorInfo[]>([]);
   const [gitInfo, setGitInfo] = useState<GitInfo | null>(null);
+  const [gitPrStatus, setGitPrStatus] = useState<GitPrLookupResult | null>(null);
+  const [gitPrLoading, setGitPrLoading] = useState(false);
+  const [gitActionTarget, setGitActionTarget] = useState<GitActionConfirmTarget | null>(null);
+  const gitPrReqIdRef = useRef(0);
   const [wallpaperDataUrl, setWallpaperDataUrl] = useState<string | null>(
     () => readCachedAppearance()?.wallpaperUrl ?? null
   );
@@ -252,7 +258,16 @@ export default function App() {
   const renameProject = renameProjectId ? projects.find((p) => p.id === renameProjectId) || null : null;
   const applyRenamedProject = useCallback((updated: Project) => {
     setProjects((prev) =>
-      prev.map((p) => (p.id === updated.id ? { ...p, name: updated.name, displayName: updated.displayName } : p))
+      prev.map((p) =>
+        p.id === updated.id
+          ? {
+              ...p,
+              name: updated.name,
+              displayName: updated.displayName,
+              gitWorkflowMode: updated.gitWorkflowMode,
+            }
+          : p
+      )
     );
   }, []);
   const usageRefreshTimerRef = useRef<number | null>(null);
@@ -995,6 +1010,7 @@ export default function App() {
       overflowMenuOpen ||
       newProjectOpen ||
       renameProjectId ||
+      gitActionTarget ||
       importClaudeOpen ||
       annotateTarget ||
       compareModal ||
@@ -1070,13 +1086,32 @@ export default function App() {
     }, [lineageAgentSession, sessions])
   );
 
-  const refreshGitAndConnectors = useCallback(async (projectPath?: string) => {
+  const refreshGitAndConnectors = useCallback(async (projectPath?: string, gitCwd?: string) => {
+    const targetCwd = gitCwd || projectPath;
     const [conns, git] = await Promise.all([
       window.commandDeck.getConnectors(projectPath),
-      projectPath ? window.commandDeck.getGitInfo(projectPath) : Promise.resolve(null),
+      targetCwd ? window.commandDeck.getGitInfo(targetCwd) : Promise.resolve(null),
     ]);
     setConnectors(conns);
     setGitInfo(git);
+    const prReqId = ++gitPrReqIdRef.current;
+    if (targetCwd && git?.isRepo && git.hasRemote && !git.isProtectedBranch) {
+      setGitPrLoading(true);
+      void window.commandDeck
+        .getGitPrStatus(targetCwd)
+        .then((res) => {
+          if (gitPrReqIdRef.current === prReqId) setGitPrStatus(res);
+        })
+        .catch(() => {
+          if (gitPrReqIdRef.current === prReqId) setGitPrStatus(null);
+        })
+        .finally(() => {
+          if (gitPrReqIdRef.current === prReqId) setGitPrLoading(false);
+        });
+    } else {
+      setGitPrStatus(null);
+      setGitPrLoading(false);
+    }
   }, []);
 
   const refreshContextBreakdown = useCallback(
@@ -1104,18 +1139,19 @@ export default function App() {
     []
   );
 
-  // Git + connectors: refresh on project switch and when a turn ends (running -> not running), not on
+  // Git + connectors: refresh on project/worktree switch and when a turn ends (running -> not running), not on
   // every status flip. Each refresh spawns git processes; the Inspector's refresh button covers the rest.
-  const gitRefreshStateRef = useRef<{ path?: string; status?: string; init: boolean }>({ init: false });
+  const activeGitCwd = activeSession?.cwd || activeSession?.worktree?.path || activeProject?.path;
+  const gitRefreshStateRef = useRef<{ path?: string; gitCwd?: string; status?: string; init: boolean }>({ init: false });
   useEffect(() => {
     const prev = gitRefreshStateRef.current;
-    const path = activeProject?.path;
+    const projPath = activeProject?.path;
     const status = activeSession?.status;
     const turnEnded = prev.status === 'running' && status !== 'running';
-    const shouldRefresh = !prev.init || prev.path !== path || turnEnded;
-    gitRefreshStateRef.current = { path, status, init: true };
-    if (shouldRefresh) void refreshGitAndConnectors(path);
-  }, [activeProject?.path, activeSession?.status, refreshGitAndConnectors]);
+    const shouldRefresh = !prev.init || prev.path !== projPath || prev.gitCwd !== activeGitCwd || turnEnded;
+    gitRefreshStateRef.current = { path: projPath, gitCwd: activeGitCwd, status, init: true };
+    if (shouldRefresh) void refreshGitAndConnectors(projPath, activeGitCwd);
+  }, [activeProject?.path, activeGitCwd, activeSession?.status, refreshGitAndConnectors]);
 
   useEffect(() => {
     if (!commandPaletteOpen || !activeProject?.path) {
@@ -2003,6 +2039,10 @@ export default function App() {
     setSessions((s) => s.filter((x) => x.projectId !== id));
   });
   const openRenameProject = useStableHandler((project: Project) => setRenameProjectId(project.id));
+  const handleSetProjectWorkflowMode = useStableHandler(async (projectId: string, mode: ProjectGitWorkflowMode) => {
+    const updated = await window.commandDeck.setProjectWorkflowMode(projectId, mode);
+    if (updated) applyRenamedProject(updated);
+  });
   const sidebarToggleProject = useStableHandler(async (id: string, collapsed: boolean) => {
     await window.commandDeck.toggleProjectCollapsed(id, collapsed);
     setProjects((prev) => prev.map((p) => (p.id === id ? { ...p, collapsed } : p)));
@@ -2308,7 +2348,13 @@ export default function App() {
     () =>
       projects
         .filter((p) => p.path && p.id !== '__no_folder__')
-        .map((p) => ({ environmentId: LOCAL_ENVIRONMENT_ID, id: p.id, title: getProjectDisplayName(p), workspaceRoot: p.path })),
+        .map((p) => ({
+          environmentId: LOCAL_ENVIRONMENT_ID,
+          id: p.id,
+          title: getProjectDisplayName(p),
+          workspaceRoot: p.path,
+          ...(p.gitWorkflowMode ? { gitWorkflowMode: p.gitWorkflowMode } : {}),
+        })),
     [projects]
   );
   // Only rebuilt while Home is on screen, and kept identical when nothing the dashboard reads changed
@@ -2539,6 +2585,15 @@ export default function App() {
         setExternalPromptInsert({ text: input.prompt, nonce: Date.now() });
         return { sessionId: res.sessionId };
       },
+      setProjectWorkflowMode: handleSetProjectWorkflowMode,
+      openTaskGitAction: (input) => {
+        setGitActionTarget({
+          mode: input.mode,
+          projectId: input.projectId,
+          taskId: input.taskId,
+          taskTitle: input.taskTitle,
+        });
+      },
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
@@ -2590,8 +2645,21 @@ export default function App() {
   const activeProjectPath = activeProject?.path;
   const activeSessionIdForInspector = activeSession?.id || null;
   const inspectorRefreshGit = useCallback(
-    () => void refreshGitAndConnectors(activeProjectPath),
-    [refreshGitAndConnectors, activeProjectPath]
+    () => void refreshGitAndConnectors(activeProjectPath, activeGitCwd),
+    [refreshGitAndConnectors, activeProjectPath, activeGitCwd]
+  );
+  const inspectorOpenGitAction = useCallback(
+    (mode: GitActionMode) => {
+      if (!activeGitCwd) return;
+      setGitActionTarget({
+        mode,
+        cwd: activeGitCwd,
+        projectId: activeProject?.id,
+        taskId: activeSession?.roadmapTask?.id,
+        taskTitle: activeSession?.title,
+      });
+    },
+    [activeGitCwd, activeProject?.id, activeSession?.roadmapTask?.id, activeSession?.title]
   );
   const inspectorRefreshContext = useCallback(
     () => void refreshContextBreakdown(activeSessionIdForInspector, activeProjectPath, true),
@@ -2634,18 +2702,18 @@ export default function App() {
   const toggleWhiplashClip = useStableHandler(
     () => void handleUpdateSettings({ showWhiplashClip: settings.showWhiplashClip === false })
   );
-  // Changes only with the project or a git refresh (end of a turn), so an open diff isn't
+  // Changes only with the project/worktree or a git refresh (end of a turn), so an open diff isn't
   // re-fetched on every streamed update
   const inspectorGetDiff = useCallback(
-    (f?: string) => (activeProjectPath ? window.commandDeck.getGitDiff(activeProjectPath, f) : Promise.resolve('')),
-    [activeProjectPath, gitInfo]
+    (f?: string) => (activeGitCwd ? window.commandDeck.getGitDiff(activeGitCwd, f) : Promise.resolve('')),
+    [activeGitCwd, gitInfo]
   );
   const inspectorCommit = useCallback(
     (msg: string) =>
-      activeProjectPath
-        ? window.commandDeck.gitCommit(activeProjectPath, msg)
+      activeGitCwd
+        ? window.commandDeck.gitCommit(activeGitCwd, msg)
         : Promise.resolve({ ok: false, output: 'No project selected' }),
-    [activeProjectPath]
+    [activeGitCwd]
   );
 
   const handleRunHandoff = async () => {
@@ -2734,6 +2802,7 @@ export default function App() {
         onUpdateProjectGroups={sidebarUpdateGroups}
         onRemoveProject={sidebarRemoveProject}
         onRenameProject={openRenameProject}
+        onSetProjectWorkflowMode={handleSetProjectWorkflowMode}
         onToggleProject={sidebarToggleProject}
         onReorderProjects={sidebarReorderProjects}
         onOpenNewSessionScreen={sidebarNewSessionScreen}
@@ -3207,9 +3276,12 @@ export default function App() {
                   activeTab={inspectorTab}
                   onTabChange={setInspectorTab}
                   onRenameProject={openRenameProject}
+                  onSetProjectWorkflowMode={handleSetProjectWorkflowMode}
                   project={activeProject}
                   session={activeSession}
                   gitInfo={gitInfo}
+                  prStatus={gitPrStatus}
+                  prLoading={gitPrLoading}
                   connectors={connectors}
                   ledger={ledger}
                   usageSummary={usageSummary}
@@ -3218,6 +3290,7 @@ export default function App() {
                   settings={settings}
                   requestedDiffFile={requestedDiffFile}
                   onRefreshGit={inspectorRefreshGit}
+                  onOpenGitAction={inspectorOpenGitAction}
                   onRefreshContext={inspectorRefreshContext}
                   onRefreshUsage={inspectorRefreshUsage}
                   onUpdateSettings={stableUpdateSettings}
@@ -3518,6 +3591,17 @@ export default function App() {
             setProjects((prev) => (prev.some((p) => p.id === proj.id) ? prev : [proj, ...prev]));
             openNewChatDraft(proj.id);
             if (warning) window.alert(warning);
+          }}
+        />
+      )}
+
+      {/* Git Push / Create Pull Request Owner Confirmation Modal */}
+      {gitActionTarget && (
+        <GitActionConfirmModal
+          target={gitActionTarget}
+          onClose={() => setGitActionTarget(null)}
+          onCompleted={() => {
+            void refreshGitAndConnectors(activeProjectPath, activeGitCwd);
           }}
         />
       )}

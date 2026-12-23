@@ -61,7 +61,7 @@ function looksLikeRelativeFolder(raw: string): boolean {
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s) || s.startsWith('#') || s.startsWith('//')) return false;
   const last = s.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
   if (!last || last === '.' || last === '..') return false;
-  return !/\.[A-Za-z0-9]{1,8}$/.test(last);
+  return /[\\/]$/.test(s) || !/\.[A-Za-z0-9]{1,8}$/.test(last);
 }
 
 function toLocalImgSrc(raw: string): string {
@@ -172,7 +172,7 @@ function collectLinkedImagePaths(html: string): string[] {
 const MAX_GRID_FOLDERS = 4;
 
 /** Folders a message links to: relative folder links, and absolute local links without an extension. */
-function collectLinkedFolders(html: string): string[] {
+export function collectLinkedFolders(html: string): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   const re = /<a\b[^>]*\bclass="(?:md-dir-link|md-file-link)"[^>]*>/g;
@@ -181,7 +181,7 @@ function collectLinkedFolders(html: string): string[] {
     const attr = /\bdata-(?:dir|file)-path="([^"]+)"/.exec(m[0]);
     const p = unescapeAttr(attr?.[1] || '').trim();
     const last = p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
-    if (!p || /\.[A-Za-z0-9]{1,8}$/.test(last) || /:\d+$/.test(p)) continue;
+    if (!p || (!/[\\/]$/.test(p) && !m[0].includes('md-dir-link') && /\.[A-Za-z0-9]{1,8}$/.test(last)) || /:\d+$/.test(p)) continue;
     const key = p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -203,7 +203,7 @@ export function collectFolderMentions(content: string, linked: string[] = []): s
     if (/^https?:/i.test(s) || /\s{2,}|[*|;&<>"]/.test(s)) continue;
     if (!/^[a-zA-Z]:[\\/]/.test(s) && !looksLikeRelativeFolder(s)) continue;
     const last = s.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
-    if (!last || /\.[A-Za-z0-9]{1,8}$/.test(last)) continue;
+    if (!last) continue;
     const key = s.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -756,9 +756,12 @@ const MarkdownViewInner: React.FC<Props> = ({ content, onOpenFilePath, breaks = 
         }
       }
 
-      if (target.closest('a.md-dir-link')) {
+      const dirEl = target.closest<HTMLElement>('a.md-dir-link');
+      if (dirEl) {
         e.preventDefault();
         e.stopPropagation();
+        const dir = dirEl.getAttribute('data-dir-path');
+        if (dir && onOpenFilePath) onOpenFilePath(resolveImagePath(dir, baseDir) || dir);
         return;
       }
 
@@ -778,7 +781,7 @@ const MarkdownViewInner: React.FC<Props> = ({ content, onOpenFilePath, breaks = 
         void resolveLink(fp).then((abs) => onOpenFilePath(abs ? `${abs}${suffix}` : fp));
       }
     },
-    [onOpenFilePath, resolveLink]
+    [onOpenFilePath, resolveLink, baseDir]
   );
 
   // Keyed on whether a zoom handler exists (not its identity): callers often pass fresh closures

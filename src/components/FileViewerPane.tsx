@@ -10,6 +10,7 @@ import {
   Eye,
   FileCode2,
   FileText,
+  Folder,
   Film,
   GitCompare,
   Image as ImageIcon,
@@ -182,6 +183,7 @@ export const FileViewerPane: React.FC<Props> = ({
 
   const displayName = data?.name || filePath.split(/[\\/]/).pop() || filePath;
   const Icon =
+    data?.kind === 'directory' ? Folder :
     data?.kind === 'image'
       ? ImageIcon
       : data?.kind === 'video'
@@ -281,7 +283,7 @@ export const FileViewerPane: React.FC<Props> = ({
             </button>
           )}
 
-          {data?.ok && onAttachFile && (
+          {data?.ok && data.kind !== 'directory' && onAttachFile && (
             <button
               type="button"
               onClick={() => onAttachFile(data.path)}
@@ -372,6 +374,21 @@ export const FileViewerPane: React.FC<Props> = ({
             >
               Open externally
             </button>
+          </div>
+        ) : data.kind === 'directory' ? (
+          <div className="p-4 space-y-2">
+            <div className="text-sm text-slate-300">Folder contents</div>
+            {data.directoryEntries?.length ? data.directoryEntries.map(entry => (
+              <button type="button" key={entry.path} onClick={() => onOpenFilePath(entry.path)}
+                className="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-white/[0.08] text-slate-200"
+                title={entry.path}>
+                {entry.isDirectory ? <Folder className="w-4 h-4 shrink-0" /> :
+                  /\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(entry.name) ? <ImageIcon className="w-4 h-4 shrink-0" /> :
+                    <FileText className="w-4 h-4 shrink-0" />}
+                <span className="truncate">{entry.name}</span>
+              </button>
+            )) : <div className="text-sm text-slate-400">No previewable items.</div>}
+            {data.directoryTruncated && <div className="text-xs text-slate-400">Showing the first 200 items.</div>}
           </div>
         ) : data.kind === 'model3d' && data.modelFormat && data.modelBase64 ? (
           <Suspense

@@ -658,9 +658,9 @@ const LIVE_CLAUDE_IDLE_MS = 10 * 60_000;
  * can't see the app). Kept short and fixed, so it costs a few tokens and stays prompt-cached.
  */
 export const CHUD_DISPLAY_NOTE =
-  'You are running inside Chud Code, a desktop app for Claude Code. How it shows your replies: image file paths you mention (as `code` or links) appear as clickable thumbnails, and a folder path ending in a slash (e.g. `Docs/Shots/`) shows the images in it. ' +
+  'You are running inside Chud Code, a desktop app for Claude Code. How it shows your replies: link to the exact existing image files (including their filenames and extensions), not a folder, whenever showing screenshots or visual evidence. Image file paths in code or links appear as clickable thumbnails. ' +
   'Two images in the same folder with the same name apart from a `_before` / `_after` suffix (e.g. `wing_before.png` and `wing_after.png`) show as one tile that opens a drag-slider before/after comparison. ' +
-  'To give the user a comparison, save the pair that way and mention both files, or their folder.';
+  'To give the user a comparison, save the pair that way and link both exact files separately. Only link a directory when you intentionally want the user to browse its contents.';
 
 /** How long to wait for Claude to name a new session (it usually takes well under a second). */
 const AI_TITLE_TIMEOUT_MS = 15_000;

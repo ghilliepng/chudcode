@@ -794,6 +794,34 @@ export const SettingsModal: React.FC<Props> = ({
 
                 <div className="flex items-center justify-between gap-4 pt-2 border-t border-white/[0.06]">
                   <div className="space-y-0.5 min-w-0">
+                    <div className="font-medium text-white text-[12.5px]">Thread details · Show Git actions</div>
+                    <p className="text-[11.5px] text-slate-400">
+                      Show the compact branch, clean/dirty, commit, push, and Pull Request actions row on the floating Environment card. You can also toggle it from the card&apos;s right-click menu.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-label="Show Git actions"
+                    aria-checked={settings.showGitActions !== false}
+                    onClick={() =>
+                      void onUpdateSettings({ showGitActions: settings.showGitActions === false })
+                    }
+                    style={settings.showGitActions !== false ? { backgroundColor: 'var(--accent)' } : undefined}
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                      settings.showGitActions !== false ? '' : 'bg-white/[0.14]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                        settings.showGitActions !== false ? 'translate-x-5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 pt-2 border-t border-white/[0.06]">
+                  <div className="space-y-0.5 min-w-0">
                     <div className="font-medium text-white text-[12.5px]">Auto-settle inactive threads</div>
                     <p className="text-[11.5px] text-slate-400">
                       Automatically move idle, unpinned threads to the Settled shelf after this many days of inactivity.
@@ -1195,7 +1223,7 @@ export const SettingsModal: React.FC<Props> = ({
                       {rpcStatus?.preview.details || 'Working on my-project'}
                     </div>
                     <div className="text-[12px] text-slate-400 truncate">
-                      {rpcStatus?.preview.state || 'Gemini 4 Neon · 129K tok'}
+                      {rpcStatus?.preview.state || 'Gemini 4 Neon High · 129K tok'}
                     </div>
                     <div className="text-[11px] font-mono text-emerald-400/90">00:42 elapsed</div>
                   </div>
@@ -1301,7 +1329,7 @@ export const SettingsModal: React.FC<Props> = ({
                       'Uses your custom Chud Code project name (shows "Private project" if not renamed)',
                     ],
                     ['showLiveActivity', 'Show live tool activity', 'e.g. Running commands, Writing code, Searching codebase'],
-                    ['showModel', 'Show active model & provider', 'e.g. Claude Opus, Gemini 4 Neon, Qwen (Local)'],
+                    ['showModel', 'Show active model & effort', 'e.g. Claude Opus 5.6 Max, Gemini 4 Neon XHigh, GPT-6.3-Astra High'],
                     ['showTokens', 'Show session token count', 'e.g. 129K tok alongside the model'],
                   ] as const
                 ).map(([key, label, desc]) => (

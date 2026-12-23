@@ -5,6 +5,7 @@
  */
 import React, { createContext, useContext } from 'react';
 import type { ProviderId, Session, UsageAnalyticsResponse } from '../../../shared/types';
+import type { GitActionMode, ProjectGitWorkflowMode } from '../../../shared/gitActions';
 import type { ResolvedVoiceSettings } from '../../../shared/voice';
 import type { RoadmapActivity } from '../../../shared/roadmapSession';
 import type { RoadmapStartNowRequest, RoadmapStartNowResult } from '../../../shared/roadmapIpc';
@@ -15,6 +16,7 @@ export interface EnvironmentProject {
   readonly id: string;
   readonly title: string;
   readonly workspaceRoot: string;
+  readonly gitWorkflowMode?: ProjectGitWorkflowMode;
   readonly archivedAt?: null;
 }
 
@@ -82,6 +84,15 @@ export interface RoadmapHostValue {
   readonly kickOffDraft: (
     input: CreateRoadmapSessionInput & { readonly taskId: string; readonly prompt: string }
   ) => Promise<{ sessionId: string } | null>;
+  /** Switch a project between 'solo' (local merge) and 'collaborative-pr' (GitHub PR) mode. */
+  readonly setProjectWorkflowMode: (projectId: string, mode: ProjectGitWorkflowMode) => Promise<void>;
+  /** Open the owner-confirmation modal for pushing or creating a PR for a roadmap task's worktree. */
+  readonly openTaskGitAction: (input: {
+    readonly projectId: string;
+    readonly taskId: string;
+    readonly taskTitle: string;
+    readonly mode: GitActionMode;
+  }) => void;
 }
 
 const RoadmapHostContext = createContext<RoadmapHostValue | null>(null);

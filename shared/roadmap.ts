@@ -61,6 +61,7 @@ export const phases = [
   "verifying",
   "changes requested",
   "ready to merge",
+  "awaiting remote review",
   "integrated",
   "done",
   "deferred",
@@ -86,12 +87,23 @@ export interface DesignDecision {
   answer?: string;
   answeredAt?: string;
 }
+export interface RoadmapPullRequest {
+  url: string;
+  commit: string;
+  baseBranch: string;
+  headBranch?: string;
+  number?: number;
+  title?: string;
+  state?: "draft" | "open" | "changes_requested" | "approved" | "merged" | "closed";
+  headOid?: string;
+  checkedAt?: string;
+}
 export interface Workflow {
   prompt?: string;
   source?: "playtest" | "discussion" | "pm" | "manual";
   decisions?: DesignDecision[];
   startApproval?: { token: string; expiresAt: string; pullRequest?: boolean };
-  pullRequest?: { url: string; commit: string; baseBranch: string };
+  pullRequest?: RoadmapPullRequest;
   phase?: Phase;
   reviewThreadId?: string;
   reviewBase?: string;

@@ -6,6 +6,7 @@ import { performance } from 'node:perf_hooks';
 import { detach } from '../shared/detach';
 import { effortFor, ultracodeFor } from '../shared/effort';
 import { normalizeProjectDisplayName, projectFolderBasename } from '../shared/projectName';
+import { normalizeWorkflowMode, type ProjectGitWorkflowMode } from '../shared/gitActions';
 import { cleanSessionTitle } from '../shared/sessionTitle';
 import {
   computeDescendantRunSummary,
@@ -1228,6 +1229,17 @@ export class LocalStore {
     if (!clean) return null;
     proj.displayName = clean;
     proj.name = clean;
+    this.scheduleSave();
+    return { ...proj };
+  }
+
+  /** Sets a project's delivery workflow mode ('solo' or 'collaborative-pr'). */
+  setProjectWorkflowMode(projectId: string, mode: ProjectGitWorkflowMode): Project | null {
+    const proj = this.state.projects.find((p) => p.id === projectId);
+    if (!proj) return null;
+    const normalized = normalizeWorkflowMode(mode);
+    if (normalized === 'solo') delete proj.gitWorkflowMode;
+    else proj.gitWorkflowMode = normalized;
     this.scheduleSave();
     return { ...proj };
   }

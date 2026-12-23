@@ -239,6 +239,12 @@ function MapTaskNode({
         cls: "border-success/35 bg-success/15 text-success",
       };
     }
+    if (phase === "awaiting remote review") {
+      return {
+        label: gt`Awaiting review`,
+        cls: "border-info/35 bg-info/15 text-info",
+      };
+    }
     if (phase === "blocked" || phase === "changes requested") {
       return {
         label: phase === "blocked" ? gt`Blocked` : gt`Changes req`,

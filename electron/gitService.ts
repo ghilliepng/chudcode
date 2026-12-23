@@ -15,6 +15,7 @@ import type {
   TurnDiffSummary,
   TurnFileDiff,
 } from '../shared/types';
+import { isProtectedBranch, sanitizeGitOutput, sanitizeRemoteUrl } from '../shared/gitActions';
 
 import { lowerChildPriority } from './lowPriority';
 
@@ -183,12 +184,14 @@ export const MAX_GIT_CHANGED_FILES = 1000;
 export function parseStatusV2(out: string): {
   branch: string;
   oid: string;
+  upstream?: string;
   ahead?: number;
   behind?: number;
   changedFiles: GitChangedFile[];
 } {
   let branch = '';
   let oid = '';
+  let upstream: string | undefined;
   let ahead: number | undefined;
   let behind: number | undefined;
   const changedFiles: GitChangedFile[] = [];
@@ -200,6 +203,7 @@ export function parseStatusV2(out: string): {
     if (kind === '#') {
       if (entry.startsWith('# branch.head ')) branch = entry.slice(14).trim();
       else if (entry.startsWith('# branch.oid ')) oid = entry.slice(13).trim();
+      else if (entry.startsWith('# branch.upstream ')) upstream = entry.slice(18).trim() || undefined;
       else if (entry.startsWith('# branch.ab ')) {
         const m = /\+(\d+)\s+-(\d+)/.exec(entry.slice(12));
         if (m) {
@@ -242,7 +246,7 @@ export function parseStatusV2(out: string): {
       staged: indexStatus !== ' ' && indexStatus !== '?',
     });
   }
-  return { branch, oid, ahead, behind, changedFiles };
+  return { branch, oid, upstream, ahead, behind, changedFiles };
 }
 
 export function parseWorktreeList(wtOut: string, projectPath: string): GitWorktreeInfo[] {
@@ -271,20 +275,40 @@ export function parseWorktreeList(wtOut: string, projectPath: string): GitWorktr
   return worktrees;
 }
 
+async function detectLocalDefaultBranch(cwd: string): Promise<string | undefined> {
+  const originHead = await runGit(cwd, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).catch(() => '');
+  if (originHead.trim()) return originHead.trim().replace(/^origin\//, '');
+  for (const candidate of ['main', 'master']) {
+    const existsRemote = await runGit(cwd, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${candidate}^{commit}`])
+      .then(() => true)
+      .catch(() => false);
+    if (existsRemote) return candidate;
+  }
+  for (const candidate of ['main', 'master']) {
+    const existsLocal = await runGit(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${candidate}^{commit}`])
+      .then(() => true)
+      .catch(() => false);
+    if (existsLocal) return candidate;
+  }
+  return undefined;
+}
+
 /**
- * Three git children (status, log, worktree list) instead of seven: `status --porcelain=v2 --branch`
- * gives the branch and the changed files, the first log line gives the short head, and "is a repo" is
- * just "status succeeded".
+ * Inspects local repository / worktree state with zero network calls.
  */
 export async function getGitInfo(projectPath: string): Promise<GitInfo> {
   try {
-    const [statusOut, logOut, wtOut] = await Promise.all([
+    const [statusOut, logOut, wtOut, originUrlOut, gitDirOut, commonDirOut, defaultBranch] = await Promise.all([
       runGit(projectPath, ['status', '--porcelain=v2', '--branch', '-z']),
       runGit(projectPath, ['log', '-n', '8', '--no-show-signature', '--pretty=format:%h\t%s\t%cr']).catch(() => ''),
       runGit(projectPath, ['worktree', 'list', '--porcelain']).catch(() => ''),
+      runGit(projectPath, ['remote', 'get-url', 'origin']).catch(() => ''),
+      runGit(projectPath, ['rev-parse', '--path-format=absolute', '--git-dir']).catch(() => ''),
+      runGit(projectPath, ['rev-parse', '--path-format=absolute', '--git-common-dir']).catch(() => ''),
+      detectLocalDefaultBranch(projectPath),
     ]);
 
-    const { branch, ahead, behind, changedFiles } = parseStatusV2(statusOut);
+    const { branch, oid, upstream, ahead, behind, changedFiles } = parseStatusV2(statusOut);
 
     const recentCommits: GitCommitInfo[] = logOut
       .split(/\r?\n/)
@@ -294,11 +318,41 @@ export async function getGitInfo(projectPath: string): Promise<GitInfo> {
         return { hash: hash || '', subject: subject || '', relativeTime: relativeTime || '' };
       });
 
+    const resolvedBranch = !branch || branch === '(detached)' ? 'HEAD' : branch;
+    const remoteUrl = sanitizeRemoteUrl(originUrlOut);
+    const hasRemote = Boolean(remoteUrl);
+    const normGitDir = gitDirOut.trim().replace(/\\/g, '/').toLowerCase();
+    const normCommonDir = commonDirOut.trim().replace(/\\/g, '/').toLowerCase();
+    const isWorktree = Boolean(normGitDir && normCommonDir && normGitDir !== normCommonDir);
+    const worktreeName = isWorktree ? path.basename(path.resolve(projectPath)) : undefined;
+
+    let commitsAheadOfBase: number | undefined;
+    if (defaultBranch && resolvedBranch !== 'HEAD' && resolvedBranch !== defaultBranch) {
+      const baseRef = hasRemote
+        ? await runGit(projectPath, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${defaultBranch}^{commit}`])
+            .then(() => `refs/remotes/origin/${defaultBranch}`)
+            .catch(() => `refs/heads/${defaultBranch}`)
+        : `refs/heads/${defaultBranch}`;
+      const countOut = await runGit(projectPath, ['rev-list', '--count', `${baseRef}..HEAD`]).catch(() => '');
+      const parsedCount = Number.parseInt(countOut.trim(), 10);
+      if (Number.isFinite(parsedCount)) commitsAheadOfBase = parsedCount;
+    }
+
     return {
       isRepo: true,
       // A detached HEAD is reported as 'HEAD' (what `rev-parse --abbrev-ref` used to say).
-      branch: !branch || branch === '(detached)' ? 'HEAD' : branch,
-      headShort: recentCommits[0]?.hash || '',
+      branch: resolvedBranch,
+      headShort: recentCommits[0]?.hash || (oid && oid !== '(initial)' ? oid.slice(0, 7) : ''),
+      ...(oid && oid !== '(initial)' ? { headFull: oid } : {}),
+      cwd: path.resolve(projectPath),
+      isWorktree,
+      ...(worktreeName ? { worktreeName } : {}),
+      ...(upstream ? { upstream } : {}),
+      ...(hasRemote ? { remoteName: 'origin', remoteUrl } : {}),
+      ...(defaultBranch ? { defaultBranch } : {}),
+      isProtectedBranch: isProtectedBranch(resolvedBranch, defaultBranch),
+      hasRemote,
+      ...(commitsAheadOfBase !== undefined ? { commitsAheadOfBase } : {}),
       ahead,
       behind,
       worktrees: parseWorktreeList(wtOut, projectPath),
@@ -370,15 +424,32 @@ export async function getGitDiff(projectPath: string, filePath?: string): Promis
   }
 }
 
+async function runGitWrite(cwd: string, args: string[], timeoutMs = 60_000): Promise<string> {
+  // Preserve repository hooks (never pass --no-verify or override core.hooksPath).
+  const { stdout } = await execFileAsync('git', [...SAFE_GIT_PREFIX, ...args], {
+    cwd,
+    windowsHide: true,
+    timeout: timeoutMs,
+    maxBuffer: 4 * 1024 * 1024,
+    env: {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: '0',
+    },
+  });
+  return stdout;
+}
+
 export async function gitCommit(projectPath: string, message: string): Promise<{ ok: boolean; output: string }> {
   const clean = message.trim();
   if (!clean) return { ok: false, output: 'Commit message cannot be empty.' };
   try {
-    await runGit(projectPath, ['add', '-A']);
-    const out = await runGit(projectPath, ['commit', '-m', clean]);
-    return { ok: true, output: out.trim() };
+    await runGitWrite(projectPath, ['add', '-A']);
+    const out = await runGitWrite(projectPath, ['commit', '-m', clean]);
+    return { ok: true, output: sanitizeGitOutput(out) };
   } catch (err) {
-    return { ok: false, output: err instanceof Error ? err.message : String(err) };
+    const e = err as { stderr?: string; stdout?: string; message?: string };
+    const detail = sanitizeGitOutput([e.stderr, e.stdout, e.message].filter(Boolean).join('\n'));
+    return { ok: false, output: detail || 'Git commit failed.' };
   }
 }
 

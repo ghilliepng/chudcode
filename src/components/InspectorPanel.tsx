@@ -4,22 +4,35 @@ import {
   ArrowDown,
   ArrowUp,
   BarChart3,
+  Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   Clock,
+  ExternalLink,
   FileCode2,
   FolderOpen,
   FolderTree,
   GitBranch,
   GitCommit,
+  GitPullRequest,
   Monitor,
   Pencil,
   Plug,
   RefreshCw,
+  Shield,
   SlidersHorizontal,
   Smartphone,
+  Upload,
 } from 'lucide-react';
+import {
+  formatPrStateLabel,
+  resolveGitActionControls,
+  type GitActionMode,
+  type GitPrLookupResult,
+  type ProjectGitWorkflowMode,
+  type PullRequestDisplayState,
+} from '../../shared/gitActions';
 import type {
   AppSettings,
   ConnectorInfo,
@@ -52,6 +65,8 @@ export interface InspectorPanelProps {
   project: Project | null;
   session: Session | null;
   gitInfo: GitInfo | null;
+  prStatus?: GitPrLookupResult | null;
+  prLoading?: boolean;
   connectors: ConnectorInfo[];
   ledger: UsageLedgerEntry[];
   usageSummary: UsageAnalyticsResponse | null;
@@ -59,6 +74,8 @@ export interface InspectorPanelProps {
   contextLoading: boolean;
   settings: AppSettings;
   onRefreshGit: () => void;
+  onOpenGitAction?: (mode: GitActionMode) => void;
+  onSetProjectWorkflowMode?: (projectId: string, mode: ProjectGitWorkflowMode) => void;
   onRefreshContext: () => void;
   onRefreshUsage?: () => void;
   onCompactSession: () => Promise<void>;
@@ -130,6 +147,32 @@ function formatCtxTokens(n: number): string {
   return String(Math.round(n));
 }
 
+function prBadgeClasses(state: PullRequestDisplayState): string {
+  switch (state) {
+    case 'draft':
+      return 'bg-brand-500/12 border-brand-400/30 border-dashed text-brand-200/85 hover:bg-brand-500/22 hover:border-brand-300/45';
+    case 'open':
+      return 'bg-brand-500/18 border-brand-400/42 text-brand-200 hover:bg-brand-500/28 hover:border-brand-300/55';
+    case 'changes_requested':
+      return 'bg-amber-500/18 border-amber-400/40 text-amber-200 hover:bg-amber-500/28';
+    case 'approved':
+      return 'bg-emerald-500/18 border-emerald-400/40 text-emerald-200 hover:bg-emerald-500/28';
+    case 'merged':
+      return 'bg-purple-500/20 border-purple-400/40 text-purple-200 hover:bg-purple-500/30';
+    case 'closed':
+      return 'bg-rose-500/18 border-rose-400/35 text-rose-200 hover:bg-rose-500/28';
+  }
+}
+
+function shortPrState(state: PullRequestDisplayState): string {
+  switch (state) {
+    case 'changes_requested':
+      return 'Changes';
+    default:
+      return formatPrStateLabel(state);
+  }
+}
+
 type ExpandedDrawer = null | 'environment' | 'git';
 
 const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
@@ -138,6 +181,8 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
   project,
   session,
   gitInfo,
+  prStatus,
+  prLoading = false,
   connectors,
   ledger,
   usageSummary,
@@ -145,6 +190,8 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
   contextLoading,
   settings,
   onRefreshGit,
+  onOpenGitAction,
+  onSetProjectWorkflowMode,
   onRefreshContext,
   onRefreshUsage,
   onCompactSession,
@@ -202,11 +249,39 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
   const [diffText, setDiffText] = useState<string>('');
   const [commitMsg, setCommitMsg] = useState('');
   const [commitStatus, setCommitStatus] = useState<string | null>(null);
+  const [cardContextMenu, setCardContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const cardContextMenuRef = useRef<HTMLDivElement | null>(null);
+  const commitInputRef = useRef<HTMLInputElement | null>(null);
   const [expandedCtxGroups, setExpandedCtxGroups] = useState<Record<string, boolean>>({});
   const [contextBreakdownOpen, setContextBreakdownOpen] = useState(false);
   const [compacting, setCompacting] = useState(false);
   const [autoCompactEditorOpen, setAutoCompactEditorOpen] = useState(false);
   const [draftAutoCompactPct, setDraftAutoCompactPct] = useState<number | null | undefined>(undefined);
+
+  useEffect(() => {
+    if (!cardContextMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (cardContextMenuRef.current && !cardContextMenuRef.current.contains(e.target as Node)) {
+        setCardContextMenu(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCardContextMenu(null);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [cardContextMenu]);
+
+  const showGitActions = settings.showGitActions !== false;
+  const isCollaborativePr = project?.gitWorkflowMode === 'collaborative-pr';
+  const workflowMode: ProjectGitWorkflowMode = isCollaborativePr ? 'collaborative-pr' : 'solo';
+  const activePr = prStatus?.pr ?? null;
+  const gitControls = resolveGitActionControls({ workflowMode, gitInfo, activePr });
+  const pushPolicy = gitControls.pushPolicy;
 
   const toggleCollapsed = () => {
     manualCollapseOverrideRef.current = true;
@@ -546,6 +621,17 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
   return (
     <aside
       aria-label="Workspace status"
+      onContextMenu={(e) => {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+        e.preventDefault();
+        const menuW = 204;
+        const menuH = 92;
+        setCardContextMenu({
+          x: Math.min(e.clientX, window.innerWidth - menuW - 8),
+          y: Math.min(e.clientY, window.innerHeight - menuH - 8),
+        });
+      }}
       className={`floating-theme-card absolute top-3 right-4 z-30 flex flex-col rounded-[16px] border overflow-hidden select-none max-w-[calc(100%-24px)] max-h-[calc(100%-24px)] ${
         isWideExpanded ? 'w-[clamp(296px,17.5vw,396px)]' : 'w-[clamp(242px,15vw,362px)]'
       }`}
@@ -701,6 +787,63 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
               </div>
             )}
 
+            {project && onSetProjectWorkflowMode && (
+              <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/[0.06] text-slate-300">
+                <span className="flex items-center gap-1.5 truncate" title="Choose solo local merges or collaborative GitHub Pull Requests for this project">
+                  <GitPullRequest className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span className="truncate">Delivery</span>
+                </span>
+                <div className="flex shrink-0 rounded-md bg-white/[0.05] p-0.5 border border-white/[0.08] text-[10.5px]">
+                  <button
+                    type="button"
+                    onClick={() => onSetProjectWorkflowMode(project.id, 'solo')}
+                    style={!isCollaborativePr ? { backgroundColor: 'var(--accent)' } : undefined}
+                    className={`px-1.5 py-0.5 rounded font-medium transition-colors ${
+                      !isCollaborativePr ? 'text-primary-foreground' : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    Solo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSetProjectWorkflowMode(project.id, 'collaborative-pr')}
+                    style={isCollaborativePr ? { backgroundColor: 'var(--accent)' } : undefined}
+                    className={`px-1.5 py-0.5 rounded font-medium transition-colors ${
+                      isCollaborativePr ? 'text-primary-foreground' : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    PR review
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {onUpdateSettings && (
+              <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/[0.06] text-slate-300">
+                <span className="flex items-center gap-1.5 truncate">
+                  <GitCommit className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span className="truncate">Git actions row</span>
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Show Git actions row"
+                  aria-checked={showGitActions}
+                  onClick={() => void onUpdateSettings({ showGitActions: !showGitActions })}
+                  style={showGitActions ? { backgroundColor: 'var(--accent)' } : undefined}
+                  className={`relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full transition-colors ${
+                    showGitActions ? '' : 'bg-white/[0.16]'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                      showGitActions ? 'translate-x-[15px]' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+            )}
+
             {onToggleRemoteControl && (
               <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/[0.06] text-slate-300">
                 <button
@@ -815,45 +958,201 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
           </div>
         )}
 
-        {/* Git State Row */}
-        <div className="pt-2 border-t border-white/[0.08] flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={() => toggleDrawer('git')}
-            className={`flex items-center gap-1.5 min-w-0 rounded-lg px-1.5 py-1 -ml-1.5 transition-colors ${
-              openDrawer === 'git'
-                ? 'bg-white/[0.11] text-white'
-                : 'text-slate-200 hover:bg-white/[0.06] hover:text-white'
-            }`}
-            title={
-              gitInfo?.isRepo
-                ? `Git: ${gitInfo.branch} · ${changedCount} changed file${changedCount === 1 ? '' : 's'} — click to inspect & commit`
-                : 'Git status'
-            }
-          >
-            <GitCommit className="w-4 h-4 text-slate-400 shrink-0" />
-            <span className="font-medium text-[13px] text-strong">Git</span>
-            {gitInfo?.isRepo ? (
-              <span className="flex items-center gap-1 font-mono text-[12px] text-slate-300 tabular-nums">
-                <span className="inline-flex items-center gap-0.5" style={{ color: aheadCount > 0 ? 'var(--accent-secondary)' : undefined }}>
-                  <ArrowUp className="w-3 h-3" />
-                  {aheadCount}
+        {/* Optional Compact Git Actions Row (can be hidden via right-click menu or Settings) */}
+        {showGitActions && (
+          <div className="pt-2 border-t border-white/[0.08] space-y-1.5">
+            <div className="flex items-center justify-between gap-1.5">
+              <button
+                type="button"
+                onClick={() => toggleDrawer('git')}
+                className={`flex items-center gap-1.5 min-w-0 rounded-lg px-1.5 py-1 -ml-1.5 transition-colors ${
+                  openDrawer === 'git'
+                    ? 'bg-white/[0.11] text-white'
+                    : 'text-slate-200 hover:bg-white/[0.06] hover:text-white'
+                }`}
+                title={
+                  gitInfo?.isRepo
+                    ? `Branch: ${gitInfo.branch}${gitInfo.isWorktree ? ` (worktree: ${gitInfo.worktreeName || gitInfo.cwd})` : ''} · ${
+                        changedCount > 0 ? `${changedCount} changed` : 'clean'
+                      }${gitInfo.upstream ? ` · ${gitInfo.upstream}` : ' · no upstream'} — click to inspect`
+                    : 'Git status'
+                }
+              >
+                <GitCommit className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <span className="font-medium text-[12.5px] text-strong truncate">
+                  {gitInfo?.isRepo ? gitInfo.branch : 'Git'}
                 </span>
-                <span className="inline-flex items-center gap-0.5" style={{ color: behindCount > 0 ? 'var(--accent-secondary)' : undefined }}>
-                  <ArrowDown className="w-3 h-3" />
-                  {behindCount}
-                </span>
-                {changedCount > 0 && (
-                  <span className="ml-0.5 px-1 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10.5px] leading-none">
-                    {changedCount}
+                {gitInfo?.isRepo && gitInfo.isWorktree && (
+                  <span
+                    className="px-1 py-0.5 rounded bg-white/[0.08] text-[9.5px] font-mono text-slate-300 leading-none shrink-0"
+                    title={`Linked worktree: ${gitInfo.cwd || ''}`}
+                  >
+                    wt
                   </span>
                 )}
-              </span>
-            ) : (
-              <span className="text-[12px] text-slate-500">—</span>
+                {gitInfo?.isRepo ? (
+                  <span className="flex items-center gap-1 font-mono text-[11px] text-slate-300 tabular-nums shrink-0">
+                    {changedCount > 0 ? (
+                      <span
+                        className="px-1 py-0.5 rounded bg-amber-500/18 text-amber-300 text-[10px] leading-none"
+                        title={`${changedCount} uncommitted file${changedCount === 1 ? '' : 's'}`}
+                      >
+                        {changedCount}
+                      </span>
+                    ) : (
+                      <span
+                        className="w-1.5 h-1.5 rounded-full bg-emerald-400/90"
+                        title="Working tree clean"
+                      />
+                    )}
+                    {gitInfo.upstream ? (
+                      <>
+                        <span
+                          className="inline-flex items-center"
+                          style={{ color: aheadCount > 0 ? 'var(--accent-secondary)' : undefined }}
+                          title={`${aheadCount} ahead of ${gitInfo.upstream}`}
+                        >
+                          <ArrowUp className="w-2.5 h-2.5" />
+                          {aheadCount}
+                        </span>
+                        {behindCount > 0 && (
+                          <span
+                            className="inline-flex items-center text-amber-300"
+                            title={`${behindCount} behind ${gitInfo.upstream}`}
+                          >
+                            <ArrowDown className="w-2.5 h-2.5" />
+                            {behindCount}
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="text-[10px] text-slate-400" title="No upstream branch tracked yet">
+                        local
+                      </span>
+                    )}
+                  </span>
+                ) : (
+                  <span className="text-[12px] text-slate-500">—</span>
+                )}
+              </button>
+
+              {gitInfo?.isRepo && (
+                <button
+                  type="button"
+                  onClick={onRefreshGit}
+                  className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-white transition-colors shrink-0"
+                  title="Refresh Git & PR status"
+                  aria-label="Refresh Git and PR status"
+                >
+                  <RefreshCw className={`w-3 h-3 ${prLoading ? 'animate-spin text-slate-300' : ''}`} />
+                </button>
+              )}
+            </div>
+
+            {gitInfo?.isRepo && (
+              <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                {gitControls.showCommit && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenDrawer('git');
+                      onTabChange('git');
+                      window.setTimeout(() => commitInputRef.current?.focus(), 40);
+                    }}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-slate-200 hover:text-white transition-colors"
+                    title="Review changes and commit locally (does not push)"
+                  >
+                    <GitCommit className="w-3 h-3 text-amber-300 shrink-0" />
+                    <span>Commit</span>
+                  </button>
+                )}
+
+                {gitControls.showPush && onOpenGitAction && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenGitAction('push')}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-slate-200 hover:text-white transition-colors"
+                    title={
+                      pushPolicy?.isDefaultBranchPush
+                        ? `Review and push ${gitInfo.branch} to ${gitInfo.remoteName || 'origin'} (Solo mode; requires confirmation)`
+                        : `Review and push ${gitInfo.branch} to ${gitInfo.remoteName || 'origin'}`
+                    }
+                  >
+                    <Upload className="w-3 h-3 shrink-0" style={{ color: 'var(--accent)' }} />
+                    <span>Push</span>
+                  </button>
+                )}
+
+                {gitControls.showProtectedBadge && (
+                  <span
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-500/12 border border-amber-400/25 text-amber-200/90 text-[10.5px]"
+                    title={
+                      pushPolicy?.reason ||
+                      `Protected branch (${gitInfo.branch}). Direct pushes are blocked to protect production.`
+                    }
+                  >
+                    <Shield className="w-3 h-3 shrink-0 text-amber-400" />
+                    <span>Protected</span>
+                  </span>
+                )}
+
+                {gitControls.showPrBadge && activePr && (
+                  <button
+                    type="button"
+                    onClick={() => void window.commandDeck.openExternalUrl(activePr.url)}
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border transition-colors max-w-full ${prBadgeClasses(
+                      activePr.displayState
+                    )}`}
+                    title={`PR #${activePr.number} (${formatPrStateLabel(activePr.displayState)}): ${activePr.title} — ${activePr.headRefName} → ${activePr.baseRefName}`}
+                  >
+                    <GitPullRequest className="w-3 h-3 shrink-0" />
+                    <span className="font-mono">#{activePr.number}</span>
+                    <span className="truncate">{shortPrState(activePr.displayState)}</span>
+                    <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-75" />
+                  </button>
+                )}
+
+                {gitControls.showUpdatePr && activePr && onOpenGitAction && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenGitAction('update-pr')}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-white/[0.07] hover:bg-white/[0.14] border border-white/[0.12] text-slate-100 hover:text-white transition-colors"
+                    title={`Review and push new local commits to open PR #${activePr.number} (${activePr.headRefName} → ${activePr.baseRefName})`}
+                  >
+                    <Upload className="w-3 h-3 shrink-0" style={{ color: 'var(--accent)' }} />
+                    <span>Update PR</span>
+                  </button>
+                )}
+
+                {gitControls.showCreatePr && onOpenGitAction && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenGitAction('create-pr')}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-white/[0.07] hover:bg-white/[0.14] border border-white/[0.12] text-slate-100 hover:text-white transition-colors"
+                    title={`Create Pull Request from ${gitInfo.branch} into ${gitInfo.defaultBranch || 'default branch'} (pushes branch after confirmation)`}
+                  >
+                    <GitPullRequest className="w-3 h-3 shrink-0" style={{ color: 'var(--accent)' }} />
+                    <span>Create PR</span>
+                  </button>
+                )}
+
+                {isCollaborativePr && (
+                  <span
+                    style={{
+                      backgroundColor: 'color-mix(in srgb, var(--accent) 18%, transparent)',
+                      borderColor: 'color-mix(in srgb, var(--accent) 44%, transparent)',
+                      color: 'color-mix(in srgb, var(--accent) 30%, var(--text-primary))',
+                    }}
+                    className="ml-auto px-1.5 py-0.5 rounded border text-[10px] font-medium leading-tight"
+                    title="Collaborative PR mode enabled for this project"
+                  >
+                    PR mode
+                  </span>
+                )}
+              </div>
             )}
-          </button>
-        </div>
+          </div>
+        )}
 
         {/* Expandable Git Drawer */}
         {openDrawer === 'git' && (
@@ -866,22 +1165,140 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
               </div>
             ) : (
               <>
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 font-mono text-white min-w-0">
-                    <GitBranch className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
-                    <span className="truncate">{gitInfo.branch}</span>
-                    {gitInfo.headShort && (
-                      <span className="text-slate-500 shrink-0">{gitInfo.headShort}</span>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-mono text-white min-w-0">
+                      <GitBranch className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+                      <span className="truncate">{gitInfo.branch}</span>
+                      {gitInfo.headShort && (
+                        <span className="text-slate-500 shrink-0">{gitInfo.headShort}</span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onRefreshGit}
+                      className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-white shrink-0"
+                      title="Refresh Git"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${prLoading ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] text-slate-400">
+                    <span className="truncate font-mono" title={gitInfo.cwd}>
+                      {gitInfo.isWorktree
+                        ? `Worktree: ${gitInfo.worktreeName || gitInfo.cwd}`
+                        : gitInfo.upstream || 'No upstream tracked'}
+                    </span>
+                    {gitInfo.defaultBranch && (
+                      <span className="font-mono text-slate-500 shrink-0">
+                        base: {gitInfo.defaultBranch}
+                      </span>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={onRefreshGit}
-                    className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-white shrink-0"
-                    title="Refresh Git"
-                  >
-                    <RefreshCw className="w-3 h-3" />
-                  </button>
+
+                  {activePr && (
+                    <button
+                      type="button"
+                      onClick={() => void window.commandDeck.openExternalUrl(activePr.url)}
+                      className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border text-[11px] transition-colors ${prBadgeClasses(
+                        activePr.displayState
+                      )}`}
+                    >
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <GitPullRequest className="w-3.5 h-3.5 shrink-0" />
+                        <span className="font-mono shrink-0">#{activePr.number}</span>
+                        <span className="truncate">{activePr.title}</span>
+                      </span>
+                      <span className="inline-flex items-center gap-1 shrink-0 font-medium">
+                        <span>{shortPrState(activePr.displayState)}</span>
+                        <ExternalLink className="w-3 h-3 opacity-75" />
+                      </span>
+                    </button>
+                  )}
+
+                  {!activePr &&
+                    prStatus &&
+                    !prStatus.ok &&
+                    (prStatus.errorKind === 'gh_missing' || prStatus.errorKind === 'gh_unauthenticated') && (
+                      <div className="p-1.5 rounded-md bg-amber-500/12 border border-amber-400/25 text-[10.5px] text-amber-200 flex items-start gap-1.5">
+                        <AlertTriangle className="w-3 h-3 text-amber-400 shrink-0 mt-0.5" />
+                        <span>{prStatus.error}</span>
+                      </div>
+                    )}
+
+                  {gitInfo.hasRemote && onOpenGitAction && (
+                    isCollaborativePr ? (
+                      (gitControls.showUpdatePr || gitControls.showCreatePr) && (
+                        <div className="flex items-center gap-1.5 pt-0.5">
+                          {gitControls.showUpdatePr && activePr && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenGitAction('update-pr')}
+                              className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-md bg-white/[0.07] hover:bg-white/[0.14] border border-white/[0.12] text-[11px] text-white transition-colors"
+                              title={`Review and push new local commits to PR #${activePr.number}`}
+                            >
+                              <Upload className="w-3 h-3" style={{ color: 'var(--accent)' }} />
+                              <span>Update PR</span>
+                            </button>
+                          )}
+                          {gitControls.showCreatePr && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenGitAction('create-pr')}
+                              className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-md bg-white/[0.07] hover:bg-white/[0.14] border border-white/[0.12] text-[11px] text-white transition-colors"
+                            >
+                              <GitPullRequest className="w-3 h-3" style={{ color: 'var(--accent)' }} />
+                              <span>Create PR</span>
+                            </button>
+                          )}
+                        </div>
+                      )
+                    ) : (
+                      pushPolicy?.allowed && (
+                        <div className="flex items-center gap-1.5 pt-0.5">
+                          <button
+                            type="button"
+                            disabled={Boolean(gitInfo.upstream && aheadCount === 0)}
+                            onClick={() => onOpenGitAction('push')}
+                            className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-[11px] text-slate-200 hover:text-white transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+                            title={
+                              gitInfo.upstream && aheadCount === 0
+                                ? `${gitInfo.branch} is up to date with ${gitInfo.upstream}`
+                                : `Review and push ${gitInfo.branch} to ${gitInfo.remoteName || 'origin'}`
+                            }
+                          >
+                            <Upload className="w-3 h-3" style={{ color: 'var(--accent)' }} />
+                            <span>
+                              {pushPolicy.isDefaultBranchPush ? `Push ${gitInfo.branch}` : 'Push branch'}
+                            </span>
+                          </button>
+                          {!gitInfo.isProtectedBranch && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenGitAction(activePr?.state === 'open' ? 'update-pr' : 'create-pr')
+                              }
+                              className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-md bg-white/[0.07] hover:bg-white/[0.14] border border-white/[0.12] text-[11px] text-white transition-colors"
+                            >
+                              <GitPullRequest className="w-3 h-3" style={{ color: 'var(--accent)' }} />
+                              <span>{activePr?.state === 'open' ? 'Update PR' : 'Create PR'}</span>
+                            </button>
+                          )}
+                        </div>
+                      )
+                    )
+                  )}
+
+                  {gitInfo.isProtectedBranch && !pushPolicy?.allowed && (
+                    <div className="p-1.5 rounded-md bg-amber-500/12 border border-amber-400/25 text-[10.5px] text-amber-200 flex items-start gap-1.5">
+                      <Shield className="w-3 h-3 text-amber-400 shrink-0 mt-0.5" />
+                      <span>
+                        {pushPolicy?.reason ||
+                          `Protected branch (${gitInfo.branch}) — direct pushes are blocked in Collaborative PR mode.`}
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 {gitInfo.worktrees.length > 1 && (
@@ -965,6 +1382,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                   <div className="space-y-1">
                     <div className="flex gap-1.5">
                       <input
+                        ref={commitInputRef}
                         value={commitMsg}
                         onChange={(e) => setCommitMsg(e.target.value)}
                         onKeyDown={(e) => {
@@ -1637,6 +2055,52 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
           </button>
         </div>
       </div>
+
+      {cardContextMenu && (
+        <div
+          ref={cardContextMenuRef}
+          style={{
+            left: cardContextMenu.x,
+            top: cardContextMenu.y,
+            backgroundColor: 'var(--sidebar-bg)',
+          }}
+          className="fixed z-50 w-52 rounded-lg border border-white/15 shadow-2xl py-1 text-[12px] text-slate-200"
+        >
+          {onUpdateSettings && (
+            <button
+              type="button"
+              onClick={() => {
+                setCardContextMenu(null);
+                void onUpdateSettings({ showGitActions: !showGitActions });
+              }}
+              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 hover:bg-white/[0.08] text-left"
+            >
+              <span className="flex items-center gap-2">
+                <GitCommit className="w-3.5 h-3.5 text-slate-400" />
+                <span>Show Git actions</span>
+              </span>
+              {showGitActions && <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
+            </button>
+          )}
+          {project && onSetProjectWorkflowMode && (
+            <button
+              type="button"
+              onClick={() => {
+                const next = isCollaborativePr ? 'solo' : 'collaborative-pr';
+                setCardContextMenu(null);
+                onSetProjectWorkflowMode(project.id, next);
+              }}
+              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 hover:bg-white/[0.08] text-left"
+            >
+              <span className="flex items-center gap-2">
+                <GitPullRequest className="w-3.5 h-3.5 text-slate-400" />
+                <span>Collaborative PR mode</span>
+              </span>
+              {isCollaborativePr && <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
+            </button>
+          )}
+        </div>
+      )}
     </aside>
   );
 };
@@ -1660,6 +2124,8 @@ export function inspectorPropsEqual(prev: InspectorPanelProps, next: InspectorPa
   const uy = y.totalUsage;
   return (
     x.id === y.id &&
+    x.cwd === y.cwd &&
+    x.worktree?.path === y.worktree?.path &&
     x.model === y.model &&
     x.provider === y.provider &&
     x.status === y.status &&

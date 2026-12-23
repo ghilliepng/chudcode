@@ -15,7 +15,7 @@ export function ReviewInbox({
   const tasks = doc.milestones.flatMap((m) => m.tasks);
   const pending = tasks.filter(
     (t) =>
-      ["blocked", "changes requested", "ready to merge"].includes(phaseOf(t)) ||
+      ["blocked", "changes requested", "ready to merge", "awaiting remote review"].includes(phaseOf(t)) ||
       (t.status === "done" && activity(t) === "active") ||
       (t.status === "in-progress" && !["active", "draft"].includes(activity(t))),
   );
@@ -69,6 +69,7 @@ export function WorkflowPanel({
   task: t,
   activity,
   hold,
+  collaborativePr = false,
   change,
   all,
   quota,
@@ -76,6 +77,7 @@ export function WorkflowPanel({
   task: RoadmapTask;
   activity: string;
   hold: string | null;
+  collaborativePr?: boolean;
   change: (fn: (job: Job) => void) => Promise<void>;
   all: RoadmapTask[];
   quota: Record<string, number>;
@@ -115,7 +117,7 @@ export function WorkflowPanel({
               {phase === "queued" ? <T>Unqueue</T> : <T>Queue for approval</T>}
             </Button>
           )}
-          {!t.startApproval && phase === "ready to merge" && t.reviewedCommit && (
+          {!collaborativePr && !t.startApproval && phase === "ready to merge" && t.reviewedCommit && (
             <Button
               size="xs"
               disabled={live || t.approvedCommit === t.reviewedCommit}
@@ -130,7 +132,7 @@ export function WorkflowPanel({
               </T>
             </Button>
           )}
-          {t.approvedCommit && phase === "ready to merge" && (
+          {!collaborativePr && t.approvedCommit && phase === "ready to merge" && (
             <Button
               size="xs"
               variant="outline"

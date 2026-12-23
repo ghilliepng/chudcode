@@ -845,6 +845,36 @@ describe('Raiden external peer', () => {
     assert.ok(await waitFor(() => t.runner.state.sent.length === 1, 2000));
     assert.match(t.runner.state.sent[0].prompt, /later/);
   });
+  test('idle parent with active background agents receives Raiden message immediately without interrupting helpers', async () => {
+    const t = setup();
+    const target = t.make('Parent with helpers');
+    t.store.updateSettings({ raidenControlEnabled: true, raidenPreferredPermissions: true });
+    t.runner.state.background.set(target.id, 2);
+    assert.equal((await t.mgmt.sendRaidenMessage(target.id, 'continue in isolated test', false)).delivery, 'delivered');
+    assert.equal(t.runner.state.sent.length, 1);
+    assert.equal(t.runner.state.sent[0].origin, 'peer');
+    assert.equal(t.runner.state.background.get(target.id), 2);
+    assert.equal(t.runner.state.interrupted.length, 0);
+    assert.equal(t.runner.state.stopped.length, 0);
+  });
+  test('queued Raiden message flushes when foreground ends even while helpers run, but never while confirmation is pending', async () => {
+    const t = setup();
+    const target = t.make('Parent finishing turn');
+    t.store.updateSettings({ raidenControlEnabled: true, raidenPreferredPermissions: true });
+    t.runner.state.busy.add(target.id);
+    t.runner.state.background.set(target.id, 2);
+    assert.equal((await t.mgmt.sendRaidenMessage(target.id, 'queued feedback', true)).delivery, 'queued');
+    t.runner.state.busy.delete(target.id);
+    t.runner.state.needsUser.add(target.id);
+    t.mgmt.observe({ type: 'run-finished', sessionId: target.id });
+    await new Promise(resolve => setTimeout(resolve, 600));
+    assert.equal(t.runner.state.sent.length, 0);
+    t.runner.state.needsUser.delete(target.id);
+    t.mgmt.observe({ type: 'run-finished', sessionId: target.id });
+    assert.ok(await waitFor(() => t.runner.state.sent.length === 1, 2000));
+    assert.equal(t.runner.state.background.get(target.id), 2);
+    assert.equal(t.runner.state.interrupted.length, 0);
+  });
   test('revoking the Raiden capability removes only its queued messages', async () => {
     const t = setup();
     const target = t.make('Busy');

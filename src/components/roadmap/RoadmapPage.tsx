@@ -16,6 +16,7 @@ import {
   BotIcon,
   ChartLineIcon,
   CpuIcon,
+  GitPullRequestIcon,
   InboxIcon,
   ListChecksIcon,
   MessageCircleIcon,
@@ -1608,6 +1609,39 @@ export function RoadmapPage() {
               view !== "tasks" && "hidden",
             )}
           >
+            {activeProject ? (
+              <Button
+                size="xs"
+                variant={activeProject.gitWorkflowMode === "collaborative-pr" ? "secondary" : "outline"}
+                onClick={() => {
+                  const next =
+                    activeProject.gitWorkflowMode === "collaborative-pr"
+                      ? "solo"
+                      : "collaborative-pr";
+                  void host.setProjectWorkflowMode(activeProject.id, next).then(() => {
+                    toastManager.add({
+                      type: "success",
+                      title:
+                        next === "collaborative-pr"
+                          ? gt`${activeProject.title}: Collaborative PR mode enabled`
+                          : gt`${activeProject.title}: Solo local merge mode enabled`,
+                    });
+                  });
+                }}
+                title={
+                  activeProject.gitWorkflowMode === "collaborative-pr"
+                    ? gt`Collaborative PR mode: reviewed tasks open GitHub PRs instead of direct merges`
+                    : gt`Solo mode: click to switch this project to Collaborative PR mode`
+                }
+              >
+                <GitPullRequestIcon className="size-3.5" />
+                {activeProject.gitWorkflowMode === "collaborative-pr" ? (
+                  <T>PR Mode</T>
+                ) : (
+                  <T>Solo</T>
+                )}
+              </Button>
+            ) : null}
             <Button
               size="xs"
               variant={showPlaytestPanel ? "default" : "outline"}

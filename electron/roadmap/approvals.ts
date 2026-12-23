@@ -22,6 +22,8 @@ interface Ticket {
   forced?: true;
   origin?: string;
   delivery?: Delivery;
+  /** Durable claims prevent resending the same failed review or cycling an unchanged tree. */
+  repairs?: Array<{ reviewThreadId: string; commit: string; tree: string }>;
 }
 
 export interface Ledger {
@@ -72,6 +74,26 @@ export function ticketMatches(ledger: Ledger | null, root: string, t: Job): bool
     Date.parse(a.expiresAt) > Date.now() &&
     !startIssue(t)
   );
+}
+
+export function repairApprovalMatches(ledger: Ledger | null, root: string, t: Job): boolean {
+  const a = t.startApproval;
+  const r = a && ledger?.tickets[a.token];
+  return !!r && !!a && !!t.linkedThreadId && r.worker === t.linkedThreadId &&
+    r.root === root && r.id === t.id && r.scope === digest(t) && r.expiresAt === a.expiresAt &&
+    Date.parse(r.expiresAt) > Date.now() && !r.delivery?.publishing && !r.delivery?.url && !t.pullRequest;
+}
+
+/** Claim before dispatch; any uncertain send must not be duplicated automatically. */
+export async function claimReviewRepair(path: string, root: string, t: Job, commit: string, tree: string): Promise<void> {
+  await update(path, ledger => {
+    if (!ledger || !repairApprovalMatches(ledger, root, t) || !t.reviewThreadId) throw Error('Review repair approval changed');
+    const r = ledger.tickets[t.startApproval!.token]!;
+    if (r.repairs?.some(x => x.reviewThreadId === t.reviewThreadId || x.commit === commit || x.tree === tree))
+      throw Error('Review repair already attempted for this version');
+    (r.repairs ??= []).push({ reviewThreadId: t.reviewThreadId, commit, tree });
+    return ledger;
+  });
 }
 
 export async function consumeTicket(path: string, root: string, t: Job, worker: string, delivery?: Delivery): Promise<void> {

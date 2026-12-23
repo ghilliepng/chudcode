@@ -60,6 +60,19 @@ import {
   listProjectFiles,
   listProjectSkills,
 } from './gitService';
+import {
+  createPullRequest,
+  getBranchPrStatus,
+  previewGitAction,
+  pushFeatureBranch,
+} from './gitActions';
+import {
+  normalizeWorkflowMode,
+  type GitActionPreviewRequest,
+  type GitCreatePrRequest,
+  type GitPushRequest,
+  type ProjectGitWorkflowMode,
+} from '../shared/gitActions';
 import { resolveLocalPaths } from './localPathResolver';
 import { ThumbnailService } from './imageThumbs';
 import {
@@ -81,7 +94,8 @@ import {
   UsageAnalyticsService,
 } from './usageAnalytics';
 import { ContextInspectorService } from './contextInspector';
-import { getClaudeUsage, setLiveClaudeUsageProvider } from '../src/services/claudeUsage';
+import { getClaudeUsage, peekClaudeUsage, setLiveClaudeUsageProvider } from '../src/services/claudeUsage';
+import { liveClaudeRoadmapQuota } from './roadmap/quota';
 import { LimitLog } from './limitLog';
 import { initCrashLogger, logEvent, watchWindow } from './crashLogger';
 import { createSessionCoalescer, sessionUpdateIntervalMs } from './sessionCoalescer';
@@ -121,6 +135,7 @@ import type {
   ProviderId,
   SendMessageRequest,
   Session,
+  SessionConfigPatch,
   SessionTriagePatch,
   StreamEventPayload,
   UsageAnalyticsRequest,
@@ -347,7 +362,14 @@ const codexService = new CodexService({
 });
 runner.setCodexService(codexService);
 // Claude and Gemini model lists, read from their CLIs so new releases show up without a rebuild.
-const modelCatalog = new ModelCatalogService(() => store.getSettings().customCliPaths?.antigravity);
+const modelCatalog = new ModelCatalogService(
+  () => store.getSettings().customCliPaths?.antigravity,
+  () => discordRpc.notifyStateChanged()
+);
+discordRpc.setModelSources({
+  getModelCatalog: () => modelCatalog.get(),
+  getCodexModels: () => codexService.getModels(),
+});
 analytics.setCodexBarsProvider(() => codexService.getRateLimitBars());
 /** GPT usage: every minute while a GPT session works, every 10 minutes otherwise (only once Codex is signed in). */
 function refreshCodexUsage(): void {
@@ -400,6 +422,7 @@ roadmap = new RoadmapService({
   },
   stateDir: store.getDataDir(),
   policyPath: process.env.CHUD_ROADMAP_CONFIG?.trim() || undefined,
+  liveQuota: () => liveClaudeRoadmapQuota(peekClaudeUsage()),
   log: (line) => logEvent('roadmap', line),
   // Test switch: push to origin (a local bare repo in tests) but never run `gh`.
   ...(process.env.CHUD_ROADMAP_PR_DRY_RUN === '1'
@@ -921,7 +944,14 @@ function registerIpcHandlers(): void {
   const isKnownProjectPath = (p: unknown): p is string => {
     if (typeof p !== 'string' || !p.trim() || isUncPath(p)) return false;
     if (isWithinRoot(p, path.join(store.getDataDir(), 'scratch'))) return true;
-    return store.getSnapshot().projects.some((pr) => pr.path && isWithinRoot(p, pr.path));
+    const snap = store.getSnapshot();
+    if (snap.projects.some((pr) => pr.path && isWithinRoot(p, pr.path))) return true;
+    // Also allow linked worktrees belonging to registered sessions (e.g. sibling or custom worktree dirs).
+    return snap.sessions.some(
+      (s) =>
+        (s.cwd && isWithinRoot(p, s.cwd)) ||
+        (s.worktree?.path && isWithinRoot(p, s.worktree.path))
+    );
   };
   handle('state:get', () => {
     const snap = store.getRendererStateSnapshot();
@@ -963,6 +993,162 @@ function registerIpcHandlers(): void {
       ? gitCommit(projectPath, message)
       : { ok: false, output: 'Not a known project folder.' }
   );
+  const resolveWorkflowModeForTarget = (projectId: unknown, cwd: string): ProjectGitWorkflowMode => {
+    const snap = store.getSnapshot();
+    const projectOwnsCwd = (proj: { id: string; path: string }) =>
+      (proj.path && isWithinRoot(cwd, proj.path)) ||
+      snap.sessions.some(
+        (s) =>
+          s.projectId === proj.id &&
+          ((s.cwd && isWithinRoot(cwd, s.cwd)) || (s.worktree?.path && isWithinRoot(cwd, s.worktree.path)))
+      );
+    if (typeof projectId === 'string' && projectId) {
+      const byId = snap.projects.find((p) => p.id === projectId);
+      if (byId && projectOwnsCwd(byId)) return normalizeWorkflowMode(byId.gitWorkflowMode);
+    }
+    const matchingProjects = snap.projects
+      .filter((p) => p.path && isWithinRoot(cwd, p.path))
+      .sort((a, b) => b.path.length - a.path.length);
+    if (matchingProjects[0]) return normalizeWorkflowMode(matchingProjects[0].gitWorkflowMode);
+    const owningSession = snap.sessions.find(
+      (s) => (s.cwd && isWithinRoot(cwd, s.cwd)) || (s.worktree?.path && isWithinRoot(cwd, s.worktree.path))
+    );
+    if (owningSession) {
+      const bySessionProj = snap.projects.find((p) => p.id === owningSession.projectId);
+      if (bySessionProj) return normalizeWorkflowMode(bySessionProj.gitWorkflowMode);
+    }
+    // Fail-safe when target cannot be matched to a registered project.
+    return 'collaborative-pr';
+  };
+  handle('git:pr-status', (_e, cwd: unknown) =>
+    isKnownProjectPath(cwd)
+      ? getBranchPrStatus(cwd)
+      : { ok: false, ghAvailable: true, ghAuthenticated: true, pr: null, error: 'Not a known project folder.' }
+  );
+  handle('git:action-preview', async (_e, raw: unknown) => {
+    const req = (raw && typeof raw === 'object' ? raw : {}) as Partial<GitActionPreviewRequest>;
+    const mode =
+      req.mode === 'create-pr' ? 'create-pr' : req.mode === 'update-pr' ? 'update-pr' : 'push';
+    let targetCwd = typeof req.cwd === 'string' ? req.cwd : '';
+    let taskCtx: Awaited<ReturnType<RoadmapService['resolveTaskGitContext']>> | null = null;
+    if (typeof req.projectId === 'string' && typeof req.taskId === 'string' && roadmap) {
+      taskCtx = await roadmap.resolveTaskGitContext(req.projectId, req.taskId);
+      if ('error' in taskCtx) {
+        return {
+          ok: false,
+          mode,
+          cwd: targetCwd,
+          isWorktree: false,
+          remoteName: 'origin',
+          headBranch: '',
+          headSha: '',
+          headShort: '',
+          baseBranch: '',
+          isProtectedBranch: true,
+          dirtyCount: 0,
+          hasUpstream: false,
+          aheadOfUpstream: 0,
+          behindUpstream: 0,
+          commitsAheadOfBase: 0,
+          needsPush: false,
+          suggestedTitle: '',
+          suggestedBody: '',
+          existingPr: null,
+          ghAvailable: true,
+          ghAuthenticated: true,
+          canProceed: false,
+          blockReason: taskCtx.error,
+          warnings: [],
+          error: taskCtx.error,
+        };
+      }
+      targetCwd = taskCtx.cwd;
+    }
+    if (!isKnownProjectPath(targetCwd)) {
+      return {
+        ok: false,
+        mode,
+        cwd: '',
+        isWorktree: false,
+        remoteName: 'origin',
+        headBranch: '',
+        headSha: '',
+        headShort: '',
+        baseBranch: '',
+        isProtectedBranch: true,
+        dirtyCount: 0,
+        hasUpstream: false,
+        aheadOfUpstream: 0,
+        behindUpstream: 0,
+        commitsAheadOfBase: 0,
+        needsPush: false,
+        suggestedTitle: '',
+        suggestedBody: '',
+        existingPr: null,
+        ghAvailable: true,
+        ghAuthenticated: true,
+        canProceed: false,
+        blockReason: 'Not a known project or worktree folder.',
+        warnings: [],
+        error: 'Not a known project or worktree folder.',
+      };
+    }
+    const workflowMode = resolveWorkflowModeForTarget(req.projectId, targetCwd);
+    return previewGitAction({
+      cwd: targetCwd,
+      mode,
+      workflowMode,
+      ...(typeof req.baseBranch === 'string' && req.baseBranch.trim() ? { baseBranch: req.baseBranch.trim() } : {}),
+      ...(taskCtx && !('error' in taskCtx) ? { task: taskCtx.task } : {}),
+    });
+  });
+  handle('git:push', async (_e, raw: unknown) => {
+    const req = (raw && typeof raw === 'object' ? raw : {}) as Partial<GitPushRequest>;
+    if (!isKnownProjectPath(req.cwd)) {
+      return { ok: false, error: 'Not a known project or worktree folder.' };
+    }
+    const workflowMode = resolveWorkflowModeForTarget(req.projectId, req.cwd);
+    const res = await pushFeatureBranch({
+      cwd: req.cwd,
+      projectId: typeof req.projectId === 'string' ? req.projectId : undefined,
+      taskId: typeof req.taskId === 'string' ? req.taskId : undefined,
+      expectedHeadBranch: String(req.expectedHeadBranch || ''),
+      expectedHeadSha: String(req.expectedHeadSha || ''),
+      allowDefaultBranchPush: req.allowDefaultBranchPush === true,
+      // Collaborative PR mode only permits standalone git:push as a scoped, verified Update PR on an open PR.
+      requireOpenPr: req.requireOpenPr === true || workflowMode === 'collaborative-pr',
+      expectedPrNumber: typeof req.expectedPrNumber === 'number' ? req.expectedPrNumber : undefined,
+      expectedPrUrl: typeof req.expectedPrUrl === 'string' ? req.expectedPrUrl : undefined,
+      workflowMode,
+      confirmed: req.confirmed === true,
+    });
+    if (res.ok && typeof req.projectId === 'string' && typeof req.taskId === 'string' && roadmap) {
+      await roadmap.refreshTaskPr(req.projectId, req.taskId).catch(() => {});
+    }
+    return res;
+  });
+  handle('git:create-pr', async (_e, raw: unknown) => {
+    const req = (raw && typeof raw === 'object' ? raw : {}) as Partial<GitCreatePrRequest>;
+    if (!isKnownProjectPath(req.cwd)) {
+      return { ok: false, error: 'Not a known project or worktree folder.' };
+    }
+    const res = await createPullRequest({
+      cwd: req.cwd,
+      projectId: typeof req.projectId === 'string' ? req.projectId : undefined,
+      taskId: typeof req.taskId === 'string' ? req.taskId : undefined,
+      expectedHeadBranch: String(req.expectedHeadBranch || ''),
+      expectedHeadSha: String(req.expectedHeadSha || ''),
+      baseBranch: String(req.baseBranch || ''),
+      title: String(req.title || ''),
+      body: String(req.body || ''),
+      draft: req.draft === true,
+      confirmed: req.confirmed === true,
+    });
+    if (res.ok && res.pr && typeof req.projectId === 'string' && typeof req.taskId === 'string' && roadmap) {
+      await roadmap.recordTaskPullRequest(req.projectId, req.taskId, res.pr, String(req.expectedHeadSha || '')).catch(() => {});
+    }
+    return res;
+  });
 
   handle('dialog:pick-folder', async (event) => {
     const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
@@ -1117,6 +1303,14 @@ function registerIpcHandlers(): void {
     }
     return updated;
   });
+  handle('project:set-workflow-mode', (_e, projectId: unknown, mode: unknown) => {
+    if (typeof projectId !== 'string') return null;
+    const updated = store.setProjectWorkflowMode(projectId, normalizeWorkflowMode(mode));
+    if (updated) {
+      broadcast({ type: 'project-updated', project: updated });
+    }
+    return updated;
+  });
   handle('project:collapse', (_e, projectId: string, collapsed: boolean) =>
     store.toggleProjectCollapsed(projectId, collapsed)
   );
@@ -1154,11 +1348,23 @@ function registerIpcHandlers(): void {
     (
       _e,
       sessionId: string,
-      patch: Partial<Pick<Session, 'provider' | 'model' | 'effort' | 'permissionMode' | 'collapsed'>>
+      patch: SessionConfigPatch
     ) => {
       const prevProvider = store.getSession(sessionId)?.provider;
       const updated = store.updateSessionConfig(sessionId, patch);
       if (patch?.provider) runner.releaseCodexIfOff(sessionId, patch.provider !== prevProvider); // moved provider: revoke old session-tools tokens
+      if (
+        updated &&
+        patch &&
+        (patch.provider !== undefined ||
+          patch.model !== undefined ||
+          patch.effort !== undefined ||
+          patch.codexEffort !== undefined ||
+          patch.codexServiceTier !== undefined ||
+          patch.ultracode !== undefined)
+      ) {
+        discordRpc.notifySessionConfigChanged();
+      }
       return updated;
     }
   );
@@ -1226,6 +1432,11 @@ function registerIpcHandlers(): void {
     const req = validateRoadmapKickoff(raw);
     if (typeof req === 'string') return { ok: false, error: req };
     return roadmap ? roadmap.kickoff(req) : { ok: false, error: 'Roadmap host unavailable' };
+  });
+  handle('roadmap:refresh-task-pr', async (_e, raw: unknown) => {
+    const ref = validateRoadmapTaskRef(raw);
+    if (typeof ref === 'string') return { ok: false, error: ref };
+    return roadmap ? roadmap.refreshTaskPr(ref.projectId, ref.taskId) : { ok: false, error: 'Roadmap host unavailable' };
   });
   handle('roadmap:host-status', () =>
     roadmap
@@ -1667,6 +1878,26 @@ function registerIpcHandlers(): void {
     }
 
     const stat = fs.statSync(resolved);
+    if (stat.isDirectory()) {
+      // A clicked folder is a navigation target, not a binary file. Do not traverse
+      // symlinks/junctions or expose entries the ordinary preview policy would deny.
+      const real = fs.realpathSync.native(resolved);
+      if (isUncPath(real) || !canUserOpenPath(real) || isSensitiveFile(real)) {
+        return { ok: false, path: resolved, name, ext, kind: 'binary', size: 0,
+          error: 'Access denied: directory cannot be previewed.' };
+      }
+      const entries = (await fs.promises.readdir(real, { withFileTypes: true }))
+        .filter(d => (d.isFile() || d.isDirectory()) && !d.isSymbolicLink())
+        .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) ||
+          a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+      const directoryEntries = entries.slice(0, 200).flatMap(d => {
+        const entry = path.join(real, d.name);
+        return canUserOpenPath(entry) && !isSensitiveFile(entry)
+          ? [{ name: d.name, path: entry, isDirectory: d.isDirectory() }] : [];
+      });
+      return { ok: true, path: resolved, name, ext: '', kind: 'directory', size: 0,
+        directoryEntries, directoryTruncated: entries.length > 200 };
+    }
     if (!stat.isFile()) {
       return {
         ok: false,
@@ -1675,7 +1906,7 @@ function registerIpcHandlers(): void {
         ext,
         kind: 'binary',
         size: 0,
-        error: 'Target is a directory, not a file.',
+        error: 'Target is not a regular file.',
       };
     }
 

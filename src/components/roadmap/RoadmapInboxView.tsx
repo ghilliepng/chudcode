@@ -1,5 +1,7 @@
-import { useOpenThread, type EnvironmentProject } from "./roadmapHost";
+import { useState } from "react";
+import { useOpenThread, useRoadmapHost, type EnvironmentProject } from "./roadmapHost";
 import { phaseOf, resetForNewChat, transition, type Job } from "../../../shared/roadmap";
+import { formatPrStateLabel, type PullRequestDisplayState } from "../../../shared/gitActions";
 import { T, useGT, Var } from "./i18n";
 import {
   AlertTriangleIcon,
@@ -7,13 +9,16 @@ import {
   ArrowUpRightIcon,
   CheckCircle2Icon,
   CheckIcon,
+  ClockIcon,
   ExternalLinkIcon,
   GitPullRequestIcon,
   InboxIcon,
+  RefreshCwIcon,
   RotateCcwIcon,
+  UploadIcon,
 } from "lucide-react";
 
-import { Button } from "./ui";
+import { Button, toastManager } from "./ui";
 import { ScrollArea } from "./ui";
 import { WorkspacePageContainer } from "./ui";
 import type { ProjectRoadmapDocument, RoadmapTask } from "./roadmapDashboard.logic";
@@ -23,7 +28,7 @@ export interface InboxEntry {
   readonly doc: ProjectRoadmapDocument;
   readonly task: RoadmapTask;
   readonly activity: string;
-  readonly bucket: "merge" | "blocked" | "finished";
+  readonly bucket: "merge" | "remote_review" | "blocked" | "finished";
 }
 
 export function collectInboxEntries(
@@ -41,6 +46,8 @@ export function collectInboxEntries(
         const act = activityOf(project, task);
         if (phase === "ready to merge") {
           entries.push({ project, doc, task, activity: act, bucket: "merge" });
+        } else if (phase === "awaiting remote review") {
+          entries.push({ project, doc, task, activity: act, bucket: "remote_review" });
         } else if (phase === "blocked" || phase === "changes requested") {
           entries.push({ project, doc, task, activity: act, bucket: "blocked" });
         } else if (
@@ -53,6 +60,23 @@ export function collectInboxEntries(
     }
   }
   return entries;
+}
+
+function prPillStyle(state: PullRequestDisplayState | undefined): string {
+  switch (state) {
+    case "draft":
+      return "border-brand-400/30 border-dashed bg-brand-500/12 text-brand-200/85";
+    case "changes_requested":
+      return "border-warning/40 bg-warning-surface text-warning";
+    case "approved":
+      return "border-emerald-500/40 bg-emerald-500/15 text-emerald-400";
+    case "merged":
+      return "border-purple-500/40 bg-purple-500/15 text-purple-300";
+    case "closed":
+      return "border-destructive/40 bg-destructive/15 text-destructive";
+    default:
+      return "border-brand-400/40 bg-brand-500/18 text-brand-200";
+  }
 }
 
 const resetTaskForReopen = (job: Job) => resetForNewChat(job, "Reopened from Review Inbox");
@@ -83,7 +107,9 @@ export function RoadmapInboxView({
   readonly onSelectTask: (project: EnvironmentProject, task: RoadmapTask) => void;
 }) {
   const gt = useGT();
+  const host = useRoadmapHost();
   const openThreadById = useOpenThread();
+  const [refreshingPrKey, setRefreshingPrKey] = useState<string | null>(null);
 
   const latestHost = docs
     .map((d) => d.host)
@@ -91,11 +117,36 @@ export function RoadmapInboxView({
     .toSorted((a, b) => Date.parse(b.at) - Date.parse(a.at))[0];
 
   const mergeItems = entries.filter((e) => e.bucket === "merge");
+  const remoteReviewItems = entries.filter((e) => e.bucket === "remote_review");
   const blockedItems = entries.filter((e) => e.bucket === "blocked");
   const finishedItems = entries.filter((e) => e.bucket === "finished");
 
   const openThread = (project: EnvironmentProject, threadId: string) => {
     openThreadById(threadId);
+  };
+
+  const refreshTaskPr = async (project: EnvironmentProject, task: RoadmapTask) => {
+    const key = `${project.id}:${task.id}`;
+    setRefreshingPrKey(key);
+    try {
+      const res = await window.commandDeck.roadmapRefreshTaskPr({
+        projectId: project.id,
+        taskId: task.id,
+      });
+      if (!res.ok) {
+        toastManager.add({ type: "warning", title: gt`PR refresh failed`, description: res.error });
+      } else if (res.phase === "done") {
+        toastManager.add({ type: "success", title: gt`${task.id} merged and marked done` });
+      } else {
+        toastManager.add({
+          type: "info",
+          title: gt`PR status updated`,
+          description: res.pr ? `#${res.pr.number} · ${formatPrStateLabel(res.pr.displayState)}` : undefined,
+        });
+      }
+    } finally {
+      setRefreshingPrKey((cur) => (cur === key ? null : cur));
+    }
   };
 
   const renderSection = (
@@ -152,17 +203,76 @@ export function RoadmapInboxView({
 
                 <div className="flex flex-wrap items-center gap-1.5 pt-1">
                   {task.pullRequest?.url?.startsWith("https://") ? (
-                    <a
-                      href={task.pullRequest.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex h-6 items-center gap-1 rounded-md border border-border px-2 text-3xs font-medium text-foreground hover:bg-muted"
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void window.commandDeck.openExternalUrl(task.pullRequest!.url)}
+                        className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-3xs font-medium hover:brightness-110 transition-all ${prPillStyle(
+                          task.pullRequest.state,
+                        )}`}
+                      >
+                        <GitPullRequestIcon className="size-3" />
+                        <span>
+                          {task.pullRequest.number ? `#${task.pullRequest.number}` : "PR"}
+                          {task.pullRequest.state
+                            ? ` · ${formatPrStateLabel(task.pullRequest.state)}`
+                            : ""}
+                          {` → ${task.pullRequest.baseBranch}`}
+                        </span>
+                        <ExternalLinkIcon className="size-2.5 opacity-75" />
+                      </button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={refreshingPrKey === `${project.id}:${task.id}`}
+                        onClick={() => void refreshTaskPr(project, task)}
+                        title={gt`Check live GitHub PR review and merge status`}
+                      >
+                        <RefreshCwIcon
+                          className={`size-3 ${
+                            refreshingPrKey === `${project.id}:${task.id}` ? "animate-spin" : ""
+                          }`}
+                        />
+                        <T>Refresh PR</T>
+                      </Button>
+                      {task.pullRequest.state !== "merged" && task.pullRequest.state !== "closed" ? (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          onClick={() =>
+                            host.openTaskGitAction({
+                              projectId: project.id,
+                              taskId: task.id,
+                              taskTitle: task.title,
+                              mode: "update-pr",
+                            })
+                          }
+                          title={gt`Review and push new local commits to the open PR branch`}
+                        >
+                          <UploadIcon className="size-3" />
+                          <T>Update PR</T>
+                        </Button>
+                      ) : null}
+                    </>
+                  ) : project.gitWorkflowMode === "collaborative-pr" &&
+                    entry.bucket === "merge" ? (
+                    <Button
+                      size="xs"
+                      variant="default"
+                      disabled={saving}
+                      onClick={() =>
+                        host.openTaskGitAction({
+                          projectId: project.id,
+                          taskId: task.id,
+                          taskTitle: task.title,
+                          mode: "create-pr",
+                        })
+                      }
+                      title={gt`Review branch, commit, and base target before opening a GitHub Pull Request`}
                     >
-                      <ExternalLinkIcon className="size-3" />
-                      <T>
-                        PR → <Var>{task.pullRequest.baseBranch}</Var>
-                      </T>
-                    </a>
+                      <GitPullRequestIcon className="size-3" />
+                      <T>Create Pull Request</T>
+                    </Button>
                   ) : null}
                   {task.linkedThreadId ? (
                     <Button
@@ -174,16 +284,19 @@ export function RoadmapInboxView({
                       <T>Open thread</T>
                     </Button>
                   ) : null}
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    disabled={saving}
-                    onClick={() => void onChangeTask(project, task, markTaskDone)}
-                    title={gt`Mark this task done and clear it from the inbox`}
-                  >
-                    <CheckIcon className="size-3" />
-                    <T>Mark done</T>
-                  </Button>
+                  {project.gitWorkflowMode !== "collaborative-pr" &&
+                  entry.bucket !== "remote_review" ? (
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      disabled={saving}
+                      onClick={() => void onChangeTask(project, task, markTaskDone)}
+                      title={gt`Mark this task done and clear it from the inbox`}
+                    >
+                      <CheckIcon className="size-3" />
+                      <T>Mark done</T>
+                    </Button>
+                  ) : null}
                   <Button
                     size="xs"
                     variant="ghost"
@@ -249,10 +362,16 @@ export function RoadmapInboxView({
           ) : (
             <div className="space-y-4">
               {renderSection(
-                gt`Ready to Merge`,
-                gt`Verified PRs waiting on your merge or final sign-off`,
+                gt`Ready to Merge / Open PR`,
+                gt`Reviewed tasks ready for local merge (solo) or Pull Request creation (collaborative PR)`,
                 <GitPullRequestIcon className="size-4 text-emerald-500" />,
                 mergeItems,
+              )}
+              {renderSection(
+                gt`Awaiting Remote Review`,
+                gt`Open Pull Requests waiting for remote reviewer approval and merge`,
+                <ClockIcon className="size-4 text-info" />,
+                remoteReviewItems,
               )}
               {renderSection(
                 gt`Blocked & Changes Requested`,

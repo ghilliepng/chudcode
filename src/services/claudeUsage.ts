@@ -488,6 +488,9 @@ function readCachedUsage(): { fetchedAtMs: number; raw: unknown } | null {
 let cache: { at: number; snapshot: ClaudeUsageSnapshot } | null = null;
 const CACHE_TTL_MS = 15_000;
 
+/** Read the existing usage cache without issuing any new API or model request. */
+export function peekClaudeUsage(): ClaudeUsageSnapshot | null { return cache?.snapshot ?? null; }
+
 /**
  * Optional source of usage from a live, idle Claude CLI process (control request `get_usage`).
  * Resolves with its `rate_limits` object (same shape as the OAuth usage endpoint) or null.

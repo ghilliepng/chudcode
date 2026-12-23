@@ -51,7 +51,9 @@ import { git, telemetry, type Telemetry } from './host';
 import { LoadSampler } from './loadSampler';
 import { PlanSync, type PlanSyncDeps } from './planSync';
 import { publishWithGh, pullRequestStateWithGh, type PublishRequest, type PullRequestState } from './pullRequest';
-import { tick, type LaunchInput, type WorkerShell } from './runner';
+import { reconcileTaskPullRequest, tick, type LaunchInput, type WorkerShell } from './runner';
+import type { GitPullRequestInfo } from '../../shared/gitActions';
+import type { TaskPrContext } from '../gitActions';
 import { readRoadmap, saveRoadmap } from './store';
 import { RoadmapWatcher } from './watcher';
 
@@ -116,6 +118,8 @@ export interface RoadmapServiceDeps {
   stateDir: string;
   /** Absolute path of an optional host policy JSON (CHUD_ROADMAP_CONFIG). */
   policyPath?: string;
+  /** Already-observed live provider remaining usage; never starts a model turn. */
+  liveQuota?: () => Readonly<Record<string, number>>;
   /** Overrides for tests. */
   publish?: (req: PublishRequest) => Promise<string>;
   prState?: (url: string, cwd: string) => Promise<PullRequestState | null>;
@@ -598,11 +602,17 @@ export class RoadmapService {
     const registered = policyPath
       ? null
       : new Set(Object.keys(ledger?.config.projects ?? {}).map((r) => this.norm(r)));
-    const projects: { id: string; workspaceRoot: string }[] = [];
+    const projects: { id: string; workspaceRoot: string; collaborativePr?: boolean }[] = [];
     for (const p of this.deps.store.getSnapshot().projects) {
       if (!p || !path.isAbsolute(p.path)) continue;
       const mine = registered === null || registered.has(this.norm(p.path)) ? await this.acquireLock(p.path) : true;
-      if (mine) projects.push({ id: p.id, workspaceRoot: p.path });
+      if (mine) {
+        projects.push({
+          id: p.id,
+          workspaceRoot: p.path,
+          ...(p.gitWorkflowMode === 'collaborative-pr' ? { collaborativePr: true } : {}),
+        });
+      }
     }
     const sample = this.deps.sampleHost ?? telemetry;
     await tick(
@@ -621,7 +631,9 @@ export class RoadmapService {
       },
       this.deps.publish ?? ((req) => publishWithGh(req)),
       (url, cwd) => this.cachedPrState(url, cwd),
-      (projectId, taskId) => this.plan.held(projectId, taskId)
+      (projectId, taskId) => this.plan.held(projectId, taskId),
+      this.deps.liveQuota?.(),
+      (input) => this.resumeReviewRepair(input)
     );
   }
 
@@ -639,8 +651,23 @@ export class RoadmapService {
         !!this.deps.runner.getPendingConfirmationForSession(sid)
       ),
       provider: s.provider,
+      ...(s.roadmapTask ? { roadmapTask: s.roadmapTask } : {}),
+      ...(s.parentId ? { parentId: s.parentId } : {}),
       ...(s.worktree ? { worktreePath: s.cwd || s.worktree.path, branch: s.worktree.branch } : {}),
     };
+  }
+
+  private async resumeReviewRepair(input: { projectId: string; taskId: string; workerId: string; provider: string; model: string; prompt: string }): Promise<void> {
+    if (this.stopped) throw new Error('Chud Code is shutting down');
+    const worker = this.deps.store.getSessionSummary(input.workerId);
+    if (!worker || worker.archived || worker.projectId !== input.projectId ||
+        worker.roadmapTask?.id !== input.taskId || worker.roadmapTask.role !== 'worker' ||
+        worker.provider !== input.provider || worker.model !== input.model ||
+        this.shell(worker.id)?.activity !== 'completed' || this.deps.runner.isSessionBusy(worker.id) ||
+        this.deps.runner.getPendingConfirmationForSession(worker.id)) throw Error('Original worker is unavailable or busy');
+    const res = await this.deps.runner.sendMessage({ sessionId: worker.id, prompt: input.prompt }, { origin: 'brief' });
+    if (!res.ok) throw new Error(res.error || 'Could not resume the original worker');
+    this.log('Roadmap: resumed worker ' + worker.id + ' with internal review findings');
   }
 
   private async launch(input: LaunchInput): Promise<void> {
@@ -710,6 +737,171 @@ export class RoadmapService {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Resolves the Git working tree (preferring the task's linked worker worktree) and task PR metadata
+   * for owner-confirmed Git push / Create Pull Request dialogs.
+   */
+  async resolveTaskGitContext(
+    projectId: string,
+    taskId: string
+  ): Promise<{ cwd: string; task: TaskPrContext; pullRequestUrl?: string } | { error: string }> {
+    const root = this.projectRoot(projectId);
+    if (!root) return { error: 'Unknown project.' };
+    const raw = await readRoadmap(path.join(root, ROADMAP_FILE));
+    if (!raw) return { error: 'This project has no ROADMAP.json.' };
+    let doc: RoadmapDoc;
+    try {
+      doc = JSON.parse(raw) as RoadmapDoc;
+    } catch {
+      return { error: 'ROADMAP.json is not valid JSON.' };
+    }
+    const t = tasksOf(doc).find((j) => j.id === taskId);
+    if (!t) return { error: `Task ${taskId} was not found in ROADMAP.json.` };
+    const worker = t.linkedThreadId ? this.deps.store.getSessionSummary(t.linkedThreadId) : undefined;
+    const wtPath = worker?.cwd || worker?.worktree?.path;
+    const cwd = wtPath && fs.existsSync(wtPath) ? wtPath : root;
+    return {
+      cwd,
+      task: {
+        id: t.id,
+        title: t.title,
+        summary: t.summary || '',
+        acceptance: Array.isArray(t.acceptance) ? t.acceptance : [],
+        reviewedCommit: t.reviewedCommit || t.report?.commit,
+      },
+      pullRequestUrl: t.pullRequest?.url,
+    };
+  }
+
+  /**
+   * Records a newly created or updated GitHub PR on the roadmap task and transitions it to
+   * `awaiting remote review` (or its live PR state) using compare-and-swap retries.
+   */
+  async recordTaskPullRequest(
+    projectId: string,
+    taskId: string,
+    pr: GitPullRequestInfo,
+    headSha: string
+  ): Promise<{ ok: boolean; phase?: string; error?: string }> {
+    const root = this.projectRoot(projectId);
+    if (!root) return { ok: false, error: 'Unknown project.' };
+    const file = path.join(root, ROADMAP_FILE);
+    this.prCache.delete(pr.url);
+    for (let attempt = 1; attempt <= ANSWER_ATTEMPTS; attempt++) {
+      const raw = await readRoadmap(file);
+      if (!raw) return { ok: false, error: 'This project has no ROADMAP.json.' };
+      let doc: RoadmapDoc;
+      try {
+        doc = JSON.parse(raw) as RoadmapDoc;
+      } catch {
+        if (attempt >= ANSWER_ATTEMPTS) return { ok: false, error: 'ROADMAP.json is not valid JSON.' };
+        await new Promise((r) => setTimeout(r, 40 * attempt));
+        continue;
+      }
+      const t = tasksOf(doc).find((j) => j.id === taskId);
+      if (!t) return { ok: false, error: `Task ${taskId} was not found in ROADMAP.json.` };
+      const now = new Date().toISOString();
+      t.pullRequest = {
+        url: pr.url,
+        number: pr.number,
+        title: pr.title,
+        commit: headSha,
+        headOid: pr.headRefOid || headSha,
+        headBranch: pr.headRefName,
+        baseBranch: pr.baseRefName,
+        state: pr.displayState,
+        checkedAt: now,
+      };
+      reconcileTaskPullRequest(
+        t,
+        {
+          state: pr.state,
+          baseBranch: pr.baseRefName,
+          headBranch: pr.headRefName,
+          number: pr.number,
+          title: pr.title,
+          url: pr.url,
+          isDraft: pr.isDraft,
+          reviewDecision: pr.reviewDecision,
+          headOid: pr.headRefOid || headSha,
+          updatedAt: pr.updatedAt,
+        },
+        { workerHead: headSha, now }
+      );
+      doc.updatedAt = now;
+      const next = JSON.stringify(doc, null, 2) + '\n';
+      try {
+        await saveRoadmap(file, raw, next);
+        this.notify({ type: 'roadmap-changed', projectId });
+        return { ok: true, phase: phaseOf(t) };
+      } catch {
+        if (attempt >= ANSWER_ATTEMPTS) return { ok: false, error: 'ROADMAP.json changed while saving PR state.' };
+        await new Promise((r) => setTimeout(r, 40 * attempt));
+      }
+    }
+    return { ok: false, error: 'Could not update ROADMAP.json.' };
+  }
+
+  /** Refreshes a roadmap task's live GitHub PR state and reconciles its phase immediately. */
+  async refreshTaskPr(
+    projectId: string,
+    taskId: string
+  ): Promise<{ ok: boolean; pr?: GitPullRequestInfo | null; phase?: string; error?: string }> {
+    const ctx = await this.resolveTaskGitContext(projectId, taskId);
+    if ('error' in ctx) return { ok: false, error: ctx.error };
+    if (!ctx.pullRequestUrl) return { ok: false, error: 'This task does not have a linked pull request yet.' };
+    this.prCache.delete(ctx.pullRequestUrl);
+    const snapshot = await (this.deps.prState ?? ((u, c) => pullRequestStateWithGh(u, c)))(ctx.pullRequestUrl, ctx.cwd);
+    if (!snapshot) {
+      return { ok: false, error: "Could not read PR status from GitHub CLI. Check 'gh auth status' and network access." };
+    }
+    const workerHead = await git(ctx.cwd, 'rev-parse', 'HEAD').catch(() => undefined);
+    const root = this.projectRoot(projectId)!;
+    const file = path.join(root, ROADMAP_FILE);
+    for (let attempt = 1; attempt <= ANSWER_ATTEMPTS; attempt++) {
+      const raw = await readRoadmap(file);
+      if (!raw) return { ok: false, error: 'This project has no ROADMAP.json.' };
+      let doc: RoadmapDoc;
+      try {
+        doc = JSON.parse(raw) as RoadmapDoc;
+      } catch {
+        if (attempt >= ANSWER_ATTEMPTS) return { ok: false, error: 'ROADMAP.json is not valid JSON.' };
+        await new Promise((r) => setTimeout(r, 40 * attempt));
+        continue;
+      }
+      const t = tasksOf(doc).find((j) => j.id === taskId);
+      if (!t || !t.pullRequest) return { ok: false, error: `Task ${taskId} PR was not found.` };
+      const now = new Date().toISOString();
+      const changed = reconcileTaskPullRequest(t, snapshot, { workerHead, now });
+      if (changed) {
+        doc.updatedAt = now;
+        try {
+          await saveRoadmap(file, raw, JSON.stringify(doc, null, 2) + '\n');
+          this.notify({ type: 'roadmap-changed', projectId });
+        } catch {
+          if (attempt >= ANSWER_ATTEMPTS) return { ok: false, error: 'ROADMAP.json changed while refreshing PR state.' };
+          await new Promise((r) => setTimeout(r, 40 * attempt));
+          continue;
+        }
+      }
+      const prInfo: GitPullRequestInfo = {
+        number: t.pullRequest.number || 0,
+        url: t.pullRequest.url,
+        title: t.pullRequest.title || ctx.task.title,
+        state: snapshot.state,
+        isDraft: Boolean(snapshot.isDraft),
+        reviewDecision: snapshot.reviewDecision,
+        displayState: t.pullRequest.state || 'open',
+        headRefName: t.pullRequest.headBranch || snapshot.headBranch,
+        baseRefName: t.pullRequest.baseBranch || snapshot.baseBranch,
+        headRefOid: t.pullRequest.headOid || snapshot.headOid,
+        updatedAt: snapshot.updatedAt,
+      };
+      return { ok: true, pr: prInfo, phase: phaseOf(t) };
+    }
+    return { ok: false, error: 'Could not refresh task PR status.' };
   }
 
   async status(): Promise<RoadmapHostStatus> {

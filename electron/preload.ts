@@ -24,6 +24,11 @@ const api: CommandDeckAPI = {
   getGitInfo: (projectPath: string) => ipcRenderer.invoke('git:info', projectPath),
   getGitDiff: (projectPath: string, filePath?: string) => ipcRenderer.invoke('git:diff', projectPath, filePath),
   gitCommit: (projectPath: string, message: string) => ipcRenderer.invoke('git:commit', projectPath, message),
+  getGitPrStatus: (cwd: string) => ipcRenderer.invoke('git:pr-status', cwd),
+  previewGitAction: (req) => ipcRenderer.invoke('git:action-preview', req),
+  gitPushBranch: (req) => ipcRenderer.invoke('git:push', req),
+  gitCreatePullRequest: (req) => ipcRenderer.invoke('git:create-pr', req),
+  roadmapRefreshTaskPr: (ref) => ipcRenderer.invoke('roadmap:refresh-task-pr', ref),
   pickFolder: () => ipcRenderer.invoke('dialog:pick-folder'),
   pickFiles: () => ipcRenderer.invoke('dialog:pick-files'),
   inspectFiles: (filePaths: string[]) => ipcRenderer.invoke('files:inspect', filePaths),
@@ -53,6 +58,8 @@ const api: CommandDeckAPI = {
   removeProject: (projectId: string) => ipcRenderer.invoke('project:remove', projectId),
   renameProject: (projectId: string, displayName: string) =>
     ipcRenderer.invoke('project:rename', projectId, displayName),
+  setProjectWorkflowMode: (projectId, mode) =>
+    ipcRenderer.invoke('project:set-workflow-mode', projectId, mode),
   toggleProjectCollapsed: (projectId: string, collapsed: boolean) =>
     ipcRenderer.invoke('project:collapse', projectId, collapsed),
   reorderProjects: (orderedProjectIds: string[]) =>

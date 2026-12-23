@@ -4,14 +4,21 @@ import os from 'node:os';
 import path from 'node:path';
 import { estimateCostUsd, formatTokens, formatUsd } from '../shared/pricing';
 import { getDiscordProjectLabel } from '../shared/projectName';
+import { formatDiscordModelAndEffort, type ModelDisplayContext } from '../shared/modelDisplay';
+import type { CodexModelInfo } from '../shared/codex';
+import type { ModelCatalog } from '../shared/modelCatalog';
 import type {
   DiscordRpcActivityState,
   DiscordRpcSettings,
   DiscordRpcStatus,
-  ProviderId,
   Session,
 } from '../shared/types';
 import type { LocalStore } from './store';
+
+export interface DiscordRpcModelSources {
+  getModelCatalog?: () => ModelCatalog;
+  getCodexModels?: () => readonly CodexModelInfo[];
+}
 
 const OP_HANDSHAKE = 0;
 const OP_FRAME = 1;
@@ -53,27 +60,6 @@ function getIpcPipePath(index: number): string {
     process.env.TEMP ||
     os.tmpdir();
   return path.join(base, `discord-ipc-${index}`);
-}
-
-function prettifyModel(provider: ProviderId, model: string): string {
-  const lower = (model || '').toLowerCase();
-  if (provider === 'claude') {
-    if (lower.includes('fable')) return 'Claude Fable';
-    if (lower.includes('opus')) return 'Claude Opus';
-    if (lower.includes('sonnet')) return 'Claude Sonnet';
-    if (lower.includes('haiku')) return 'Claude Haiku';
-    return model || 'Claude';
-  }
-  if (provider === 'antigravity' || provider === 'gemini') {
-    if (lower.includes('neon')) return 'Gemini 4 Neon';
-    if (lower.includes('carbon')) return 'Gemini 4 Carbon';
-    if (lower.includes('hydrogen')) return 'Gemini 4 Hydrogen';
-    if (lower.includes('helium')) return 'Gemini Helium';
-    return model || 'Gemini';
-  }
-  // Ollama / Local Qwen — strip hf.co/author/ and any local folder path
-  const short = (model || 'Local Qwen').split(/[\\/]/).pop() || 'Local Qwen';
-  return `${short.slice(0, 28)} (Local)`;
 }
 
 function classifyToolAction(toolName: string): { label: string; activityState: DiscordRpcActivityState } {
@@ -124,6 +110,7 @@ function truncate128(text: string): string {
 
 export class DiscordRpcService {
   private readonly store: LocalStore;
+  private modelSources: DiscordRpcModelSources;
   private socket: net.Socket | null = null;
   private ready = false;
   private connecting = false;
@@ -138,8 +125,21 @@ export class DiscordRpcService {
   private lastError = '';
   private discordUsername = '';
 
-  constructor(store: LocalStore) {
+  constructor(store: LocalStore, modelSources: DiscordRpcModelSources = {}) {
     this.store = store;
+    this.modelSources = modelSources;
+  }
+
+  setModelSources(modelSources: DiscordRpcModelSources): void {
+    this.modelSources = modelSources;
+    this.schedulePresenceUpdate(false);
+  }
+
+  private getModelDisplayContext(): ModelDisplayContext {
+    return {
+      modelCatalog: this.modelSources.getModelCatalog?.(),
+      codexModels: this.modelSources.getCodexModels?.(),
+    };
   }
 
   private getConfig(): DiscordRpcSettings {
@@ -171,6 +171,10 @@ export class DiscordRpcService {
   }
 
   notifyProjectRenamed(): void {
+    this.schedulePresenceUpdate(true);
+  }
+
+  notifySessionConfigChanged(): void {
     this.schedulePresenceUpdate(true);
   }
 
@@ -264,7 +268,7 @@ export class DiscordRpcService {
 
     if (focusSession) {
       if (cfg.showModel) {
-        stateParts.push(prettifyModel(focusSession.provider, focusSession.model));
+        stateParts.push(formatDiscordModelAndEffort(focusSession, this.getModelDisplayContext()));
       }
       if (cfg.showTokens) {
         const u = focusSession.totalUsage;
