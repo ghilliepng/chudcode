@@ -4,14 +4,20 @@ import assert from 'node:assert/strict';
 import {
   filterModelOptions,
   filterUsageLimits,
+  isPrimaryProviderConfirmed,
+  isPrimaryProviderOffered,
   isProviderConfirmed,
   isProviderDisconnected,
   isProviderOffered,
   offeredProviderSet,
   pickDraftModel,
+  primaryOfferedProviderSet,
+  providerConnectionLabel,
   providerConnectionNotice,
 } from '../../shared/providerAvailability';
 import { buildProviderUsageBlocks } from '../../src/components/usage/statusCardUsage';
+import { buildChudLimitPools } from '../../src/components/usage/usageLimits';
+import { parseClaudeAuthStatus } from '../../shared/claudePlan';
 import { resolveAvailableModels } from '../../src/components/roadmap/roadmapDashboard.logic';
 import { DEFAULT_BUDGETS } from '../../shared/pricing';
 import type { ProviderConnectionState, ProviderId, ProviderStatus, UsageAnalyticsResponse } from '../../shared/types';
@@ -19,13 +25,22 @@ import type { ProviderConnectionState, ProviderId, ProviderStatus, UsageAnalytic
 const T = 1_800_000_000_000;
 const AMONG = ['claude', 'antigravity', 'codex'] as const;
 
-function status(provider: ProviderId, state: ProviderConnectionState, extra: { seen?: boolean; available?: boolean } = {}): ProviderStatus {
+function status(
+  provider: ProviderId,
+  state: ProviderConnectionState,
+  extra: { seen?: boolean; available?: boolean; viaAddedProfile?: boolean } = {}
+): ProviderStatus {
   return {
     provider,
     label: provider,
     available: extra.available ?? state !== 'not_installed',
     installHint: '',
-    connection: { state, checkedAt: T, ...(extra.seen ?? state === 'connected' ? { lastConnectedAt: T } : {}) },
+    connection: {
+      state,
+      checkedAt: T,
+      ...(extra.seen ?? state === 'connected' ? { lastConnectedAt: T } : {}),
+      ...(extra.viaAddedProfile ? { viaAddedProfile: true } : {}),
+    },
   };
 }
 
@@ -158,5 +173,87 @@ describe('provider availability', () => {
     const old: ProviderStatus[] = [{ provider: 'claude', label: 'Claude', available: true, installHint: '' }];
     assert.equal(isProviderOffered(old, 'claude'), true);
     assert.equal(isProviderOffered(old, 'antigravity'), false);
+  });
+
+  test('signed-out primary + added Claude profile offers Claude models while keeping default-account roadmap/limits accurate', () => {
+    const addedClaudeWithCodex = [
+      status('claude', 'connected', { viaAddedProfile: true }),
+      status('antigravity', 'signed_out'),
+      status('codex', 'connected'),
+    ];
+    // General pickers & draft models offer Claude because the added profile is signed in.
+    assert.equal(isProviderOffered(addedClaudeWithCodex, 'claude'), true);
+    assert.equal(isProviderConfirmed(addedClaudeWithCodex, 'claude'), true);
+    assert.equal(isProviderDisconnected(addedClaudeWithCodex, 'claude'), false);
+    assert.deepEqual(providersIn(filterModelOptions(MODELS, addedClaudeWithCodex, MODELS[0])), ['claude', 'codex']);
+    assert.equal(providerConnectionLabel(addedClaudeWithCodex[0]), 'Signed in (added account)');
+
+    // Chat on the added profile has no warning; chat on this PC's signed-out login gets the sign-in notice.
+    assert.equal(providerConnectionNotice(addedClaudeWithCodex[0], { claudeAccountId: 'work-id' }), null);
+    const mainChatNotice = providerConnectionNotice(addedClaudeWithCodex[0]);
+    assert.equal(mainChatNotice?.action, 'login');
+    assert.match(mainChatNotice?.text || '', /added Claude account/);
+
+    // Default-account-only Roadmap workers and main-login limits exclude added-profile-only Claude.
+    assert.equal(isPrimaryProviderOffered(addedClaudeWithCodex, 'claude'), false);
+    assert.equal(isPrimaryProviderConfirmed(addedClaudeWithCodex, 'claude'), false);
+    assert.deepEqual([...primaryOfferedProviderSet(addedClaudeWithCodex, AMONG)!], ['codex']);
+    const dash = resolveAvailableModels(primaryOfferedProviderSet(addedClaudeWithCodex, AMONG));
+    assert.deepEqual(dash.models, ['astra']);
+    assert.deepEqual(filterUsageLimits(LIMITS, addedClaudeWithCodex).map((l) => l.id), ['codex:weekly']);
+    assert.deepEqual(usageTitles(addedClaudeWithCodex), ['GPT (Codex)']);
+  });
+
+  test('Claude-only Pro with stale CLI limits vs live limits and three-provider filtering', () => {
+    const proPlan = parseClaudeAuthStatus(
+      { loggedIn: true, authMethod: 'claude.ai', subscriptionType: 'pro', email: 'pro@example.com' },
+      T,
+      (s) => s
+    );
+    const bar = { label: 'x', pctLeft: 65, paceLeftPct: 50, usedUsd: 0, capUsd: 0, usedTokens: 0, resetInMs: 60_000 };
+    const summary = {
+      limits: [
+        { ...bar, id: 'claude:session', provider: 'claude' as const },
+        { ...bar, id: 'claude:main', provider: 'claude' as const, estimated: true },
+        { ...bar, id: 'antigravity:main', provider: 'antigravity' as const },
+        { ...bar, id: 'codex:weekly', provider: 'codex' as const },
+      ],
+    } as unknown as UsageAnalyticsResponse;
+
+    const proBlocks = buildProviderUsageBlocks({
+      usageSummary: summary,
+      ledger: [],
+      settings: { budgets: DEFAULT_BUDGETS },
+      nowTick: T,
+      usageCapturedAt: T,
+      claudePlan: proPlan,
+      providerStatuses: claudeOnly,
+    });
+    assert.equal(proBlocks.length, 1);
+    assert.equal(proBlocks[0].planSubtitle, 'Claude Pro');
+    assert.equal(proBlocks[0].primarySlots[0].pctUsed, 35);
+    assert.equal(proBlocks[0].primarySlots[1].pctUsed, null); // estimated bar never shows a fake %
+
+    const stalePools = buildChudLimitPools(
+      [{ id: 'five_hour', label: '5-hour', usedPct: 35, leftPct: 65, resetsAt: new Date(T + 3_600_000).toISOString() }],
+      filterUsageLimits(summary.limits, claudeOnly),
+      T,
+      true
+    );
+    assert.equal(stalePools.length, 1);
+    assert.equal(stalePools[0].driver, 'claudeAgent');
+    assert.equal(stalePools[0].windows[0].estimated, true);
+
+    const allBlocks = buildProviderUsageBlocks({
+      usageSummary: summary,
+      ledger: [],
+      settings: { budgets: DEFAULT_BUDGETS },
+      nowTick: T,
+      usageCapturedAt: T,
+      claudePlan: proPlan,
+      providerStatuses: allThree,
+    });
+    assert.deepEqual(allBlocks.map((b) => b.title), ['Claude', 'Gemini', 'GPT (Codex)']);
+    assert.equal(allBlocks[0].planSubtitle, 'Claude Pro');
   });
 });

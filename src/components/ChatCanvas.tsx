@@ -3981,7 +3981,9 @@ const ChatCanvasInner: React.FC<Props> = ({
   }, [providerStatuses]);
 
   const currentProviderStatus = session ? statusMap.get(session.provider) : undefined;
-  const connectionNotice = providerConnectionNotice(currentProviderStatus);
+  const connectionNotice = providerConnectionNotice(currentProviderStatus, {
+    claudeAccountId: session?.claudeAccountId,
+  });
   const nothingConnected =
     providerStatuses.length > 0 &&
     providerStatuses.every(

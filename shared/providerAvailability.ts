@@ -38,6 +38,26 @@ export function isProviderConfirmed(statuses: Statuses, provider: ProviderId): b
   return (c.state === 'unverified' || c.state === 'checking') && c.lastConnectedAt !== undefined;
 }
 
+/**
+ * Like isProviderOffered, but excludes added-profile-only Claude (for default-account-only surfaces
+ * such as Roadmap workers, which run on this PC's own `~/.claude` login).
+ */
+export function isPrimaryProviderOffered(statuses: Statuses, provider: ProviderId): boolean {
+  const s = statusOf(statuses, provider);
+  if (s?.connection?.viaAddedProfile) return false;
+  return isProviderOffered(statuses, provider);
+}
+
+/**
+ * Like isProviderConfirmed, but excludes added-profile-only Claude (for default-account-only
+ * limits, burndown, and plan displays tied to this PC's own `~/.claude` login).
+ */
+export function isPrimaryProviderConfirmed(statuses: Statuses, provider: ProviderId): boolean {
+  const s = statusOf(statuses, provider);
+  if (s?.connection?.viaAddedProfile) return false;
+  return isProviderConfirmed(statuses, provider);
+}
+
 /** Known for certain to be unusable: signed out or not installed. False while loading or unsure. */
 export function isProviderDisconnected(statuses: Statuses, provider: ProviderId): boolean {
   const s = statusOf(statuses, provider);
@@ -53,6 +73,14 @@ export function offeredProviderSet<P extends ProviderId>(statuses: Statuses, amo
   return out;
 }
 
+/** Like offeredProviderSet, for default-account-only surfaces (Roadmap workers). */
+export function primaryOfferedProviderSet<P extends ProviderId>(statuses: Statuses, among: readonly P[]): ReadonlySet<P> | null {
+  if (statuses.length === 0) return null;
+  const out = new Set(among.filter((p) => isPrimaryProviderOffered(statuses, p)));
+  if (out.size === 0 && among.some((p) => statusOf(statuses, p)?.connection?.state === 'checking')) return null;
+  return out;
+}
+
 /** Picker rows: offered providers only. A chat on another one keeps showing just its own model. */
 export function filterModelOptions<T extends { provider: ProviderId; model: string }>(
   options: readonly T[],
@@ -64,9 +92,9 @@ export function filterModelOptions<T extends { provider: ProviderId; model: stri
   );
 }
 
-/** Quota bars of confirmed accounts only (cached or estimated bars of other providers are dropped). */
+/** Quota bars of confirmed primary accounts only (cached or estimated bars of other providers are dropped). */
 export function filterUsageLimits<T extends Pick<UsageLimitBar, 'provider'>>(limits: readonly T[], statuses: Statuses): T[] {
-  return limits.filter((l) => isProviderConfirmed(statuses, l.provider === 'gemini' ? 'antigravity' : l.provider));
+  return limits.filter((l) => isPrimaryProviderConfirmed(statuses, l.provider === 'gemini' ? 'antigravity' : l.provider));
 }
 
 const FALLBACK_MODELS: readonly { provider: ProviderId; model: string }[] = [
@@ -97,9 +125,17 @@ export function pickDraftModel(input: {
 
 /** What a chat on this provider shows above its messages, with the setup step that fixes it. */
 export function providerConnectionNotice(
-  status: ProviderStatus | undefined
+  status: ProviderStatus | undefined,
+  opts?: { claudeAccountId?: string }
 ): { text: string; action: 'install' | 'login'; actionLabel: string } | null {
   if (!status) return null;
+  if (status.provider === 'claude' && status.connection?.viaAddedProfile && !opts?.claudeAccountId) {
+    return {
+      text: "This PC's Claude login isn't signed in. This chat is kept: sign in to continue it, or start a new chat on your added Claude account.",
+      action: 'login',
+      actionLabel: 'Sign in',
+    };
+  }
   if (status.connection?.state === 'signed_out') {
     return {
       text: `${status.label} isn't signed in. This chat is kept: sign in to continue it, or pick another model.`,
@@ -122,7 +158,7 @@ export function providerConnectionLabel(status: ProviderStatus): string {
   if (status.provider === 'ollama' || !status.connection) return status.available ? 'Detected' : 'Not found';
   switch (status.connection.state) {
     case 'connected':
-      return 'Signed in';
+      return status.connection.viaAddedProfile ? 'Signed in (added account)' : 'Signed in';
     case 'signed_out':
       return 'Not signed in';
     case 'not_installed':

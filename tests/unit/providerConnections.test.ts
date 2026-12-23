@@ -12,8 +12,10 @@ import {
   type ProviderConnectionDeps,
   type StatusCommandResult,
 } from '../../electron/providerConnections';
+import { ClaudeAccountsService } from '../../electron/claudeAccounts';
+import { DEFAULT_BUDGETS, DEFAULT_PRICING } from '../../shared/pricing';
 import type { CodexState, CodexStatus } from '../../shared/codex';
-import type { ProviderId, ProviderStatus } from '../../shared/types';
+import type { AppSettings, ProviderId, ProviderStatus } from '../../shared/types';
 
 const IN: StatusCommandResult = { code: 0, stdout: '{"loggedIn":true,"email":"someone@example.com"}', stderr: '' };
 const CLAUDE_OUT: StatusCommandResult = { code: 1, stdout: '{"loggedIn":false}', stderr: '' };
@@ -186,6 +188,118 @@ describe('provider connections', () => {
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(world.commands.length, ran);
     service.dispose();
+  });
+
+  test('signed-out primary login + signed-in added Claude profile connects viaAddedProfile and refreshes on profile changes', async () => {
+    let settings = {
+      customCliPaths: {},
+      budgets: DEFAULT_BUDGETS,
+      pricing: DEFAULT_PRICING,
+    } as unknown as AppSettings;
+    let workLoggedIn = true;
+    let workEmail = 'work@example.com';
+    const accounts = new ClaudeAccountsService({
+      dataDir,
+      getSettings: () => settings,
+      updateSettings: (patch) => {
+        settings = { ...settings, ...patch };
+      },
+      sessions: () => [],
+      getSession: () => undefined,
+      isBusy: () => false,
+      releaseIdle: () => {},
+      saveSession: () => {},
+      resolveLaunch: async () => ({ exe: 'claude', prefixArgs: [] }),
+      liveUsage: async () => null,
+      onChanged: () => {},
+      runAuth: async (_launch, args, env) => {
+        if (args[1] === 'logout') {
+          workLoggedIn = false;
+          return { code: 0, stdout: '' };
+        }
+        const isWork = Boolean(env.CLAUDE_CONFIG_DIR);
+        if (isWork && workLoggedIn) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              loggedIn: true,
+              email: workEmail,
+              subscriptionType: 'pro',
+              configDirectory: env.CLAUDE_CONFIG_DIR,
+            }),
+          };
+        }
+        return { code: 1, stdout: '{"loggedIn":false}' };
+      },
+      openTerminal: async () => ({ ok: true }),
+    });
+
+    const added = await accounts.act({ type: 'add', label: 'Work' });
+    assert.equal(added.ok, true);
+    const workId = settings.claudeAccounts![0].id;
+
+    const { world, service } = setup(
+      { answers: { claude: CLAUDE_OUT, antigravity: AGY_OUT }, codex: 'signed_out' },
+      { hasSignedInClaudeProfile: (force) => accounts.hasSignedInAddedAccount(force) }
+    );
+
+    // Primary login is signed out, but added Work profile is signed in -> connected viaAddedProfile.
+    const first = await service.getStatuses(true);
+    const claudeConn = first.find((s) => s.provider === 'claude')!.connection!;
+    assert.equal(claudeConn.state, 'connected');
+    assert.equal(claudeConn.viaAddedProfile, true);
+    assert.equal(states(first).antigravity, 'signed_out');
+    assert.equal(states(first).codex, 'signed_out');
+
+    // Signing out the added profile + refreshing flips Claude to signed_out and clears viaAddedProfile.
+    world.changes.length = 0;
+    const outRes = await accounts.act({ type: 'logout', id: workId });
+    assert.equal(outRes.ok, true);
+    const afterLogout = await service.refreshProvider('claude', false);
+    const connAfterLogout = afterLogout.find((s) => s.provider === 'claude')!.connection!;
+    assert.equal(connAfterLogout.state, 'signed_out');
+    assert.equal(connAfterLogout.viaAddedProfile, undefined);
+    assert.equal(connAfterLogout.lastConnectedAt, undefined);
+    assert.equal(world.changes.length, 1);
+
+    // Signing Work back in under a different email pauses it (pendingEmail) and does NOT count as connected until confirmed.
+    workLoggedIn = true;
+    workEmail = 'other@example.com';
+    const whilePending = await service.refreshProvider('claude', true);
+    assert.equal(whilePending.find((s) => s.provider === 'claude')!.connection!.state, 'signed_out');
+    assert.equal(settings.claudeAccounts![0].pendingEmail, 'other@example.com');
+
+    await accounts.act({ type: 'confirm-login', id: workId });
+    const afterConfirm = await service.refreshProvider('claude', false);
+    assert.equal(afterConfirm.find((s) => s.provider === 'claude')!.connection!.state, 'connected');
+    assert.equal(afterConfirm.find((s) => s.provider === 'claude')!.connection!.viaAddedProfile, true);
+
+    // When primary login later signs in, viaAddedProfile clears and onConnected fires for primary limits.
+    world.connected.length = 0;
+    world.changes.length = 0;
+    world.answers.claude = IN;
+    const afterPrimaryLogin = await service.refreshProvider('claude', true);
+    const connPrimary = afterPrimaryLogin.find((s) => s.provider === 'claude')!.connection!;
+    assert.equal(connPrimary.state, 'connected');
+    assert.equal(connPrimary.viaAddedProfile, undefined);
+    assert.equal(world.changes.length, 1);
+    assert.deepEqual(world.connected, ['claude']);
+  });
+
+  test('old Claude CLI does not invoke added-profile auth checks', async () => {
+    let called = 0;
+    const { service } = setup(
+      { versions: { claude: '2.1.40', antigravity: '1.6.3', codex: 'codex-cli 0.178.0' } },
+      {
+        hasSignedInClaudeProfile: async () => {
+          called++;
+          return true;
+        },
+      }
+    );
+    const list = await service.getStatuses(true);
+    assert.equal(list.find((s) => s.provider === 'claude')!.connection!.state, 'unverified');
+    assert.equal(called, 0);
   });
 });
 

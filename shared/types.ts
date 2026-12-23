@@ -851,6 +851,12 @@ export interface ProviderConnection {
   lastConnectedAt?: number;
   /** Why the sign-in couldn't be checked. */
   message?: string;
+  /**
+   * Claude only: true when `state === 'connected'` comes from an added Claude profile while this
+   * PC's own (`~/.claude`) login is not signed in. Default-account-only surfaces (roadmap workers,
+   * main-login limits and burndown) check `isPrimaryProviderOffered` / `isPrimaryProviderConfirmed`.
+   */
+  viaAddedProfile?: boolean;
 }
 
 export interface ProviderStatus {

@@ -403,10 +403,14 @@ const providerConnections: ProviderConnectionService = new ProviderConnectionSer
       : provider === 'claude' || provider === 'antigravity'
         ? analytics.lastLiveReadingAt(provider)
         : undefined,
+  hasSignedInClaudeProfile: (force) => claudeAccounts.hasSignedInAddedAccount(force),
   onChange: (providerStatuses) => broadcast({ type: 'provider-status', providerStatuses }),
   onConnected: (provider) => {
     if (provider === 'antigravity') void analytics.refreshGeminiLive(0).catch(() => {});
-    if (provider === 'claude') logClaudeLimits();
+    if (provider === 'claude') {
+      const claudeConn = providerConnections.current().find((s) => s.provider === 'claude')?.connection;
+      if (!claudeConn?.viaAddedProfile) logClaudeLimits();
+    }
     // The model list was read at startup, before this account was there; the event makes the window re-read it.
     if (provider === 'claude' || provider === 'antigravity') {
       void modelCatalog.refresh().then(() => broadcast({ type: 'provider-status', providerStatuses: providerConnections.current() }));
@@ -447,6 +451,7 @@ const claudeAccounts = new ClaudeAccountsService({
   onChanged: () => {
     const { claudeAccounts: list, defaultClaudeAccountId } = store.getSettings();
     rendererEvents.push({ type: 'claude-accounts-changed', claudeAccounts: list, defaultClaudeAccountId });
+    void providerConnections.refreshProvider('claude', false).catch(() => {});
   },
 });
 setClaudeUsageProbe(() => claudeAccounts.probeMainUsage());
@@ -481,6 +486,7 @@ const claudePlan = new ClaudePlanService({
   onAccountChanged: () => {
     resetClaudeUsageCache();
     analytics.claudeUnavailable();
+    void providerConnections.refreshProvider('claude', true).catch(() => {});
   },
 });
 // Claude-desktop-compatible session tools (ccd_session / ccd_session_mgmt), served in-process.
@@ -1671,11 +1677,19 @@ function registerIpcHandlers(): void {
   handle('usage:import-claude', () => importClaudeLocalHistory(store));
   handle('usage:analytics', (_e, req: UsageAnalyticsRequest) => analytics.getAnalytics(req));
   handle('claude:usage', () => getClaudeUsage());
-  handle('claude-accounts:list', (_e, force?: boolean) => claudeAccounts.list(force === true));
+  handle('claude-accounts:list', async (_e, force?: boolean) => {
+    const accounts = await claudeAccounts.list(force === true);
+    if (force === true) void providerConnections.refreshProvider('claude', false).catch(() => {});
+    return accounts;
+  });
   handle('claude-accounts:act', async (event, raw: unknown) => {
     const action = parseClaudeAccountAction(raw);
     if (!action) return { ok: false, error: 'Unsupported action.', accounts: await claudeAccounts.list() };
-    if (action.type !== 'add' || !action.existingFolder) return claudeAccounts.act(action);
+    if (action.type !== 'add' || !action.existingFolder) {
+      const res = await claudeAccounts.act(action);
+      if (action.type === 'login' && res.ok) providerConnections.watch('claude');
+      return res;
+    }
     const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
     const picked = win
       ? await dialog.showOpenDialog(win, { title: "Select the account's Claude config folder", properties: ['openDirectory', 'showHiddenFiles'] })

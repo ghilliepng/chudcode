@@ -84,8 +84,8 @@ import {
   isProviderConfirmed,
   isProviderDisconnected,
   isProviderOffered,
-  offeredProviderSet,
   pickDraftModel,
+  primaryOfferedProviderSet,
 } from '../shared/providerAvailability';
 import { resolveVoiceSettings } from '../shared/voice';
 import { sessionActivityWithDescendants } from '../shared/roadmapSession';
@@ -2432,7 +2432,7 @@ export default function App() {
     return shells;
   }, [showHome, sessions, pendingConfirmations]);
   const roadmapProviders = useMemo<ReadonlySet<RoadmapProviderId> | null>(
-    () => offeredProviderSet(providerStatuses, ['claude', 'antigravity', 'codex'] as const),
+    () => primaryOfferedProviderSet(providerStatuses, ['claude', 'antigravity', 'codex'] as const),
     [providerStatuses]
   );
   const roadmapVoice = useMemo(() => resolveVoiceSettings(settings.voiceDictation), [settings.voiceDictation]);

@@ -292,6 +292,25 @@ export class ClaudeAccountsService {
     return this.views();
   }
 
+  /**
+   * True when at least one active, usable added Claude profile is currently signed in.
+   * Checks only added profiles (never redundantly re-probing this PC's own `~/.claude` login).
+   */
+  async hasSignedInAddedAccount(force = false): Promise<boolean> {
+    const added = activeClaudeAccounts(this.deps.getSettings());
+    if (added.length === 0) return false;
+    await Promise.all(
+      added.map((a) => {
+        const cached = this.statuses.get(a.id);
+        return !force && cached && this.now() - cached.at < STATUS_TTL_MS ? undefined : this.refreshStatus(a.id);
+      })
+    );
+    return activeClaudeAccounts(this.deps.getSettings()).some((a) => {
+      if (a.pendingEmail) return false;
+      return this.statuses.get(a.id)?.status?.loggedIn === true;
+    });
+  }
+
   private views(): ClaudeAccountView[] {
     const settings = this.deps.getSettings();
     const defaultId = settings.defaultClaudeAccountId || MAIN_CLAUDE_ACCOUNT;

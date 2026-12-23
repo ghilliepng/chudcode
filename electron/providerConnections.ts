@@ -34,6 +34,8 @@ export interface ProviderConnectionDeps {
   getCodexStatus: (force: boolean) => Promise<CodexStatus>;
   /** When this account's quota was last read live (proof of an account when the CLI can't be asked). */
   lastLiveReadingAt?: (provider: ProviderId) => number | undefined;
+  /** True when at least one active, usable added Claude profile is signed in (checked when the main login isn't). */
+  hasSignedInClaudeProfile?: (force: boolean) => Promise<boolean>;
   /** A connection changed: the full, current status list. */
   onChange?: (statuses: ProviderStatus[]) => void;
   /** A provider that wasn't connected before now is. */
@@ -173,6 +175,12 @@ export class ProviderConnectionService {
     this.set('codex', state, message);
   }
 
+  /** Re-checks one provider now (e.g. after an added Claude profile changed). */
+  async refreshProvider(provider: ProviderId, force = true): Promise<ProviderStatus[]> {
+    await this.checkOne(provider, force);
+    return this.current();
+  }
+
   /** After a setup window opened: check that provider every few seconds until it connects (at most 10 minutes). */
   watch(provider: ProviderId): void {
     if (provider === 'ollama' || provider === 'gemini') return;
@@ -203,7 +211,7 @@ export class ProviderConnectionService {
 
   private refresh(force: boolean): Promise<void> {
     if (this.refreshInflight) return this.refreshInflight;
-    this.refreshInflight = Promise.all([this.probe('claude'), this.probe('antigravity'), this.checkCodex(force)])
+    this.refreshInflight = Promise.all([this.probe('claude', force), this.probe('antigravity', force), this.checkCodex(force)])
       .then(() => {
         this.refreshedAt = this.now();
       })
@@ -213,12 +221,12 @@ export class ProviderConnectionService {
     return this.refreshInflight;
   }
 
-  private async checkOne(provider: ProviderId): Promise<void> {
+  private async checkOne(provider: ProviderId, force = true): Promise<void> {
     if (provider === 'codex') await this.checkCodex(true);
     const bin = await this.deps.resolveBinary(provider, true);
     const known = this.base.find((s) => s.provider === provider);
     if (bin?.launch && !known?.available) this.setBase(await this.deps.getBaseStatuses(true));
-    if (provider !== 'codex') await this.probe(provider);
+    if (provider !== 'codex') await this.probe(provider, force);
   }
 
   private async checkCodex(force: boolean): Promise<void> {
@@ -229,7 +237,7 @@ export class ProviderConnectionService {
     }
   }
 
-  private async probe(provider: ProviderId): Promise<void> {
+  private async probe(provider: ProviderId, force = false): Promise<void> {
     const command = STATUS_COMMANDS[provider];
     if (!command) return;
     const bin = await this.deps.resolveBinary(provider, false).catch(() => null);
@@ -241,8 +249,9 @@ export class ProviderConnectionService {
       this.set(provider, 'unverified', bin.error);
       return;
     }
+    const supportsStatus = versionAtLeast(bin.version, command.since);
     let result: ProbeResult;
-    if (!versionAtLeast(bin.version, command.since)) {
+    if (!supportsStatus) {
       result = { state: 'unverified', message: 'This CLI version has no sign-in check. Update the CLI.' };
     } else {
       const res = await this.run(bin.launch.exe, [...bin.launch.prefixArgs, ...command.args], provider);
@@ -252,7 +261,15 @@ export class ProviderConnectionService {
       const readAt = this.deps.lastLiveReadingAt?.(provider);
       if (readAt && this.now() - readAt < LIVE_READING_MAX_AGE_MS) result = { state: 'connected' };
     }
-    this.set(provider, result.state, result.message);
+    let viaAddedProfile = false;
+    if (provider === 'claude' && result.state !== 'connected' && supportsStatus && this.deps.hasSignedInClaudeProfile) {
+      const addedConnected = await this.deps.hasSignedInClaudeProfile(force).catch(() => false);
+      if (addedConnected) {
+        result = { state: 'connected' };
+        viaAddedProfile = true;
+      }
+    }
+    this.set(provider, result.state, result.message, viaAddedProfile);
   }
 
   /** CLI detection results: what is missing is known at once, what is found still has to be asked. */
@@ -273,7 +290,7 @@ export class ProviderConnectionService {
     }
   }
 
-  private set(provider: ProviderId, state: ProviderConnectionState, message?: string): void {
+  private set(provider: ProviderId, state: ProviderConnectionState, message?: string, viaAddedProfile = false): void {
     const prev = this.connections.get(provider);
     // A check that got no answer doesn't undo a definite "signed out".
     if (state === 'unverified' && prev?.state === 'signed_out') return;
@@ -281,16 +298,20 @@ export class ProviderConnectionService {
     if (state === 'connected') this.lastConnectedAt[provider] = this.now();
     else if (state === 'signed_out') delete this.lastConnectedAt[provider];
     const lastConnectedAt = this.lastConnectedAt[provider];
+    const nextVia = state === 'connected' && viaAddedProfile ? true : undefined;
     this.connections.set(provider, {
       state,
       checkedAt: this.now(),
       ...(lastConnectedAt !== undefined ? { lastConnectedAt } : {}),
       ...(message ? { message } : {}),
+      ...(nextVia ? { viaAddedProfile: true } : {}),
     });
     if ((knownBefore === undefined) !== (lastConnectedAt === undefined)) this.save();
-    if (prev?.state === state && prev.message === message) return;
+    if (prev?.state === state && prev.message === message && prev.viaAddedProfile === nextVia) return;
     if (this.base.length > 0) this.deps.onChange?.(this.current());
-    if (state === 'connected' && knownBefore === undefined) this.deps.onConnected?.(provider);
+    if (state === 'connected' && (knownBefore === undefined || (prev?.viaAddedProfile === true && !nextVia))) {
+      this.deps.onConnected?.(provider);
+    }
   }
 
   private load(): Partial<Record<ProviderId, number>> {

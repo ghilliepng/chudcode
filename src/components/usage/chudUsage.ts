@@ -5,7 +5,7 @@
  */
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { ClaudeUsageSnapshot } from '../../../shared/types';
-import { filterUsageLimits, isProviderConfirmed } from '../../../shared/providerAvailability';
+import { filterUsageLimits, isPrimaryProviderConfirmed } from '../../../shared/providerAvailability';
 import { useRoadmapHost } from '../roadmap/roadmapHost';
 import { buildChudLimitPools, dailyTotalsFromSeries, type DailyTotals, type LimitPool } from './usageLimits';
 
@@ -70,15 +70,16 @@ export function useUsage(): ChudUsage {
 
   const summary = host.usageSummary;
   const statuses = host.providerStatuses;
+  const claudePrimaryConfirmed = isPrimaryProviderConfirmed(statuses, 'claude');
   const pools = useMemo(
     () =>
       buildChudLimitPools(
-        isProviderConfirmed(statuses, 'claude') ? (claude?.limits ?? null) : null,
+        claudePrimaryConfirmed ? (claude?.limits ?? null) : null,
         filterUsageLimits(summary?.limits ?? [], statuses),
         now,
         claude?.source === 'cached'
       ),
-    [claude, summary, statuses, now]
+    [claude, claudePrimaryConfirmed, summary, statuses, now]
   );
   const daily = useMemo(() => dailyTotalsFromSeries(summary?.series ?? []), [summary]);
 
@@ -92,5 +93,11 @@ export function useUsage(): ChudUsage {
     }
   };
 
-  return { pools, daily, isPending: pending, isPartial: !summary || (claude === null && !(summary.limits ?? []).some((b) => b.provider === 'claude')), refresh };
+  return {
+    pools,
+    daily,
+    isPending: pending,
+    isPartial: !summary || (claudePrimaryConfirmed && claude === null && !(summary.limits ?? []).some((b) => b.provider === 'claude' && !b.estimated)),
+    refresh,
+  };
 }
