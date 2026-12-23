@@ -51,6 +51,7 @@ import type { UnreadBadgeState } from '../../shared/threadList';
 import { buildLineageTree } from '../../shared/lineage';
 import { IdleCompactControls, IdleCompactNotice } from './IdleCompactControls';
 import { LineageSection } from './LineageSection';
+import { useClaudePlan } from './hooks/useClaudePlan';
 import {
   USAGE_BAR_CRITICAL_PCT,
   buildProviderUsageBlocks,
@@ -367,6 +368,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
   }, [collapsed, onRefreshUsage]);
 
   // Build real usage blocks for Claude (Session, Weekly, Fable), Gemini, and GPT (Codex) from live usageSummary/ledger
+  const claudePlan = useClaudePlan(!collapsed);
   const providerUsageBlocks = useMemo(
     () =>
       buildProviderUsageBlocks({
@@ -375,8 +377,9 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
         settings,
         nowTick,
         usageCapturedAt: usageCapturedAtRef.current,
+        claudePlan,
       }),
-    [ledger, settings, usageSummary, nowTick]
+    [ledger, settings, usageSummary, nowTick, claudePlan]
   );
 
   // Fallback instant context breakdown before live /context finishes

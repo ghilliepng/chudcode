@@ -570,6 +570,9 @@ export class LocalStore {
         claude: {
           ...DEFAULT_BUDGETS.claude,
           ...(parsed.settings?.budgets?.claude || {}),
+          // Older versions saved "Claude Max" at $100 for everyone
+          planName: DEFAULT_BUDGETS.claude.planName,
+          monthlyFeeUsd: DEFAULT_BUDGETS.claude.monthlyFeeUsd,
           // Migrate old v1 $120 default cap to realistic weekly API-equivalent cap
           budgetCapUsd:
             parsed.settings?.budgets?.claude?.budgetCapUsd === 120

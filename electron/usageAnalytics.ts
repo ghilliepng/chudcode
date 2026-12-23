@@ -409,6 +409,7 @@ export class UsageAnalyticsService {
       const resetInMs = Number.isFinite(resetMs) ? resetMs - now : 0;
       const durationMs = (windowId === 'five_hour' ? 5 : 7 * 24) * 60 * 60 * 1000;
       bar.pctLeft = win.leftPct;
+      delete bar.estimated;
       bar.resetInMs = resetInMs;
       bar.resetAt = resetInMs > 0 ? resetMs : undefined;
       bar.paceLeftPct = resetInMs > 0 ? Math.min(100, (resetInMs / durationMs) * 100) : 100;

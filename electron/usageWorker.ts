@@ -1125,6 +1125,7 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
       usedTokens: sessionUsedTok,
       resetInMs: claude5h ? claude5h.resetInMs : sessionResetInMs,
       resetAt: claude5h ? claude5h.resetAt : cycleActive ? cycleStart + fiveHoursMs : undefined,
+      ...(prov === 'claude' && !claude5h ? { estimated: true } : {}),
       rateLimitMessage: cfg.rateLimitMessage,
     });
 
@@ -1160,6 +1161,7 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
       usedTokens: winUsedTok,
       resetInMs: claude7d ? claude7d.resetInMs : Math.max(0, nextReset - now),
       resetAt: claude7d ? claude7d.resetAt : nextReset,
+      ...(prov === 'claude' && !claude7d ? { estimated: true } : {}),
       rateLimitMessage: cfg.rateLimitMessage,
     });
 
@@ -1220,6 +1222,7 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
             capUsd: fableCap,
             usedTokens: fableUsedTok,
             resetInMs: 0,
+            estimated: true,
           });
         }
       }

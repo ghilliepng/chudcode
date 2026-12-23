@@ -1,5 +1,6 @@
 import type { VoiceDictationSettings, VoiceModelKey } from './voice';
 import type { CodexSkillInfo, CodexStatus } from './codex';
+import type { ClaudePlanSnapshot, OpenClaudeResetPageRequest, OpenClaudeResetPageResult } from './claudePlan';
 import type { ModelCatalog } from './modelCatalog';
 import type {
   GitActionPreviewRequest,
@@ -1107,6 +1108,11 @@ export interface UsageLimitBar {
   /** Absolute epoch ms when this window resets (enables live countdowns & auto-refresh while idle). */
   resetAt?: number;
   rateLimitMessage?: string;
+  /**
+   * Claude bars with no reading from Claude behind them: pctLeft is only local spend against a fixed
+   * dollar cap that fits no particular plan, so don't show it as quota.
+   */
+  estimated?: boolean;
   /** Gemini bars: epoch ms of the last manual /usage entry (absent = never checked). */
   checkedAt?: number;
   /** Where the reading behind checkedAt came from ('agy' = `agy usage`, 'codex' = Codex `account/rateLimits/read`). */
@@ -1300,6 +1306,11 @@ export interface CommandDeckAPI {
   importClaudeHistory: () => Promise<{ importedEntries: number; importedSessions: number }>;
   getUsageAnalytics: (req: UsageAnalyticsRequest) => Promise<UsageAnalyticsResponse>;
   getClaudeUsage: () => Promise<ClaudeUsageSnapshot>;
+  /** Same as getClaudeUsage, but always asks again. */
+  refreshClaudeUsage: () => Promise<ClaudeUsageSnapshot>;
+  getClaudePlan: (force?: boolean) => Promise<ClaudePlanSnapshot>;
+  /** Opens Claude's own usage page for a limit reset, once the user chose the account and confirmed. */
+  openClaudeResetPage: (req: OpenClaudeResetPageRequest) => Promise<OpenClaudeResetPageResult>;
   openAntigravityUsage: () => Promise<{ ok: boolean; error?: string }>;
   saveGeminiUsage: (
     input: GeminiManualUsageInput

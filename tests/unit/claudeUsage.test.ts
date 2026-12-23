@@ -149,6 +149,22 @@ describe('getClaudeUsage', () => {
     assert.equal(asked, 1);
   });
 
+  test('refreshClaudeUsage asks again within the cache time and right after a failure', async () => {
+    let used = 97;
+    usage.setLiveClaudeUsageProvider(async () => ({ five_hour: { utilization: used } }));
+    assert.equal((await usage.getClaudeUsage()).limits[0].leftPct, 3);
+    used = 0;
+    assert.equal((await usage.getClaudeUsage()).limits[0].leftPct, 3, 'cached');
+    assert.equal((await usage.refreshClaudeUsage()).limits[0].leftPct, 100);
+    assert.equal((await usage.getClaudeUsage()).limits[0].leftPct, 100, 'the new reading is cached');
+
+    usage.setLiveClaudeUsageProvider(null);
+    respond = () => new Response('', { status: 500 });
+    await assert.rejects(usage.refreshClaudeUsage());
+    respond = () => Response.json({ five_hour: { utilization: 5 } });
+    assert.equal((await usage.refreshClaudeUsage()).limits[0].leftPct, 95);
+  });
+
   const fallbacks: [string, () => Promise<unknown>][] = [
     ['returns null', async () => null],
     ['lacks the 5-hour and weekly windows', async () => ({ limits: [scoped('Fable', 5)] })],

@@ -143,8 +143,9 @@ export function buildChudLimitPools(
   if (claude && claude.length) {
     pools.push({ driver: 'claudeAgent', accounts: [{}], windows: sort(claude.map((w) => poolWindow(claudeWindow(w), now))) });
   } else {
-    // Plan windows unreadable (signed out, offline): Chud's own Claude bars, marked as estimates.
-    const claudeBars = bars.filter((b) => b.provider === 'claude');
+    // Plan windows unreadable (signed out, offline): the last bars Chud has, marked as estimates.
+    // Bars worked out from local spend alone are left out: their caps fit no particular plan.
+    const claudeBars = bars.filter((b) => b.provider === 'claude' && !b.estimated);
     if (claudeBars.length) {
       pools.push({
         driver: 'claudeAgent',

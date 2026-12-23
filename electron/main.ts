@@ -93,8 +93,9 @@ import {
   AGY_USAGE_WHILE_RUNNING_MIN_INTERVAL_MS,
   UsageAnalyticsService,
 } from './usageAnalytics';
-import { ContextInspectorService } from './contextInspector';
-import { getClaudeUsage, peekClaudeUsage, setLiveClaudeUsageProvider } from '../src/services/claudeUsage';
+import { ContextInspectorService, findClaudeExecutable } from './contextInspector';
+import { ClaudePlanService, runClaudeAuthStatus } from './claudePlan';
+import { getClaudeUsage, peekClaudeUsage, refreshClaudeUsage, setLiveClaudeUsageProvider } from '../src/services/claudeUsage';
 import { liveClaudeRoadmapQuota } from './roadmap/quota';
 import { LimitLog } from './limitLog';
 import { initCrashLogger, logEvent, watchWindow } from './crashLogger';
@@ -392,6 +393,18 @@ const logClaudeLimits = (): void => {
     () => {} // signed out or offline: nothing to record
   );
 };
+/** A new reading right now (the user asked for one), also pushed to the bars. */
+const refreshClaudeLimits = async () => {
+  const snapshot = await refreshClaudeUsage();
+  limitLog.poll(snapshot);
+  analytics.updateClaudeLive(snapshot);
+  return snapshot;
+};
+const claudePlan = new ClaudePlanService({
+  readAuthStatus: () => runClaudeAuthStatus(findClaudeExecutable(store.getSettings().customCliPaths.claude)),
+  refreshUsage: refreshClaudeLimits,
+  openExternal: (url) => shell.openExternal(url),
+});
 // Claude-desktop-compatible session tools (ccd_session / ccd_session_mgmt), served in-process.
 const getClaudeLimitsForTools = async () => (await getClaudeUsage()).limits;
 const getLocalGeminiBarsForTools = async () =>
@@ -1522,6 +1535,9 @@ function registerIpcHandlers(): void {
   handle('usage:import-claude', () => importClaudeLocalHistory(store));
   handle('usage:analytics', (_e, req: UsageAnalyticsRequest) => analytics.getAnalytics(req));
   handle('claude:usage', () => getClaudeUsage());
+  handle('claude:refresh-usage', () => refreshClaudeLimits());
+  handle('claude:plan', (_e, force: unknown) => claudePlan.get(force === true));
+  handle('claude:open-reset-page', (_e, req: unknown) => claudePlan.openResetPage(req));
   handle('antigravity:open-usage', () => analytics.openAntigravityUsage());
   handle('antigravity:save-usage', (_e, input: GeminiManualUsageInput) =>
     analytics.saveGeminiManualUsage(input)
