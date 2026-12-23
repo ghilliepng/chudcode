@@ -8,6 +8,7 @@ import {
   Clock,
   CornerDownRight,
   Download,
+  Eye,
   FileCode2,
   FileText,
   Folder,
@@ -18,6 +19,7 @@ import {
   Monitor,
   MoveHorizontal,
   Palette,
+  PanelRightOpen,
   Paperclip,
   Pencil,
   Plus,
@@ -56,6 +58,7 @@ import type {
   TurnFileDiff,
 } from '../../shared/types';
 import { formatTokens, formatUsd } from '../../shared/pricing';
+import { getProjectDisplayName } from '../../shared/projectName';
 import { claudeSupportsUltracode, composerEffortLevels, effortFor, ultracodeFor } from '../../shared/effort';
 import {
   formatTurnTimestamp,
@@ -100,8 +103,15 @@ import {
   buildSubagentIndex,
   EMPTY_SESSIONS,
   groupMessages,
+  isSubagentSpawn,
+  isSubagentTask,
   subagentsForMessages,
 } from '../utils/chatGrouping';
+import { computeChatCenterExtraRight } from '../utils/chatCenterLayout';
+import {
+  COMPOSER_TEXTAREA_MAX_HEIGHT,
+  computeComposerTextareaSizing,
+} from '../utils/composerSizing';
 
 export interface QueuedPromptItem {
   id: string;
@@ -252,6 +262,7 @@ interface Props {
   };
   onAddProject: () => void;
   onNewProject?: () => void;
+  onRenameProject?: (project: Project) => void;
   onOpenImportClaude: () => void;
   onOpenThemes: () => void;
   onOpenFilePath?: (filePath: string) => void;
@@ -281,6 +292,19 @@ interface Props {
   claudeOnly?: boolean;
   /** Custom empty-thread welcome content when the session has 0 messages. */
   emptyState?: React.ReactNode;
+  /** Read-only view for provider-native subagents (hides the interactive composer). */
+  readOnly?: boolean;
+  /** Compact horizontal padding (used inside the dedicated Lineage side panel). */
+  compactPadding?: boolean;
+  /** Horizontally centre conversation, composer, and New session screen on the full app window. */
+  centerInWindow?: boolean;
+  /** Opens a child/subagent session in the dedicated side panel without navigating away from the parent. */
+  onOpenSubagentPanel?: (sessionId: string) => void;
+  /**
+   * Show subagents inside the conversation (cards, spawning calls, sub-session lists). Off in the main
+   * chat, where the Subagents panel and the sidebar count already show them.
+   */
+  showSubagentActivity?: boolean;
 }
 
 const MODEL_OPTIONS: { provider: ProviderId; model: string; label: string; group: string }[] = [
@@ -369,10 +393,12 @@ const ProviderMark = ProviderIcon;
 
 const ToolRow = React.memo<{
   tool: ToolActivity;
+  isRunningTurn?: boolean;
   onSelectSession: (id: string) => void;
-}>(function ToolRow({ tool, onSelectSession }) {
+}>(function ToolRow({ tool, isRunningTurn = true, onSelectSession }) {
   const [open, setOpen] = useState(false);
-  const isRunning = tool.status === 'running';
+  // Historical turns with an interrupted tool must not spin or tick forever offscreen.
+  const isRunning = isRunningTurn && tool.status === 'running';
   // Running tools tick in a leaf <LiveElapsed>; finished ones show their fixed duration
   const elapsedMs = isRunning
     ? 0
@@ -386,8 +412,8 @@ const ToolRow = React.memo<{
         onClick={() => setOpen((v) => !v)}
         className="flex items-center gap-2 px-2.5 py-1.5 text-[13px] text-slate-300 hover:bg-white/[0.04] cursor-pointer"
       >
-        {tool.status === 'running' ? (
-          <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400 shrink-0" />
+        {isRunning ? (
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-brand-400 shrink-0" />
         ) : tool.status === 'error' ? (
           <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
         ) : (
@@ -655,12 +681,15 @@ type TurnSegment =
   | { kind: 'images'; images: ChatImageAttachment[] };
 
 
-// ---- Inline subagent cards (Claude-desktop style) ----
+// ---- Inline subagent cards (Claude-desktop style), only with showSubagentActivity ----
 // Subagent sessions themselves are passed down as props (each turn gets only its own, so a streaming
 // subagent re-renders just the turn that spawned it); the context holds the stable rest.
 interface SubagentCtxValue {
+  /** Show subagent-spawning calls and their cards in the turns. */
+  showActivity: boolean;
   expanded: Record<string, boolean>;
   toggle: (id: string) => void;
+  onOpenSubagentPanel?: (sessionId: string) => void;
   onZoomImage: (src: string, caption?: string, filePath?: string) => void;
   onOpenFilePath?: (filePath: string) => void;
   onOpenDiffFilePath?: (filePath: string) => void;
@@ -702,7 +731,7 @@ const SubagentCard = React.memo<{ child: Session; tool?: ToolActivity; subagents
         className="flex items-center gap-2 px-3 py-2 text-[13px] text-slate-300 hover:bg-white/[0.04] cursor-pointer"
       >
         {running ? (
-          <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse shrink-0" />
+          <span className="w-2 h-2 rounded-full bg-brand-400 animate-pulse shrink-0" />
         ) : failed ? (
           <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
         ) : (
@@ -718,7 +747,7 @@ const SubagentCard = React.memo<{ child: Session; tool?: ToolActivity; subagents
         )}
         <span
           className={`text-[11.5px] shrink-0 ${
-            running ? 'text-sky-300' : failed ? 'text-rose-300' : 'text-emerald-300/80'
+            running ? 'text-brand-300' : failed ? 'text-rose-300' : 'text-emerald-300/80'
           }`}
         >
           {running ? 'Running' : failed ? 'Error' : 'Done'}
@@ -726,6 +755,20 @@ const SubagentCard = React.memo<{ child: Session; tool?: ToolActivity; subagents
         <span className="font-mono text-[11.5px] text-slate-500 tabular-nums shrink-0">
           {running ? <LiveElapsed since={startedAt} precise intervalMs={500} /> : formatElapsed(elapsedMs, false)}
         </span>
+        {ctx?.onOpenSubagentPanel && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              ctx.onOpenSubagentPanel?.(child.id);
+            }}
+            className="p-0.5 rounded hover:bg-white/15 text-slate-400 hover:text-white shrink-0 transition-colors"
+            title="Open in side panel"
+            aria-label={`Open ${title} in side panel`}
+          >
+            <PanelRightOpen className="w-3.5 h-3.5" />
+          </button>
+        )}
         {isOpen ? (
           <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
         ) : (
@@ -892,8 +935,8 @@ const ActivityBatchSummary = React.memo<{
           onClick={() => setExpanded((v) => !v)}
           className="inline-flex items-center gap-1.5 text-[13.5px] text-slate-400 hover:text-slate-200 transition-colors text-left"
         >
-          {(runningTool || (tools.length === 0 && isActiveRunning)) && (
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400 shrink-0" />
+          {isActiveRunning && (runningTool || tools.length === 0) && (
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-brand-400 shrink-0" />
           )}
           <ActivityHeaderText
             tools={tools}
@@ -954,7 +997,7 @@ const ActivityBatchSummary = React.memo<{
                 {it.text}
               </div>
             ) : (
-              <ToolRow key={it.tool.id} tool={it.tool} onSelectSession={onSelectSession} />
+              <ToolRow key={it.tool.id} tool={it.tool} isRunningTurn={isActiveRunning} onSelectSession={onSelectSession} />
             )
           )}
         </div>
@@ -1036,7 +1079,7 @@ const BackgroundActivityBlock = React.memo<{
           onClick={() => setExpanded((v) => !v)}
           className="inline-flex items-center gap-1.5 text-[13.5px] text-slate-300 hover:text-white transition-colors text-left"
         >
-          <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400 shrink-0" />
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-brand-400 shrink-0" />
           <span className="truncate max-w-[560px] font-medium">{headerLabel}</span>
           <span className="font-mono text-[12px] text-slate-500 tabular-nums shrink-0">
             · <LiveElapsed since={earliestStart} precise />
@@ -1070,7 +1113,7 @@ const BackgroundActivityBlock = React.memo<{
               onClick={() => setExpanded(true)}
               className="flex items-center gap-2 text-[12.5px] text-slate-400 hover:text-slate-200 cursor-pointer py-0.5 transition-colors"
             >
-              <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse shrink-0" />
+              <span className="w-1.5 h-1.5 rounded-full bg-brand-400 animate-pulse shrink-0" />
               <span className="text-slate-200 font-medium shrink-0 max-w-[190px] truncate">
                 {info.role}
               </span>
@@ -1136,7 +1179,7 @@ const BackgroundActivityBlock = React.memo<{
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400 shrink-0" />
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-brand-400 shrink-0" />
                   <span className="text-[13px] font-semibold text-white truncate">
                     {info.role}
                   </span>
@@ -1163,7 +1206,7 @@ const BackgroundActivityBlock = React.memo<{
                 </div>
               </div>
 
-              <div className="text-[12px] font-mono text-sky-200/90 bg-black/30 border border-white/[0.06] rounded px-2.5 py-1.5 truncate">
+              <div className="text-[12px] font-mono text-brand-200/90 bg-black/30 border border-white/[0.06] rounded px-2.5 py-1.5 truncate">
                 {info.stateDetail}
               </div>
 
@@ -1214,10 +1257,15 @@ const BackgroundActivityBlock = React.memo<{
   );
 });
 
-function buildTurnSegments(msgs: ChatMessage[], importedFromClaude?: boolean): TurnSegment[] {
+function buildTurnSegments(
+  msgs: ChatMessage[],
+  importedFromClaude?: boolean,
+  hideSubagentSpawns = false
+): TurnSegment[] {
   const segments: TurnSegment[] = [];
 
   const pushActivity = (item: ActivityItem) => {
+    if (hideSubagentSpawns && item.type === 'tool' && isSubagentSpawn(item.tool)) return;
     const last = segments[segments.length - 1];
     if (last && last.kind === 'activity') {
       if (item.type === 'thinking') {
@@ -1341,10 +1389,20 @@ const AssistantTurnBlock = React.memo<{
 }) {
   const [diffExpanded, setDiffExpanded] = useState(false);
 
-  const segments = useMemo(
-    () => buildTurnSegments(msgs, importedFromClaude),
-    [msgs, importedFromClaude]
-  );
+  const showSubagentActivity = Boolean(React.useContext(SubagentCtx)?.showActivity);
+  const { segments, endsWithReply, subagentCallRunning } = useMemo(() => {
+    const all = buildTurnSegments(msgs, importedFromClaude);
+    const last = all[all.length - 1];
+    const spawns = showSubagentActivity
+      ? []
+      : msgs.flatMap((m) => (m.tools || []).filter(isSubagentSpawn));
+    return {
+      segments: spawns.length > 0 ? buildTurnSegments(msgs, importedFromClaude, true) : all,
+      // Judged on the full turn: one that stopped at a hidden subagent call did not end with a reply
+      endsWithReply: Boolean(last && ((last.kind === 'text' && !last.isError) || last.kind === 'images')),
+      subagentCallRunning: spawns.some((t) => t.status === 'running'),
+    };
+  }, [msgs, importedFromClaude, showSubagentActivity]);
 
   const mergedTurnDiff = useMemo(() => {
     const byPath = new Map<string, TurnFileDiff>();
@@ -1417,10 +1475,6 @@ const AssistantTurnBlock = React.memo<{
     }
   }
 
-  const lastSegment = segments[segments.length - 1];
-  const endsWithReply = Boolean(
-    lastSegment && ((lastSegment.kind === 'text' && !lastSegment.isError) || lastSegment.kind === 'images')
-  );
   const turnCompletedAt = resolveTurnCompletedAt(msgs, {
     isRunningTurn,
     isWaitingForReply,
@@ -1458,17 +1512,20 @@ const AssistantTurnBlock = React.memo<{
         return (
           <div
             key={`txt-${idx}`}
-            className={seg.isError ? 'text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg p-3' : ''}
+            className={seg.isError ? 'text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg p-3' : 'chat-reply'}
           >
             <MarkdownView content={seg.text} onOpenFilePath={onOpenFilePath} onZoomImage={onZoomImage} baseDir={baseDir} projectRoot={projectRoot} />
           </div>
         );
       })}
 
-      {isRunningTurn && segments.length === 0 && (
+      {/* Also while the turn waits on a hidden subagent call, so it doesn't look stopped */}
+      {isRunningTurn &&
+        (segments.length === 0 ||
+          (subagentCallRunning && segments[segments.length - 1].kind !== 'activity')) && (
         <div className="flex items-center gap-2 text-[13.5px] text-slate-400 py-1">
           <Loader2 className="w-3.5 h-3.5 animate-spin" style={{ color: 'var(--accent)' }} />
-          <span>Thinking...</span>
+          <span>{subagentCallRunning ? 'Working...' : 'Thinking...'}</span>
           <span className="font-mono text-[12px] text-slate-500 tabular-nums">
             · {turnLiveSince !== null ? (
               <LiveElapsed since={turnLiveSince} precise />
@@ -1545,7 +1602,7 @@ const AssistantTurnBlock = React.memo<{
                     onClick={() => (onOpenDiffFilePath || onOpenFilePath)?.(f.path)}
                     className="w-full flex items-center justify-between gap-3 px-2 py-1 rounded hover:bg-white/[0.08] text-left text-[12px] font-mono transition-colors"
                   >
-                    <span className="text-sky-200 truncate">{f.path}</span>
+                    <span className="text-brand-200 truncate">{f.path}</span>
                     <span className="flex items-center gap-2 shrink-0 text-[11.5px]">
                       <span className="text-emerald-300">+{f.added}</span>
                       <span className="text-rose-300">-{f.deleted}</span>
@@ -1580,7 +1637,7 @@ function reportStatusBadge(status: SideSessionReportStatus): { label: string; cl
     case 'stopped':
       return { label: 'stopped', cls: 'bg-white/[0.07] text-slate-300 border-white/15' };
     case 'started':
-      return { label: 'started', cls: 'bg-sky-500/15 text-sky-300 border-sky-400/25' };
+      return { label: 'started', cls: 'bg-brand-500/15 text-brand-300 border-brand-400/25' };
     default:
       return { label: 'note', cls: 'bg-white/[0.07] text-slate-300 border-white/15' };
   }
@@ -1601,7 +1658,7 @@ const SyntheticUserMessageCard = React.memo<{
           onClick={() => setExpanded((v) => !v)}
           className="inline-flex items-center gap-1.5 max-w-full px-2.5 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-[12.5px] text-slate-300 hover:text-white transition-colors text-left"
         >
-          <ArrowRightLeft className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+          <ArrowRightLeft className="w-3.5 h-3.5 text-brand-400 shrink-0" />
           <span className="font-medium shrink-0">{parsed.summary}</span>
           {!expanded && parsed.preview && (
             <span className="truncate text-slate-400">· {parsed.preview}</span>
@@ -1656,7 +1713,7 @@ const SyntheticUserMessageCard = React.memo<{
   ) : parsed.hasError ? (
     <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
   ) : (
-    <CornerDownRight className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+    <CornerDownRight className="w-3.5 h-3.5 text-brand-400 shrink-0" />
   );
 
   return (
@@ -1989,45 +2046,110 @@ const ChatTranscript = React.memo<{
   );
 });
 
-const ChatCanvasInner: React.FC<Props> = ({
-  projects,
+function mayHaveMentionTrigger(text: string): boolean {
+  return text.startsWith('/') || text.includes('@') || text.includes('$');
+}
+
+function countNewlines(text: string): number {
+  let n = 0;
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) n++;
+  return n;
+}
+
+interface ChatComposerHandle {
+  ingestFiles: (files: FileList | File[]) => Promise<void>;
+}
+
+interface ChatComposerProps {
+  composerRef: React.MutableRefObject<ChatComposerHandle | null>;
+  sessionId?: string;
+  sessionStatus?: Session['status'];
+  sessionProvider?: ProviderId;
+  sessionModel?: string;
+  sessionEffort?: EffortLevel;
+  sessionUltracode?: boolean;
+  sessionPermissionMode?: PermissionMode;
+  sessionCodexEffort?: string;
+  sessionCodexServiceTier?: string;
+  sessionCodexFullAccess?: boolean;
+  projectPath?: string;
+  selectedDraftProjectId: string | null;
+  voiceSettings?: AppSettings['voiceDictation'];
+  lastUsedCodexEffort?: string;
+  lastCodexEffortLevel?: string;
+  lastUsedCodexServiceTier?: string;
+  statusMap: Map<ProviderId, ProviderStatus>;
+  ollamaModels: string[];
+  contextSkills: { name: string; detail?: string }[];
+  defaultDraftConfig: Props['defaultDraftConfig'];
+  claudeOnly?: boolean;
+  isSplitPane: boolean;
+  isFocusedPane: boolean;
+  externalAttachments?: ChatFileAttachment[];
+  onConsumeExternalAttachments?: () => void;
+  externalPromptInsert?: { text: string; nonce: number; replace?: boolean } | null;
+  onPromptChange?: (text: string) => void;
+  availableFallbacks: { provider: ProviderId; label: string }[];
+  onSendMessage: Props['onSendMessage'];
+  onQueueMessage?: Props['onQueueMessage'];
+  onStartNewFromDraft: Props['onStartNewFromDraft'];
+  onStopSession: Props['onStopSession'];
+  onUpdateConfig: Props['onUpdateConfig'];
+  onRememberDefaults: Props['onRememberDefaults'];
+  onQuickHandoff?: Props['onQuickHandoff'];
+  onOpenHandoffModal?: Props['onOpenHandoffModal'];
+  onCompactSession?: Props['onCompactSession'];
+  onClearSession?: Props['onClearSession'];
+  onToggleSplit?: Props['onToggleSplit'];
+  onToggleBrowser?: Props['onToggleBrowser'];
+  onRelaunchApp?: Props['onRelaunchApp'];
+  onAnnotateImage?: Props['onAnnotateImage'];
+  onOpenLightbox: (src: string, caption?: string, filePath?: string) => void;
+  onSendingError: (err: string | null) => void;
+  onBeforeSubmitScroll: () => void;
+}
+
+/**
+ * Isolated memoised composer leaf. Typing re-renders only this small card (never the chat transcript
+ * or ChatCanvasInner), and streaming session.messages updates never re-render the composer because it
+ * only receives primitive session metadata.
+ */
+const ChatComposer = React.memo<ChatComposerProps>(function ChatComposer({
+  composerRef,
+  sessionId,
+  sessionStatus,
+  sessionProvider,
+  sessionModel,
+  sessionEffort,
+  sessionUltracode,
+  sessionPermissionMode,
+  sessionCodexEffort,
+  sessionCodexServiceTier,
+  sessionCodexFullAccess,
+  projectPath,
   selectedDraftProjectId,
-  onSelectDraftProject,
-  project,
-  session,
-  parentSession,
-  childSessions,
-  settings,
-  wallpaperDataUrl,
-  providerStatuses,
+  voiceSettings,
+  lastUsedCodexEffort,
+  lastCodexEffortLevel,
+  lastUsedCodexServiceTier,
+  statusMap,
   ollamaModels,
-  queuedMessages = EMPTY_QUEUE,
-  pendingConfirmation = null,
-  onRespondConfirmation,
-  contextSkills = EMPTY_SKILLS,
-  isSplitPane = false,
-  isFocusedPane = true,
-  loadFailed = false,
-  onRetryLoad,
-  onFocusPane,
-  onCloseSplitPane,
-  onSelectSession,
+  contextSkills,
+  defaultDraftConfig,
+  claudeOnly,
+  isSplitPane,
+  isFocusedPane,
+  externalAttachments,
+  onConsumeExternalAttachments,
+  externalPromptInsert,
+  onPromptChange,
+  availableFallbacks,
   onSendMessage,
   onQueueMessage,
-  onRemoveQueuedMessage,
-  onSendQueuedNow,
-  onClearQueue,
   onStartNewFromDraft,
   onStopSession,
   onUpdateConfig,
   onRememberDefaults,
-  defaultDraftConfig,
-  onAddProject,
-  onNewProject,
-  onOpenImportClaude,
-  onOpenThemes,
-  onOpenFilePath,
-  onOpenDiffFilePath,
   onQuickHandoff,
   onOpenHandoffModal,
   onCompactSession,
@@ -2036,20 +2158,14 @@ const ChatCanvasInner: React.FC<Props> = ({
   onToggleBrowser,
   onRelaunchApp,
   onAnnotateImage,
-  onCompareImage,
-  externalAttachments,
-  onConsumeExternalAttachments,
-  externalPromptInsert,
-  onPromptChange,
-  hideTopBar,
-  hideBackdrop,
-  externalDriftTrigger,
-  claudeOnly,
-  emptyState,
-}) => {
+  onOpenLightbox,
+  onSendingError,
+  onBeforeSubmitScroll,
+}) {
+  const hasSession = Boolean(sessionId);
   const [prompt, setPrompt] = useState('');
   const dictationOwner = React.useId();
-  const voice = useMemo(() => resolveVoiceSettings(settings.voiceDictation), [settings.voiceDictation]);
+  const voice = useMemo(() => resolveVoiceSettings(voiceSettings), [voiceSettings]);
   /** Prompt box is showing live dictation (read-only until the final text is in). */
   const dictating = useDictationActive(dictationOwner);
   /** The prompt and selection when dictation started; live text replaces the selection. */
@@ -2059,54 +2175,13 @@ const ChatCanvasInner: React.FC<Props> = ({
   const [dictationSendTick, setDictationSendTick] = useState(0);
   /** Session the dictation was started in; auto-send only if it's still the one on screen. */
   const dictationSessionRef = useRef<string | undefined>(undefined);
-  const [subagentExpanded, setSubagentExpanded] = useState<Record<string, boolean>>({});
   const [cursorPos, setCursorPos] = useState(0);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
   const [projectFiles, setProjectFiles] = useState<string[]>([]);
   const [projectCommands, setProjectCommands] = useState<ProjectCommandItem[]>([]);
   const [projectSkills, setProjectSkills] = useState<ProjectSkillItem[]>([]);
-  const [handoffBusy, setHandoffBusy] = useState<ProviderId | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<ChatFileAttachment[]>([]);
-  const [isDraggingOver, setIsDraggingOver] = useState(false);
-  const [driftCount, setDriftCount] = useState(0);
-  useEffect(() => {
-    if (externalDriftTrigger && externalDriftTrigger > 0) {
-      setDriftCount((c) => c + 1);
-    }
-  }, [externalDriftTrigger]);
-  const [renamingTitle, setRenamingTitle] = useState(false);
-  const sessionIdForRename = session?.id;
-  useEffect(() => setRenamingTitle(false), [sessionIdForRename]);
-  const [sendingError, setSendingError] = useState<string | null>(null);
-  const [setupNotice, setSetupNotice] = useState<{
-    provider: ProviderId;
-    text: string;
-    isError?: boolean;
-  } | null>(null);
-  const handleInstallProvider = useCallback(async (provider: ProviderId) => {
-    setSetupNotice(null);
-    try {
-      const res = await window.commandDeck.openProviderSetup(provider, 'install');
-      if (!res.ok) {
-        setSetupNotice({ provider, text: res.error || 'Could not launch setup.', isError: true });
-      } else {
-        setSetupNotice({
-          provider,
-          text: res.openedExternal
-            ? 'Opened download page. Switch back to Chud Code once installed.'
-            : 'Setup window opened — finish installing & signing in there, then switch back to Chud Code to auto-detect.',
-        });
-      }
-    } catch (err) {
-      setSetupNotice({
-        provider,
-        text: err instanceof Error ? err.message : String(err),
-        isError: true,
-      });
-    }
-  }, []);
-  const [lightbox, setLightbox] = useState<{ src: string; caption?: string; filePath?: string } | null>(null);
   const [draftProvider, setDraftProvider] = useState<ProviderId>(defaultDraftConfig.provider);
   const [draftModel, setDraftModel] = useState<string>(defaultDraftConfig.model);
   const [draftEffort, setDraftEffort] = useState<EffortLevel>(defaultDraftConfig.effort);
@@ -2117,82 +2192,21 @@ const ChatCanvasInner: React.FC<Props> = ({
   // Full access (GPT chats): the one-line confirm shown in the picker, and the chats that already confirmed it.
   const [fullAccessAsk, setFullAccessAsk] = useState(false);
   const fullAccessConfirmedRef = useRef<Set<string>>(new Set());
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const stickToBottomRef = useRef(true);
-  // Subagents (child sessions with originToolUseId) render inline as cards; real sub-sessions stay in the bar.
-  // Arrays keep their identity while their sessions are unchanged, so memoised children can skip.
-  const subagentChildren = useStableArray(
-    useMemo(() => childSessions.filter((c) => c.originToolUseId), [childSessions])
-  );
-  const realChildSessions = useStableArray(
-    useMemo(() => childSessions.filter((c) => !c.originToolUseId), [childSessions])
-  );
-  // Stable handlers for the memoised transcript (App passes fresh closures on every render)
-  const openLightbox = useCallback((src: string, caption?: string, filePath?: string) => setLightbox({ src, caption, filePath }), []);
-  const toggleSubagent = useCallback(
-    (id: string) => setSubagentExpanded((prev) => ({ ...prev, [id]: !prev[id] })),
-    []
-  );
-  const stableSelectSession = useLatestCallback(onSelectSession)!;
-  const stableOpenFilePath = useLatestCallback(onOpenFilePath);
-  const stableOpenDiffFilePath = useLatestCallback(onOpenDiffFilePath);
-  const subagentCtx = useMemo<SubagentCtxValue>(
-    () => ({
-      expanded: subagentExpanded,
-      toggle: toggleSubagent,
-      onZoomImage: openLightbox,
-      onOpenFilePath: stableOpenFilePath,
-      onOpenDiffFilePath: stableOpenDiffFilePath,
-      baseDir: session?.cwd || project?.path,
-      projectRoot: project?.path,
-    }),
-    [
-      subagentExpanded,
-      toggleSubagent,
-      openLightbox,
-      stableOpenFilePath,
-      stableOpenDiffFilePath,
-      session?.cwd,
-      project?.path,
-    ]
-  );
-  const runningRealSubagents = useStableArray(
-    useMemo(() => realChildSessions.filter((c) => c.status === 'running'), [realChildSessions])
-  );
-  const runningBackgroundTasks = useStableArray(
-    useMemo(
-      () => (session?.activeBackgroundTasks || []).filter((t) => t.status === 'running'),
-      [session?.activeBackgroundTasks]
-    )
-  );
-  const orphanSubagents = useMemo(() => {
-    if (subagentChildren.length === 0) return [];
-    // messages not loaded yet: every child would look orphaned (cards flash while the parent loads)
-    if (session?.messagesLoaded === false) return [];
-    const toolIds = new Set<string>();
-    for (const m of session?.messages || []) for (const t of m.tools || []) {
-      toolIds.add(t.id);
-      if (t.childSessionId) toolIds.add(t.childSessionId);
-    }
-    // Only while it is still working: a finished helper whose tool call never reached the transcript
-    // (e.g. its turn was interrupted) would otherwise sit at the bottom of the chat forever.
-    return subagentChildren
-      .filter((c) => !toolIds.has(c.originToolUseId!) && !toolIds.has(c.id))
-      .filter((c) => c.status === 'running' || c.status === 'rate_limited')
-      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-  }, [subagentChildren, session?.messages, session?.messagesLoaded]);
-  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const textareaWrapRef = useRef<HTMLDivElement | null>(null);
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
-  const dragDepthRef = useRef(0);
+  const minTextareaHeightRef = useRef<number>(0);
+  const lastTextareaHeightRef = useRef<number>(0);
+  const lastTextareaOverflowRef = useRef<boolean>(false);
+  const lastPromptLenRef = useRef<number>(0);
+  const lastNewlinesRef = useRef<number>(0);
 
   // Load workspace files, slash commands, and skills for @ / $ popovers
   useEffect(() => {
     let active = true;
-    const pPath = project?.path;
-    if (pPath) {
+    if (projectPath) {
       window.commandDeck
-        .listProjectFiles(pPath)
+        .listProjectFiles(projectPath)
         .then((files) => {
           if (active) setProjectFiles(files);
         })
@@ -2204,7 +2218,7 @@ const ChatCanvasInner: React.FC<Props> = ({
     }
 
     window.commandDeck
-      .listProjectCommands(pPath)
+      .listProjectCommands(projectPath)
       .then((cmds) => {
         if (active) setProjectCommands(cmds);
       })
@@ -2213,7 +2227,7 @@ const ChatCanvasInner: React.FC<Props> = ({
       });
 
     window.commandDeck
-      .listProjectSkills(pPath)
+      .listProjectSkills(projectPath)
       .then((sk) => {
         if (active) setProjectSkills(sk);
       })
@@ -2224,11 +2238,11 @@ const ChatCanvasInner: React.FC<Props> = ({
     return () => {
       active = false;
     };
-  }, [project?.path]);
+  }, [projectPath]);
 
   // GPT sessions: the skills Codex loads for this session's folder are its `/` commands.
   const [codexSkills, setCodexSkills] = useState<ProjectCommandItem[]>([]);
-  const codexSkillsSessionId = session?.provider === 'codex' ? session.id : null;
+  const codexSkillsSessionId = sessionProvider === 'codex' ? (sessionId ?? null) : null;
   useEffect(() => {
     setCodexSkills([]);
     if (!codexSkillsSessionId) return;
@@ -2273,6 +2287,7 @@ const ChatCanvasInner: React.FC<Props> = ({
   }, [projectSkills, contextSkills]);
 
   const activeTrigger = useMemo(() => {
+    if (!mayHaveMentionTrigger(prompt)) return null;
     const before = prompt.slice(0, cursorPos);
     const m = /(?:^|\s)([@$/])([^\s]*)$/.exec(before);
     if (!m) return null;
@@ -2370,13 +2385,13 @@ const ChatCanvasInner: React.FC<Props> = ({
 
   // Keep draft composer synced to persisted last-used model/provider/effort/mode whenever on New Session screen
   useEffect(() => {
-    if (session) return;
+    if (hasSession) return;
     setDraftProvider(defaultDraftConfig.provider);
     setDraftModel(defaultDraftConfig.model);
     setDraftEffort(defaultDraftConfig.effort);
     setDraftMode(defaultDraftConfig.permissionMode);
   }, [
-    session,
+    hasSession,
     defaultDraftConfig.provider,
     defaultDraftConfig.model,
     defaultDraftConfig.effort,
@@ -2402,13 +2417,104 @@ const ChatCanvasInner: React.FC<Props> = ({
     };
   }, [openMenu]);
 
-  // Auto-grow composer textarea smoothly up to 180px
-  useEffect(() => {
+  // Measure and sync composer textarea height/overflow so empty and single-line share identical
+  // natural `rows={1}` geometry (no stray scrollbar or 1st/last-char jump), while multiline
+  // expands smoothly up to COMPOSER_TEXTAREA_MAX_HEIGHT and only then enables scrolling.
+  const applyTextareaSizing = useCallback((el: HTMLTextAreaElement, forceRemeasure: boolean) => {
+    if (minTextareaHeightRef.current <= 0) {
+      el.style.overflowY = 'hidden';
+      el.style.height = 'auto';
+      const measuredBase = el.offsetHeight;
+      if (measuredBase > 0) {
+        minTextareaHeightRef.current = measuredBase;
+        lastTextareaHeightRef.current = measuredBase;
+        lastTextareaOverflowRef.current = false;
+      }
+    }
+    const baseH = minTextareaHeightRef.current || 30;
+
+    if (!el.value) {
+      if (lastTextareaHeightRef.current !== baseH || el.style.height !== 'auto') {
+        el.style.height = 'auto';
+        lastTextareaHeightRef.current = baseH;
+      }
+      if (lastTextareaOverflowRef.current || el.style.overflowY !== 'hidden') {
+        el.style.overflowY = 'hidden';
+        lastTextareaOverflowRef.current = false;
+      }
+      return;
+    }
+
+    const prevScrollTop = forceRemeasure ? el.scrollTop : 0;
+    if (forceRemeasure) {
+      el.style.overflowY = 'hidden';
+      el.style.height = 'auto';
+      const measuredBase = el.offsetHeight;
+      if (measuredBase > 0) minTextareaHeightRef.current = measuredBase;
+    }
+
+    const sizing = computeComposerTextareaSizing(
+      el.scrollHeight,
+      minTextareaHeightRef.current || baseH,
+      COMPOSER_TEXTAREA_MAX_HEIGHT
+    );
+    if (forceRemeasure || sizing.heightPx !== lastTextareaHeightRef.current) {
+      el.style.height = sizing.heightCss;
+      lastTextareaHeightRef.current = sizing.heightPx;
+    }
+    if (forceRemeasure || sizing.overflowing !== lastTextareaOverflowRef.current) {
+      el.style.overflowY = sizing.overflowY;
+      lastTextareaOverflowRef.current = sizing.overflowing;
+    }
+    if (forceRemeasure && sizing.overflowing && prevScrollTop > 0) {
+      el.scrollTop = prevScrollTop;
+    }
+  }, []);
+
+  // Auto-grow composer textarea without forced synchronous reflows on steady single-line typing.
+  useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(180, Math.max(44, el.scrollHeight))}px`;
-  }, [prompt]);
+    const prevLen = lastPromptLenRef.current;
+    const prevNl = lastNewlinesRef.current;
+    const prevH = lastTextareaHeightRef.current;
+    const prevOverflow = lastTextareaOverflowRef.current;
+    const nextNl = countNewlines(prompt);
+    lastPromptLenRef.current = prompt.length;
+    lastNewlinesRef.current = nextNl;
+
+    if (!prompt) {
+      applyTextareaSizing(el, false);
+      return;
+    }
+
+    const baseH = minTextareaHeightRef.current;
+    const mayShrink = prompt.length < prevLen || nextNl < prevNl;
+    if (mayShrink) {
+      if (baseH > 0 && prevH <= baseH && !prevOverflow) return;
+      applyTextareaSizing(el, true);
+      return;
+    }
+
+    if (prevH >= COMPOSER_TEXTAREA_MAX_HEIGHT && prevOverflow) return;
+    applyTextareaSizing(el, baseH <= 0);
+  }, [prompt, applyTextareaSizing]);
+
+  // Re-sync height when the composer changes width (window resize, sidebar/split toggle).
+  useEffect(() => {
+    const wrap = textareaWrapRef.current;
+    if (!wrap || typeof ResizeObserver === 'undefined') return;
+    let lastWidth = wrap.clientWidth;
+    const ro = new ResizeObserver((entries) => {
+      const nextWidth = Math.round(entries[0]?.contentRect.width ?? wrap.clientWidth);
+      if (nextWidth === lastWidth || nextWidth <= 0) return;
+      lastWidth = nextWidth;
+      const el = textareaRef.current;
+      if (el) applyTextareaSizing(el, true);
+    });
+    ro.observe(wrap);
+    return () => ro.disconnect();
+  }, [applyTextareaSizing]);
 
   const modelCatalog = useModelCatalog();
   const modelOptions = useMemo(() => mergeModelCatalog(modelCatalog), [modelCatalog]);
@@ -2418,18 +2524,18 @@ const ChatCanvasInner: React.FC<Props> = ({
   codexModelNames = new Map(codexModels.map((m) => [m.id, m.displayName]));
   const codexProblem = codexStatus ? codexStatusProblem(codexStatus) : null;
 
-  const activeProvider: ProviderId = session ? session.provider : draftProvider;
+  const activeProvider: ProviderId = hasSession ? sessionProvider! : draftProvider;
   // Antigravity in a third-party client is limited to Gemini models (Google's Antigravity terms);
   // older chats set to Claude/GPT-via-Antigravity fall back to Gemini on their next message.
-  const rawActiveModel = session ? session.model : draftModel;
+  const rawActiveModel = hasSession ? (sessionModel || '') : draftModel;
   const activeModel =
     activeProvider === 'antigravity' && rawActiveModel && !/^gemini/i.test(rawActiveModel)
       ? 'gemini-4-neon'
       : rawActiveModel;
   // A new chat keeps the picked level in draftEffort even while the model on screen can't take it.
-  const activeEffort = effortFor(activeProvider, activeModel, session ? session.effort : draftEffort);
+  const activeEffort = effortFor(activeProvider, activeModel, hasSession ? (sessionEffort ?? draftEffort) : draftEffort);
   const ultracodeOffered = activeProvider === 'claude' && claudeSupportsUltracode(activeModel);
-  const ultracodeOn = ultracodeFor(activeProvider, activeModel, session ? session.ultracode : draftUltracode);
+  const ultracodeOn = ultracodeFor(activeProvider, activeModel, hasSession ? sessionUltracode : draftUltracode);
   const effortLevels = composerEffortLevels(activeProvider, activeModel);
   const effortOptionsShown = EFFORT_OPTIONS_ALL.filter((o) => effortLevels.includes(o.value));
   // GPT: the model's own effort ids (verbatim, incl. "ultra" / "persistent") and its Fast tier. A new
@@ -2438,9 +2544,9 @@ const ChatCanvasInner: React.FC<Props> = ({
     activeProvider === 'codex'
       ? codexModels.find((m) => m.id === rawActiveModel) || (rawActiveModel ? undefined : codexModels.find((m) => m.isDefault))
       : undefined;
-  const codexCfg = session
-    ? { codexEffort: session.codexEffort, codexServiceTier: session.codexServiceTier, effort: session.effort }
-    : { codexEffort: settings.lastUsedCodexEffort, codexServiceTier: settings.lastUsedCodexServiceTier, effort: draftEffort };
+  const codexCfg = hasSession
+    ? { codexEffort: sessionCodexEffort, codexServiceTier: sessionCodexServiceTier, effort: sessionEffort }
+    : { codexEffort: lastUsedCodexEffort, codexServiceTier: lastUsedCodexServiceTier, effort: draftEffort };
   const activeCodexEffort = activeProvider === 'codex' ? codexTurnEffort(codexCfg, activeCodexModel) : undefined;
   const codexEffortSteps = (activeCodexModel?.efforts.length ? activeCodexModel.efforts : ['low', 'medium', 'high', 'xhigh']).filter(
     (e) => e !== CODEX_PERSISTENT_EFFORT
@@ -2450,8 +2556,8 @@ const ChatCanvasInner: React.FC<Props> = ({
   // Codex sends one effort value, and "persistent" is one of them, so while it is on no other level
   // is sent. The last level picked stays marked (dimmed) and comes back when Persistent is turned off.
   const codexHeldLevel =
-    settings.lastCodexEffortLevel && codexEffortSteps.includes(settings.lastCodexEffortLevel)
-      ? settings.lastCodexEffortLevel
+    lastCodexEffortLevel && codexEffortSteps.includes(lastCodexEffortLevel)
+      ? lastCodexEffortLevel
       : activeCodexModel?.defaultEffort && activeCodexModel.defaultEffort !== CODEX_PERSISTENT_EFFORT
         ? activeCodexModel.defaultEffort
         : codexEffortSteps[0] || '';
@@ -2459,7 +2565,7 @@ const ChatCanvasInner: React.FC<Props> = ({
   const codexFastOn = !!codexFast && codexTurnServiceTier(codexCfg, activeCodexModel) === codexFast.id;
   const setCodexConfig = (patch: { codexEffort?: string; codexServiceTier?: string }) => {
     // '' clears a value (the store turns it into "unset").
-    if (session) onUpdateConfig(patch);
+    if (hasSession) onUpdateConfig(patch);
     const remember: { lastUsedCodexEffort?: string; lastCodexEffortLevel?: string; lastUsedCodexServiceTier?: string } = {};
     if (patch.codexEffort !== undefined) remember.lastUsedCodexEffort = patch.codexEffort;
     if (patch.codexEffort && patch.codexEffort !== CODEX_PERSISTENT_EFFORT) remember.lastCodexEffortLevel = patch.codexEffort;
@@ -2470,28 +2576,154 @@ const ChatCanvasInner: React.FC<Props> = ({
     activeProvider === 'codex'
       ? `${codexPersistentOn ? '∞ ' : ''}${codexEffortLabel(activeCodexEffort || '')}${codexFastOn ? ' · Fast' : ''}`
       : `${formatEffortLabel(activeEffort, activeProvider)}${ultracodeOn ? ' · Ultracode' : ''}`;
-  const activeMode: PermissionMode = session ? session.permissionMode : draftMode;
+  const activeMode: PermissionMode = hasSession ? (sessionPermissionMode || 'auto') : draftMode;
   // "Full access" is a GPT chat's own setting (not a mode a new chat or the defaults can hold).
-  const fullAccessOffered = !!session && activeProvider === 'codex';
-  const fullAccessOn = fullAccessOffered && codexFullAccessActive(session);
-
-  useEffect(() => {
-    setSendingError(null);
-    // Switching sessions starts anchored at the latest message
-    stickToBottomRef.current = true;
-    setShowJumpToBottom(false);
-    requestAnimationFrame(() => {
-      const el = scrollRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
+  const fullAccessOffered = hasSession && activeProvider === 'codex';
+  const fullAccessOn =
+    fullAccessOffered &&
+    codexFullAccessActive({
+      provider: sessionProvider,
+      permissionMode: sessionPermissionMode,
+      codexFullAccess: sessionCodexFullAccess,
     });
-  }, [session?.id]);
+
+  const allModelOptions = useMemo(() => {
+    if (claudeOnly) {
+      return modelOptions.filter((o) => o.provider === 'claude').map((o) => ({
+        ...o,
+        subtitle: undefined as string | undefined,
+      }));
+    }
+    const localList =
+      ollamaModels.length > 0
+        ? ollamaModels.map((m) => ({
+            provider: 'ollama' as ProviderId,
+            model: m,
+            label: formatModelDisplayName('ollama', m),
+            subtitle: m,
+            group: 'Local Qwen',
+          }))
+        : [
+            {
+              provider: 'ollama' as ProviderId,
+              // No model is named here on purpose: the runner refuses an empty model with a clear message
+              // instead of silently falling back to one that may not exist.
+              model: '',
+              label: 'Local Qwen (no models found, see Settings > Local CLIs & Privacy)',
+              subtitle: undefined as string | undefined,
+              group: 'Local Qwen',
+            },
+          ];
+    const gptList = (
+      codexModels.length > 0
+        ? codexModels.map((m) => ({
+            provider: 'codex' as ProviderId,
+            model: m.id,
+            label: m.displayName,
+            subtitle: m.id as string | undefined,
+            group: 'GPT',
+          }))
+        : [
+            {
+              provider: 'codex' as ProviderId,
+              model: '',
+              label: CODEX_FALLBACK_LABEL,
+              subtitle: undefined as string | undefined,
+              group: 'GPT',
+            },
+          ]
+    ) as { provider: ProviderId; model: string; label: string; subtitle: string | undefined; group: string }[];
+    return [
+      ...modelOptions.map((o) => ({ ...o, subtitle: undefined as string | undefined })),
+      ...gptList,
+      ...localList,
+    ];
+  }, [ollamaModels, claudeOnly, codexModels, modelOptions]);
+
+  const addAttachments = useCallback((incoming: ChatFileAttachment[]) => {
+    if (incoming.length === 0) return;
+    setPendingAttachments((prev) => {
+      const seen = new Set(prev.map((a) => a.path));
+      const next = [...prev];
+      for (const item of incoming) {
+        if (!seen.has(item.path)) {
+          seen.add(item.path);
+          next.push(item);
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const fileToBase64 = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || '');
+        const idx = res.indexOf(',');
+        resolve(idx >= 0 ? res.slice(idx + 1) : res);
+      };
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+
+  const ingestFileList = useCallback(async (files: FileList | File[]) => {
+    const arr = Array.from(files);
+    if (arr.length === 0) return;
+    const diskPaths: string[] = [];
+    const rawFiles: File[] = [];
+    for (const f of arr) {
+      const p = window.commandDeck.getPathForFile(f);
+      if (p) diskPaths.push(p);
+      else rawFiles.push(f);
+    }
+    const added: ChatFileAttachment[] = [];
+    if (diskPaths.length > 0) {
+      const inspected = await window.commandDeck.inspectFiles(diskPaths);
+      added.push(...inspected);
+    }
+    for (const rf of rawFiles) {
+      try {
+        const b64 = await fileToBase64(rf);
+        const fallbackExt = rf.type.startsWith('image/') ? rf.type.split('/')[1] || 'png' : 'bin';
+        const saved = await window.commandDeck.savePastedFile(rf.name || `pasted.${fallbackExt}`, b64);
+        if (saved) added.push(saved);
+      } catch {
+        // ignore failed file read
+      }
+    }
+    addAttachments(added);
+  }, [addAttachments]);
+
+  composerRef.current = { ingestFiles: ingestFileList };
+
+  const handlePickFiles = async () => {
+    const picked = await window.commandDeck.pickFiles();
+    addAttachments(picked);
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const pastedFiles: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].kind === 'file') {
+        const f = items[i].getAsFile();
+        if (f) pastedFiles.push(f);
+      }
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      void ingestFileList(pastedFiles);
+    }
+  };
 
   // Accept attachments/text pushed from the In-App Browser or File Viewer
   useEffect(() => {
     if (!externalAttachments || externalAttachments.length === 0) return;
     addAttachments(externalAttachments);
     onConsumeExternalAttachments?.();
-  }, [externalAttachments, onConsumeExternalAttachments]);
+  }, [externalAttachments, onConsumeExternalAttachments, addAttachments]);
 
   useEffect(() => {
     if (!externalPromptInsert) return;
@@ -2509,6 +2741,1084 @@ const ChatCanvasInner: React.FC<Props> = ({
   useEffect(() => {
     onPromptChangeRef.current?.(prompt);
   }, [prompt]);
+
+  // Voice dictation into the prompt box: live text goes in at the caret (replacing a selection)
+  // while you talk, the final pass replaces it, and cancelling puts the prompt back.
+  const showDictation = (text: string, final: boolean) => {
+    const anchor = dictationAnchorRef.current;
+    if (!anchor) return;
+    const next = insertDictation(anchor.original, text, anchor.selStart, anchor.selEnd);
+    setPrompt(next.text);
+    setCursorPos(next.cursor);
+    requestAnimationFrame(() => {
+      const t = textareaRef.current;
+      if (!t) return;
+      if (final) {
+        t.focus();
+        t.setSelectionRange(next.cursor, next.cursor);
+      } else {
+        t.scrollTop = t.scrollHeight;
+      }
+    });
+  };
+  const dictationBegin = useStableHandler(() => {
+    const el = textareaRef.current;
+    const original = el ? el.value : prompt;
+    const selStart = el?.selectionStart ?? original.length;
+    dictationAnchorRef.current = { original, selStart, selEnd: el?.selectionEnd ?? selStart };
+    sendAfterDictationRef.current = false;
+    dictationSessionRef.current = sessionId;
+    requestAnimationFrame(() => textareaRef.current?.focus()); // so Enter means "stop and send"
+  });
+  const dictationPartial = useStableHandler((text: string) => showDictation(text, false));
+  const dictationFinal = useStableHandler((text: string) => {
+    showDictation(text, true);
+    dictationAnchorRef.current = null;
+    const send = sendAfterDictationRef.current || voice.autoSend;
+    sendAfterDictationRef.current = false;
+    // the user switched sessions mid-transcription: keep the text in the box, don't send it elsewhere
+    if (send && text && dictationSessionRef.current === sessionId) setDictationSendTick((n) => n + 1);
+  });
+  const dictationCancel = useStableHandler(() => {
+    const anchor = dictationAnchorRef.current;
+    dictationAnchorRef.current = null;
+    sendAfterDictationRef.current = false;
+    if (anchor) setPrompt(anchor.original);
+  });
+  const dictationTarget = useMemo<DictationTarget>(
+    () => ({ begin: dictationBegin, partial: dictationPartial, final: dictationFinal, cancel: dictationCancel }),
+    [dictationBegin, dictationPartial, dictationFinal, dictationCancel]
+  );
+
+  // Send after dictation, once the final prompt has rendered (handleSubmit reads `prompt`)
+  useEffect(() => {
+    if (dictationSendTick > 0) void handleSubmit();
+  }, [dictationSendTick]);
+
+  const handleSubmit = async () => {
+    if (dictation.getState().owner === dictationOwner) {
+      // Enter / Send mid-dictation: finish it, then send the final text
+      sendAfterDictationRef.current = true;
+      void dictation.stop();
+      return;
+    }
+    const trimmed = prompt.trim();
+    if (!trimmed && pendingAttachments.length === 0) return;
+    onBeforeSubmitScroll();
+
+    // Intercept local slash commands before dispatching to CLI
+    if (trimmed.startsWith('/')) {
+      const spIdx = trimmed.indexOf(' ');
+      const cmdName = (spIdx >= 0 ? trimmed.slice(1, spIdx) : trimmed.slice(1)).toLowerCase();
+      const cmdArgs = spIdx >= 0 ? trimmed.slice(spIdx + 1).trim() : '';
+
+      if (cmdName === 'split') {
+        setPrompt('');
+        onToggleSplit?.();
+        return;
+      }
+      if (cmdName === 'browser') {
+        setPrompt('');
+        onToggleBrowser?.();
+        return;
+      }
+      if (cmdName === 'reload') {
+        setPrompt('');
+        onRelaunchApp?.();
+        return;
+      }
+      if (cmdName === 'handoff') {
+        setPrompt('');
+        if (hasSession && cmdArgs && onQuickHandoff && availableFallbacks[0]) {
+          await onQuickHandoff(availableFallbacks[0].provider, cmdArgs);
+        } else {
+          onOpenHandoffModal?.();
+        }
+        return;
+      }
+      if (cmdName === 'clear' && hasSession && onClearSession) {
+        setPrompt('');
+        await onClearSession();
+        return;
+      }
+      if (cmdName === 'compact' && hasSession && onCompactSession && sessionStatus !== 'running') {
+        setPrompt('');
+        await onCompactSession();
+        return;
+      }
+
+      // Expand /review or project-local .claude/commands/*.md templates
+      let expandedPrompt: string | null = null;
+      if (cmdName === 'review') {
+        expandedPrompt = cmdArgs
+          ? `Review the current uncommitted git diff with focus on: ${cmdArgs}. Point out bugs, edge cases, regressions, or missing tests with exact file:line references.`
+          : 'Review the current uncommitted git diff in this repository. Point out bugs, edge cases, regressions, or missing tests with exact file:line references.';
+      } else {
+        const customCmd = allCommands.find(
+          (c) => c.source !== 'builtin' && c.name.toLowerCase() === cmdName && c.content
+        );
+        if (customCmd?.content) {
+          expandedPrompt = customCmd.content.includes('$ARGUMENTS')
+            ? customCmd.content.replace(/\$ARGUMENTS/g, cmdArgs)
+            : cmdArgs
+              ? `${customCmd.content}\n\n${cmdArgs}`
+              : customCmd.content;
+        }
+      }
+
+      if (expandedPrompt !== null) {
+        const attachmentsToSend = [...pendingAttachments];
+        onSendingError(null);
+        setPrompt('');
+        setPendingAttachments([]);
+        if (hasSession && sessionStatus === 'running' && onQueueMessage) {
+          onQueueMessage({
+            prompt: expandedPrompt,
+            attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
+            provider: activeProvider,
+            model: activeModel,
+            effort: activeEffort,
+            permissionMode: activeMode,
+          });
+          return;
+        }
+        try {
+          if (hasSession) {
+            await onSendMessage(expandedPrompt, {
+              provider: activeProvider,
+              model: activeModel,
+              effort: activeEffort,
+              permissionMode: activeMode,
+              attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
+            });
+          } else {
+            await onStartNewFromDraft(expandedPrompt, {
+              projectId: selectedDraftProjectId,
+              provider: draftProvider,
+              model: draftModel,
+              effort: draftEffort,
+              ultracode: ultracodeOn,
+              permissionMode: draftMode,
+              attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
+            });
+            setDraftUltracode(false);
+          }
+        } catch (err) {
+          onSendingError(err instanceof Error ? err.message : String(err));
+          setPrompt((current) => current || trimmed);
+          setPendingAttachments(attachmentsToSend);
+        }
+        return;
+      }
+    }
+
+    const attachmentsToSend = [...pendingAttachments];
+    onSendingError(null);
+    setPrompt('');
+    setPendingAttachments([]);
+
+    // Queue message cleanly when the session is currently mid-turn!
+    if (hasSession && sessionStatus === 'running') {
+      if (onQueueMessage) {
+        onQueueMessage({
+          prompt: trimmed,
+          attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
+          provider: activeProvider,
+          model: activeModel,
+          effort: activeEffort,
+          permissionMode: activeMode,
+        });
+      }
+      return;
+    }
+
+    try {
+      if (hasSession) {
+        await onSendMessage(trimmed, {
+          provider: activeProvider,
+          model: activeModel,
+          effort: activeEffort,
+          permissionMode: activeMode,
+          attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
+        });
+      } else {
+        await onStartNewFromDraft(trimmed, {
+          projectId: selectedDraftProjectId,
+          provider: draftProvider,
+          model: draftModel,
+          effort: draftEffort,
+          ultracode: ultracodeOn,
+          permissionMode: draftMode,
+          attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
+        });
+        setDraftUltracode(false);
+      }
+    } catch (err) {
+      onSendingError(err instanceof Error ? err.message : String(err));
+      setPrompt((current) => current || trimmed);
+      setPendingAttachments(attachmentsToSend);
+    }
+  };
+
+  const canSend = Boolean(prompt.trim() || pendingAttachments.length > 0);
+
+  return (
+    <div
+      style={{
+        backgroundColor: 'color-mix(in srgb, var(--surface-bg) 92%, #000)',
+        contain: 'layout style',
+      }}
+      className="relative chat-column-width rounded-2xl border border-white/[0.12] shadow-2xl"
+    >
+      {/* Live @file / $skill / /command autocomplete popover */}
+      {activeTrigger && mentionSuggestions.length > 0 && (
+        <div
+          style={{ backgroundColor: 'color-mix(in srgb, var(--sidebar-bg) 97%, #000)' }}
+          className="absolute left-0 right-0 bottom-full mb-2 rounded-xl border border-white/[0.14] shadow-2xl backdrop-blur-xl overflow-hidden z-50"
+        >
+          <div className="px-3 py-1.5 border-b border-white/[0.07] flex items-center justify-between text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
+            <span>
+              {activeTrigger.char === '@'
+                ? 'Project Files'
+                : activeTrigger.char === '$'
+                  ? 'Skills'
+                  : 'Slash Commands'}
+            </span>
+            <span className="normal-case font-normal text-slate-500">↑↓ · Tab/Enter · Esc</span>
+          </div>
+          <div className="max-h-[240px] overflow-y-auto p-1.5 space-y-0.5">
+            {mentionSuggestions.map((item, idx) => {
+              const selected = idx === mentionIndex;
+              return (
+                <button
+                  key={`${item.kind}:${item.value}`}
+                  type="button"
+                  onMouseEnter={() => setMentionIndex(idx)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applyMentionSuggestion(item);
+                  }}
+                  className={`w-full flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-lg text-left transition-colors ${
+                    selected
+                      ? 'bg-white/[0.12] text-white'
+                      : 'text-slate-300 hover:bg-white/[0.06]'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    {item.kind === '@' ? (
+                      <FileCode2 className="w-3.5 h-3.5 text-brand-400 shrink-0" />
+                    ) : item.kind === '$' ? (
+                      <Sparkles className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                    ) : (
+                      <Terminal className="w-3.5 h-3.5 text-brand-300 shrink-0" />
+                    )}
+                    <span className="text-[13px] font-medium truncate">{item.label}</span>
+                    <span className="text-[12px] text-slate-400 truncate">{item.detail}</span>
+                  </span>
+                  {'source' in item && (
+                    <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-400 shrink-0">
+                      {item.source}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      {/* Pending Attachments Preview Strip */}
+      {pendingAttachments.length > 0 && (
+        <div className="flex flex-wrap gap-2 px-3.5 pt-3 pb-1">
+          {pendingAttachments.map((att) => (
+            <div
+              key={att.path}
+              title={att.path}
+              className="group relative flex items-center gap-2 rounded-lg border border-white/[0.12] bg-white/[0.06] pr-7 pl-2 py-1.5 text-[11.5px] text-slate-200 max-w-[240px]"
+            >
+              {att.isImage && att.previewDataUrl ? (
+                <img
+                  src={att.previewDataUrl}
+                  alt={att.name}
+                  onClick={() => onOpenLightbox(att.previewDataUrl!, att.name)}
+                  className="w-8 h-8 rounded object-cover shrink-0 cursor-zoom-in border border-white/10"
+                />
+              ) : (
+                <FileText className="w-4 h-4 text-slate-400 shrink-0" />
+              )}
+              <div className="min-w-0">
+                <div className="truncate font-medium leading-tight">{att.name}</div>
+                {att.size ? (
+                  <div className="text-[10px] text-slate-400 font-mono">{formatFileSize(att.size)}</div>
+                ) : null}
+              </div>
+              {att.isImage && att.previewDataUrl && onAnnotateImage && (
+                <button
+                  type="button"
+                  onClick={() => onAnnotateImage(att.previewDataUrl!, att.name)}
+                  className="p-1 rounded bg-white/[0.08] hover:bg-rose-500/30 text-slate-300 hover:text-rose-100 shrink-0"
+                  title="Annotate this image before sending"
+                >
+                  <Pencil className="w-3 h-3" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  setPendingAttachments((prev) => prev.filter((item) => item.path !== att.path))
+                }
+                className="absolute top-1 right-1 p-0.5 rounded bg-black/40 hover:bg-black/75 text-slate-300 hover:text-white"
+                title="Remove attachment"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div
+        ref={textareaWrapRef}
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) {
+            e.preventDefault();
+            textareaRef.current?.focus();
+          }
+        }}
+        className="pt-3 pb-2 pr-2 cursor-text"
+      >
+        <textarea
+          ref={textareaRef}
+          value={prompt}
+          onChange={(e) => {
+            const nextVal = e.target.value;
+            setPrompt(nextVal);
+            if (mayHaveMentionTrigger(nextVal)) {
+              const nextPos = e.target.selectionStart ?? nextVal.length;
+              setCursorPos((prev) => (prev === nextPos ? prev : nextPos));
+              setMentionDismissedAt((prev) => (prev === null ? prev : null));
+            } else if (mentionDismissedAt !== null) {
+              setMentionDismissedAt(null);
+            }
+          }}
+          onClick={(e) => {
+            const t = e.currentTarget;
+            if (!mayHaveMentionTrigger(t.value)) return;
+            const nextPos = t.selectionStart ?? t.value.length;
+            setCursorPos((prev) => (prev === nextPos ? prev : nextPos));
+          }}
+          onKeyUp={(e) => {
+            const t = e.currentTarget;
+            if (!mayHaveMentionTrigger(t.value)) return;
+            const nextPos = t.selectionStart ?? t.value.length;
+            setCursorPos((prev) => (prev === nextPos ? prev : nextPos));
+          }}
+          onPaste={handlePaste}
+          onKeyDown={(e) => {
+            if (activeTrigger && mentionSuggestions.length > 0) {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setMentionIndex((i) => (i + 1) % mentionSuggestions.length);
+                return;
+              }
+              if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setMentionIndex((i) => (i - 1 + mentionSuggestions.length) % mentionSuggestions.length);
+                return;
+              }
+              if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                e.preventDefault();
+                applyMentionSuggestion(mentionSuggestions[mentionIndex]);
+                return;
+              }
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                setMentionDismissedAt(activeTrigger.start);
+                return;
+              }
+            }
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              void handleSubmit();
+            }
+          }}
+          rows={1}
+          readOnly={dictating}
+          placeholder={
+            dictating
+              ? 'Listening…'
+              : sessionStatus === 'running'
+                ? 'Agent is working — type to queue your next message...'
+                : 'Ask anything. @ files, $ skills, / commands'
+          }
+          className={`block w-full bg-transparent pl-4 pr-2 pt-0.5 pb-1 text-[15px] placeholder:text-slate-400/70 focus:outline-none resize-none leading-[24px] overflow-y-hidden ${
+            dictating ? 'text-slate-300 caret-transparent' : 'text-white'
+          }`}
+        />
+      </div>
+
+      <div
+        ref={menuContainerRef}
+        className="relative flex items-center justify-between gap-2 px-3 pb-2.5 pt-1 text-[13.5px]"
+      >
+        {/* Left: Attachment + voice dictation */}
+        <div className="flex items-center gap-0.5 min-w-0">
+          <button
+            type="button"
+            onClick={() => void handlePickFiles()}
+            className="flex items-center gap-1.5 p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] transition-colors"
+            title="Attach files or images (or drag & drop / Ctrl+V)"
+          >
+            <Plus className="w-[18px] h-[18px]" />
+            {pendingAttachments.length > 0 && (
+              <span className="text-[11px] font-mono text-white bg-white/[0.12] px-1.5 py-0.5 rounded-full leading-none">
+                {pendingAttachments.length}
+              </span>
+            )}
+          </button>
+          {voice.enabled && (
+            <DictationButton
+              owner={dictationOwner}
+              active={!isSplitPane || isFocusedPane !== false}
+              voice={voice}
+              target={dictationTarget}
+            />
+          )}
+        </div>
+
+        {/* Right: Model + Effort, Permission Mode, Circular Send/Stop */}
+        <div className="flex items-center gap-1.5">
+          {/* Combined Model + Effort Selector */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                if (openMenu !== 'model') refreshCodex(false);
+                setOpenMenu((m) => (m === 'model' ? null : 'model'));
+              }}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg transition-colors ${
+                openMenu === 'model'
+                  ? 'bg-white/[0.11] text-white'
+                  : 'hover:bg-white/[0.07] text-slate-200'
+              }`}
+              title="Select model & reasoning effort"
+            >
+              <ProviderMark provider={activeProvider} className="w-[15px] h-[15px] shrink-0" />
+              <span className="font-semibold text-white whitespace-nowrap">
+                {formatModelDisplayName(activeProvider, activeModel)}
+              </span>
+              <span className="text-slate-400 font-normal whitespace-nowrap">
+                {activeEffortLabel}
+              </span>
+            </button>
+
+            {openMenu === 'model' && (
+              <div
+                style={{ backgroundColor: 'color-mix(in srgb, var(--sidebar-bg) 96%, #000)' }}
+                className="absolute right-0 bottom-full mb-2 w-[280px] rounded-xl border border-white/[0.14] shadow-2xl backdrop-blur-xl overflow-hidden z-50"
+              >
+                <div className="max-h-[290px] overflow-y-auto p-1.5 space-y-2">
+                  {['Claude', 'Gemini', 'GPT', 'Claude & GPT (Google AI)', 'Local Qwen'].map((grp) => {
+                    const groupItems = allModelOptions.filter((o) => o.group === grp);
+                    if (groupItems.length === 0) return null;
+                    return (
+                      <div key={grp} className="space-y-0.5">
+                        <div className="px-2.5 py-1 text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
+                          {grp}
+                        </div>
+                        {grp === 'GPT' && codexProblem && (
+                          <div className="px-2.5 py-1 text-[11.5px] text-slate-500 leading-snug">
+                            {codexProblem.message}
+                            {codexProblem.fix && (
+                              <>
+                                {' '}
+                                Fix: <code className="font-mono text-slate-400">{codexProblem.fix}</code>
+                              </>
+                            )}
+                          </div>
+                        )}
+                        {groupItems.map((o) => {
+                          const avail = o.provider === 'codex' ? true : statusMap.get(o.provider)?.available;
+                          const isSelected =
+                            activeProvider === o.provider &&
+                            (activeModel === o.model ||
+                              formatModelDisplayName(activeProvider, activeModel) === o.label);
+                          return (
+                            <button
+                              key={`${o.provider}::${o.model}`}
+                              type="button"
+                              onClick={() => {
+                                if (hasSession) {
+                                  onUpdateConfig({ provider: o.provider, model: o.model });
+                                } else {
+                                  setDraftProvider(o.provider);
+                                  setDraftModel(o.model);
+                                  onRememberDefaults({
+                                    lastUsedProvider: o.provider,
+                                    lastUsedModel: o.model,
+                                  });
+                                }
+                                setOpenMenu(null);
+                              }}
+                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-[13.5px] transition-colors ${
+                                isSelected
+                                  ? 'bg-white/[0.11] text-white font-medium'
+                                  : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'
+                              }`}
+                              title={o.subtitle || o.model}
+                            >
+                              <span className="flex items-center gap-2 min-w-0">
+                                <ProviderMark provider={o.provider} className="w-3.5 h-3.5 shrink-0" />
+                                <span className="truncate">{o.label}</span>
+                                {!avail && (
+                                  <span className="text-[11px] text-slate-500 shrink-0">(offline)</span>
+                                )}
+                              </span>
+                              {isSelected && (
+                                <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Effort Picker inside Model Popover */}
+                <div className="p-2 border-t border-white/[0.08] bg-black/25 space-y-1.5">
+                  <div className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold px-1">
+                    Reasoning Effort
+                  </div>
+                  {activeProvider === 'codex' ? (
+                    <>
+                      {/* GPT: the model's own levels, verbatim from Codex's model/list */}
+                      <div className="flex flex-wrap gap-1">
+                        {codexEffortSteps.map((e) => {
+                          const active = activeCodexEffort === e;
+                          const held = codexPersistentOn && codexHeldLevel === e;
+                          return (
+                            <button
+                              key={e}
+                              type="button"
+                              onClick={() => setCodexConfig({ codexEffort: e })}
+                              title={held ? 'Your level when Persistent is off (Persistent replaces the effort level while on)' : undefined}
+                              className={`flex-1 min-w-[42px] py-1 rounded-md text-[12px] font-medium transition-colors ${
+                                active
+                                  ? 'bg-white/[0.15] text-white'
+                                  : held
+                                    ? 'bg-white/[0.05] text-slate-300 ring-1 ring-inset ring-white/[0.15]'
+                                    : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.06]'
+                              }`}
+                            >
+                              {codexEffortLabel(e)}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {(codexHasPersistent || codexFast) && (
+                        <div className="flex gap-1">
+                          {codexHasPersistent && (
+                            <button
+                              type="button"
+                              aria-pressed={codexPersistentOn}
+                              title="Persistent: keeps working on long tasks until they are done, which can take hours. Stop still interrupts it."
+                              onClick={() => {
+                                if (codexPersistentOn) {
+                                  setCodexConfig({ codexEffort: codexHeldLevel });
+                                } else {
+                                  // Hold on to the current level so turning Persistent off brings it back.
+                                  if (activeCodexEffort && activeCodexEffort !== CODEX_PERSISTENT_EFFORT) {
+                                    onRememberDefaults({ lastCodexEffortLevel: activeCodexEffort });
+                                  }
+                                  setCodexConfig({ codexEffort: CODEX_PERSISTENT_EFFORT });
+                                }
+                              }}
+                              className={`flex-1 py-1 rounded-md text-[12px] font-medium transition-colors ${
+                                codexPersistentOn
+                                  ? 'bg-white/[0.15] text-white'
+                                  : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.06]'
+                              }`}
+                            >
+                              ∞ Persistent
+                            </button>
+                          )}
+                          {codexFast && (
+                            <button
+                              type="button"
+                              aria-pressed={codexFastOn}
+                              title={`${codexFast.name || 'Fast'}: ${codexFast.description || 'faster responses (priority processing); uses your ChatGPT plan limits faster.'}`}
+                              onClick={() => setCodexConfig({ codexServiceTier: codexFastOn ? '' : codexFast.id })}
+                              className={`flex-1 py-1 rounded-md text-[12px] font-medium transition-colors ${
+                                codexFastOn
+                                  ? 'bg-white/[0.15] text-white'
+                                  : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.06]'
+                              }`}
+                            >
+                              ⚡ {codexFast.name || 'Fast'}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                  <>
+                  <div className={`grid gap-1 ${effortOptionsShown.length >= 5 ? 'grid-cols-5' : effortOptionsShown.length === 3 ? 'grid-cols-3' : 'grid-cols-4'}`}>
+                    {effortOptionsShown.map((opt) => {
+                      const active = activeEffort === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => {
+                            if (hasSession) {
+                              onUpdateConfig({ effort: opt.value });
+                            } else {
+                              setDraftEffort(opt.value);
+                              onRememberDefaults({ lastUsedEffort: opt.value });
+                            }
+                          }}
+                          className={`py-1 rounded-md text-[12px] font-medium transition-colors ${
+                            active
+                              ? 'bg-white/[0.15] text-white'
+                              : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.06]'
+                          }`}
+                        >
+                          {opt.value === 'xhigh' && activeProvider !== 'claude' ? 'XHigh' : formatEffortLabel(opt.value, activeProvider)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {ultracodeOffered && (
+                    <button
+                      type="button"
+                      aria-pressed={ultracodeOn}
+                      title="Ultracode: Claude runs multi-agent workflows for every substantive task, at the effort level above. Uses your limits much faster. This chat only, from the next message."
+                      onClick={() => {
+                        if (hasSession) onUpdateConfig({ ultracode: !ultracodeOn });
+                        else setDraftUltracode(!ultracodeOn);
+                      }}
+                      className={`w-full py-1 rounded-md text-[12px] font-medium transition-colors ${
+                        ultracodeOn
+                          ? 'bg-white/[0.15] text-white'
+                          : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.06]'
+                      }`}
+                    >
+                      Ultracode
+                    </button>
+                  )}
+                  </>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Permission Mode Selector */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setFullAccessAsk(false);
+                setOpenMenu((m) => (m === 'mode' ? null : 'mode'));
+              }}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg transition-colors ${
+                openMenu === 'mode'
+                  ? 'bg-white/[0.11] text-white'
+                  : 'hover:bg-white/[0.07] text-slate-200'
+              }`}
+              title="CLI execution permission mode"
+            >
+              {fullAccessOn ? (
+                <ShieldAlert className="w-[15px] h-[15px] text-orange-400 shrink-0" />
+              ) : activeMode === 'auto' ? (
+                <ShieldCheck className="w-[15px] h-[15px] text-slate-300 shrink-0" />
+              ) : (
+                <Shield className="w-[15px] h-[15px] text-slate-300 shrink-0" />
+              )}
+              <span className={`font-medium whitespace-nowrap ${fullAccessOn ? 'text-orange-400' : 'text-white'}`}>
+                {fullAccessOn ? 'Full access' : PERMISSION_OPTIONS.find((p) => p.value === activeMode)?.label || 'Auto'}
+              </span>
+            </button>
+
+            {openMenu === 'mode' && (
+              <div
+                style={{ backgroundColor: 'color-mix(in srgb, var(--sidebar-bg) 96%, #000)' }}
+                className="absolute right-0 bottom-full mb-2 w-[235px] rounded-xl border border-white/[0.14] shadow-2xl backdrop-blur-xl p-1.5 space-y-0.5 z-50"
+              >
+                {PERMISSION_OPTIONS.map((opt) => {
+                  const isSelected = activeMode === opt.value && !fullAccessOn;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => {
+                        if (hasSession) {
+                          // Any normal mode ends Full access (the store clears it on a mode change).
+                          onUpdateConfig({ permissionMode: opt.value });
+                        } else {
+                          setDraftMode(opt.value);
+                          onRememberDefaults({ lastUsedPermissionMode: opt.value });
+                        }
+                        setOpenMenu(null);
+                      }}
+                      className={`w-full flex items-start justify-between gap-2 px-2.5 py-2 rounded-lg text-left transition-colors ${
+                        isSelected
+                          ? 'bg-white/[0.11] text-white'
+                          : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[13.5px] font-medium leading-tight">{opt.label}</div>
+                        <div className="text-[11.5px] text-slate-400 mt-0.5 leading-snug">
+                          {opt.desc}
+                        </div>
+                      </div>
+                      {isSelected && (
+                        <Check className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--accent)' }} />
+                      )}
+                    </button>
+                  );
+                })}
+                {fullAccessOffered && sessionId && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (fullAccessOn) return;
+                        if (fullAccessConfirmedRef.current.has(sessionId)) {
+                          onUpdateConfig({ codexFullAccess: true });
+                          setOpenMenu(null);
+                        } else {
+                          setFullAccessAsk(true);
+                        }
+                      }}
+                      className={`w-full flex items-start justify-between gap-2 px-2.5 py-2 rounded-lg text-left transition-colors ${
+                        fullAccessOn ? 'bg-orange-500/15' : 'hover:bg-orange-500/10'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[13.5px] font-medium leading-tight text-orange-400">Full access</div>
+                        <div className="text-[11.5px] text-orange-300/80 mt-0.5 leading-snug">
+                          Unrestricted access to the internet and any file on your computer
+                        </div>
+                      </div>
+                      {fullAccessOn && <Check className="w-3.5 h-3.5 shrink-0 mt-0.5 text-orange-400" />}
+                    </button>
+                    {fullAccessAsk && !fullAccessOn && (
+                      <div className="px-2.5 py-2 rounded-lg border border-orange-400/30 bg-orange-500/10 space-y-2">
+                        <div className="text-[11.5px] text-orange-200 leading-snug">
+                          GPT can run any command and change any file without asking. Use it for this chat?
+                        </div>
+                        <div className="flex justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setFullAccessAsk(false)}
+                            className="px-2 py-1 rounded-md text-[11.5px] text-slate-300 hover:bg-white/[0.08]"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              fullAccessConfirmedRef.current.add(sessionId);
+                              setFullAccessAsk(false);
+                              onUpdateConfig({ codexFullAccess: true });
+                              setOpenMenu(null);
+                            }}
+                            className="px-2 py-1 rounded-md text-[11.5px] font-medium bg-orange-500/25 hover:bg-orange-500/35 text-orange-100 border border-orange-400/40"
+                          >
+                            Use Full access
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Circular Send / Queue / Stop Button */}
+          {sessionStatus === 'running' ? (
+            <div className="flex items-center gap-1 ml-1">
+              {canSend && (
+                <button
+                  type="button"
+                  onClick={() => void handleSubmit()}
+                  style={{ backgroundColor: 'var(--accent)' }}
+                  className="w-8 h-8 rounded-full flex items-center justify-center text-primary-foreground hover:opacity-90 transition-all"
+                  title="Queue message (sends automatically when current turn finishes)"
+                >
+                  <ListPlus className="w-4 h-4" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onStopSession}
+                className="w-8 h-8 rounded-full flex items-center justify-center bg-rose-500/25 hover:bg-rose-500/35 text-rose-200 border border-rose-500/40 transition-colors"
+                title="Stop agent"
+              >
+                <Square className="w-3 h-3 fill-current" />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={!canSend}
+              onClick={() => void handleSubmit()}
+              style={{
+                backgroundColor: canSend ? 'var(--accent)' : undefined,
+              }}
+              className={`ml-1 w-8 h-8 rounded-full flex items-center justify-center transition-all ${
+                canSend
+                  ? 'text-primary-foreground hover:opacity-90'
+                  : 'bg-white/[0.1] text-slate-400 cursor-not-allowed'
+              }`}
+              title="Send prompt"
+            >
+              <ArrowUp className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+const ChatCanvasInner: React.FC<Props> = ({
+  projects,
+  selectedDraftProjectId,
+  onSelectDraftProject,
+  project,
+  session,
+  parentSession,
+  childSessions,
+  settings,
+  wallpaperDataUrl,
+  providerStatuses,
+  ollamaModels,
+  queuedMessages = EMPTY_QUEUE,
+  pendingConfirmation = null,
+  onRespondConfirmation,
+  contextSkills = EMPTY_SKILLS,
+  isSplitPane = false,
+  isFocusedPane = true,
+  loadFailed = false,
+  onRetryLoad,
+  onFocusPane,
+  onCloseSplitPane,
+  onSelectSession,
+  onSendMessage,
+  onQueueMessage,
+  onRemoveQueuedMessage,
+  onSendQueuedNow,
+  onClearQueue,
+  onStartNewFromDraft,
+  onStopSession,
+  onUpdateConfig,
+  onRememberDefaults,
+  defaultDraftConfig,
+  onAddProject,
+  onNewProject,
+  onRenameProject,
+  onOpenImportClaude,
+  onOpenThemes,
+  onOpenFilePath,
+  onOpenDiffFilePath,
+  onQuickHandoff,
+  onOpenHandoffModal,
+  onCompactSession,
+  onClearSession,
+  onToggleSplit,
+  onToggleBrowser,
+  onRelaunchApp,
+  onAnnotateImage,
+  onCompareImage,
+  externalAttachments,
+  onConsumeExternalAttachments,
+  externalPromptInsert,
+  onPromptChange,
+  hideTopBar,
+  hideBackdrop,
+  externalDriftTrigger,
+  claudeOnly,
+  emptyState,
+  readOnly = false,
+  compactPadding = false,
+  centerInWindow = false,
+  onOpenSubagentPanel,
+  showSubagentActivity = false,
+}) => {
+  const mainRef = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const mainEl = mainRef.current;
+    if (!mainEl) return;
+    if (!centerInWindow) {
+      mainEl.style.removeProperty('--chat-center-extra-right');
+      return;
+    }
+    const basePaddingPx = compactPadding ? 16 : 24;
+    const syncCenterOffset = () => {
+      const rect = mainEl.getBoundingClientRect();
+      const extraRight = computeChatCenterExtraRight({
+        windowWidth: window.innerWidth,
+        paneLeft: rect.left,
+        paneRight: rect.right,
+        basePaddingPx,
+      });
+      mainEl.style.setProperty('--chat-center-extra-right', `${extraRight}px`);
+    };
+    syncCenterOffset();
+    const ro = new ResizeObserver(syncCenterOffset);
+    ro.observe(mainEl);
+    window.addEventListener('resize', syncCenterOffset);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', syncCenterOffset);
+      mainEl.style.removeProperty('--chat-center-extra-right');
+    };
+  }, [centerInWindow, compactPadding]);
+  const [subagentExpanded, setSubagentExpanded] = useState<Record<string, boolean>>({});
+  const [handoffBusy, setHandoffBusy] = useState<ProviderId | null>(null);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [driftCount, setDriftCount] = useState(0);
+  useEffect(() => {
+    if (externalDriftTrigger && externalDriftTrigger > 0) {
+      setDriftCount((c) => c + 1);
+    }
+  }, [externalDriftTrigger]);
+  const [renamingTitle, setRenamingTitle] = useState(false);
+  const sessionIdForRename = session?.id;
+  useEffect(() => setRenamingTitle(false), [sessionIdForRename]);
+  const [sendingError, setSendingError] = useState<string | null>(null);
+  const [setupNotice, setSetupNotice] = useState<{
+    provider: ProviderId;
+    text: string;
+    isError?: boolean;
+  } | null>(null);
+  const handleInstallProvider = useCallback(async (provider: ProviderId) => {
+    setSetupNotice(null);
+    try {
+      const res = await window.commandDeck.openProviderSetup(provider, 'install');
+      if (!res.ok) {
+        setSetupNotice({ provider, text: res.error || 'Could not launch setup.', isError: true });
+      } else {
+        setSetupNotice({
+          provider,
+          text: res.openedExternal
+            ? 'Opened download page. Switch back to Chud Code once installed.'
+            : 'Setup window opened — finish installing & signing in there, then switch back to Chud Code to auto-detect.',
+        });
+      }
+    } catch (err) {
+      setSetupNotice({
+        provider,
+        text: err instanceof Error ? err.message : String(err),
+        isError: true,
+      });
+    }
+  }, []);
+  const [lightbox, setLightbox] = useState<{ src: string; caption?: string; filePath?: string } | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const composerRef = useRef<ChatComposerHandle | null>(null);
+  // With showSubagentActivity, subagents (child sessions with originToolUseId) render inline as cards and
+  // sub-sessions in the bar and the background block. Without it (the main chat) neither is shown here.
+  // Arrays keep their identity while their sessions are unchanged, so memoised children can skip.
+  const subagentChildren = useStableArray(
+    useMemo(
+      () => (showSubagentActivity ? childSessions.filter((c) => c.originToolUseId) : EMPTY_SESSIONS),
+      [childSessions, showSubagentActivity]
+    )
+  );
+  const realChildSessions = useStableArray(
+    useMemo(
+      () => (showSubagentActivity ? childSessions.filter((c) => !c.originToolUseId) : EMPTY_SESSIONS),
+      [childSessions, showSubagentActivity]
+    )
+  );
+  // Stable handlers for the memoised transcript (App passes fresh closures on every render)
+  const openLightbox = useCallback((src: string, caption?: string, filePath?: string) => setLightbox({ src, caption, filePath }), []);
+  const toggleSubagent = useCallback(
+    (id: string) => setSubagentExpanded((prev) => ({ ...prev, [id]: !prev[id] })),
+    []
+  );
+  const stableSelectSession = useLatestCallback(onSelectSession)!;
+  const stableOpenSubagentPanel = useLatestCallback(onOpenSubagentPanel);
+  const stableOpenChildSession = useCallback(
+    (id: string) => {
+      if (stableOpenSubagentPanel) stableOpenSubagentPanel(id);
+      else stableSelectSession(id);
+    },
+    [stableOpenSubagentPanel, stableSelectSession]
+  );
+  const stableOpenFilePath = useLatestCallback(onOpenFilePath);
+  const stableOpenDiffFilePath = useLatestCallback(onOpenDiffFilePath);
+  const subagentCtx = useMemo<SubagentCtxValue>(
+    () => ({
+      showActivity: showSubagentActivity,
+      expanded: subagentExpanded,
+      toggle: toggleSubagent,
+      onOpenSubagentPanel: stableOpenSubagentPanel,
+      onZoomImage: openLightbox,
+      onOpenFilePath: stableOpenFilePath,
+      onOpenDiffFilePath: stableOpenDiffFilePath,
+      baseDir: session?.cwd || project?.path,
+      projectRoot: project?.path,
+    }),
+    [
+      showSubagentActivity,
+      subagentExpanded,
+      toggleSubagent,
+      stableOpenSubagentPanel,
+      openLightbox,
+      stableOpenFilePath,
+      stableOpenDiffFilePath,
+      session?.cwd,
+      project?.path,
+    ]
+  );
+  const runningRealSubagents = useStableArray(
+    useMemo(() => realChildSessions.filter((c) => c.status === 'running'), [realChildSessions])
+  );
+  const runningBackgroundTasks = useStableArray(
+    useMemo(
+      () =>
+        (session?.activeBackgroundTasks || []).filter(
+          (t) => t.status === 'running' && (showSubagentActivity || !isSubagentTask(t))
+        ),
+      [session?.activeBackgroundTasks, showSubagentActivity]
+    )
+  );
+  const orphanSubagents = useMemo(() => {
+    if (subagentChildren.length === 0) return [];
+    // messages not loaded yet: every child would look orphaned (cards flash while the parent loads)
+    if (session?.messagesLoaded === false) return [];
+    const toolIds = new Set<string>();
+    for (const m of session?.messages || []) for (const t of m.tools || []) {
+      toolIds.add(t.id);
+      if (t.childSessionId) toolIds.add(t.childSessionId);
+    }
+    // Only while it is still working: a finished helper whose tool call never reached the transcript
+    // (e.g. its turn was interrupted) would otherwise sit at the bottom of the chat forever.
+    return subagentChildren
+      .filter((c) => !toolIds.has(c.originToolUseId!) && !toolIds.has(c.id))
+      .filter((c) => c.status === 'running' || c.status === 'rate_limited')
+      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  }, [subagentChildren, session?.messages, session?.messagesLoaded]);
+  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+  const dragDepthRef = useRef(0);
+
+  useEffect(() => {
+    setSendingError(null);
+    // Switching sessions starts anchored at the latest message
+    stickToBottomRef.current = true;
+    setShowJumpToBottom(false);
+    requestAnimationFrame(() => {
+      const el = scrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+  }, [session?.id]);
 
   const lastScrollTopRef = useRef(0);
   const contentRef = useRef<HTMLDivElement | null>(null);
@@ -2613,139 +3923,10 @@ const ChatCanvasInner: React.FC<Props> = ({
     return m;
   }, [providerStatuses]);
 
-  const allModelOptions = useMemo(() => {
-    if (claudeOnly) {
-      return modelOptions.filter((o) => o.provider === 'claude').map((o) => ({
-        ...o,
-        subtitle: undefined as string | undefined,
-      }));
-    }
-    const localList =
-      ollamaModels.length > 0
-        ? ollamaModels.map((m) => ({
-            provider: 'ollama' as ProviderId,
-            model: m,
-            label: formatModelDisplayName('ollama', m),
-            subtitle: m,
-            group: 'Local Qwen',
-          }))
-        : [
-            {
-              provider: 'ollama' as ProviderId,
-              // No model is named here on purpose: the runner refuses an empty model with a clear message
-              // instead of silently falling back to one that may not exist.
-              model: '',
-              label: 'Local Qwen (no models found, see Settings > Local CLIs & Privacy)',
-              subtitle: undefined as string | undefined,
-              group: 'Local Qwen',
-            },
-          ];
-    const gptList = (
-      codexModels.length > 0
-        ? codexModels.map((m) => ({
-            provider: 'codex' as ProviderId,
-            model: m.id,
-            label: m.displayName,
-            subtitle: m.id as string | undefined,
-            group: 'GPT',
-          }))
-        : [
-            {
-              provider: 'codex' as ProviderId,
-              model: '',
-              label: CODEX_FALLBACK_LABEL,
-              subtitle: undefined as string | undefined,
-              group: 'GPT',
-            },
-          ]
-    ) as { provider: ProviderId; model: string; label: string; subtitle: string | undefined; group: string }[];
-    return [
-      ...modelOptions.map((o) => ({ ...o, subtitle: undefined as string | undefined })),
-      ...gptList,
-      ...localList,
-    ];
-  }, [ollamaModels, claudeOnly, codexModels, modelOptions]);
-
-  const currentProviderStatus = statusMap.get(activeProvider);
-
-  const addAttachments = (incoming: ChatFileAttachment[]) => {
-    if (incoming.length === 0) return;
-    setPendingAttachments((prev) => {
-      const seen = new Set(prev.map((a) => a.path));
-      const next = [...prev];
-      for (const item of incoming) {
-        if (!seen.has(item.path)) {
-          seen.add(item.path);
-          next.push(item);
-        }
-      }
-      return next;
-    });
-  };
-
-  const fileToBase64 = (file: File): Promise<string> =>
-    new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const res = String(reader.result || '');
-        const idx = res.indexOf(',');
-        resolve(idx >= 0 ? res.slice(idx + 1) : res);
-      };
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(file);
-    });
-
-  const ingestFileList = async (files: FileList | File[]) => {
-    const arr = Array.from(files);
-    if (arr.length === 0) return;
-    const diskPaths: string[] = [];
-    const rawFiles: File[] = [];
-    for (const f of arr) {
-      const p = window.commandDeck.getPathForFile(f);
-      if (p) diskPaths.push(p);
-      else rawFiles.push(f);
-    }
-    const added: ChatFileAttachment[] = [];
-    if (diskPaths.length > 0) {
-      const inspected = await window.commandDeck.inspectFiles(diskPaths);
-      added.push(...inspected);
-    }
-    for (const rf of rawFiles) {
-      try {
-        const b64 = await fileToBase64(rf);
-        const fallbackExt = rf.type.startsWith('image/') ? rf.type.split('/')[1] || 'png' : 'bin';
-        const saved = await window.commandDeck.savePastedFile(rf.name || `pasted.${fallbackExt}`, b64);
-        if (saved) added.push(saved);
-      } catch {
-        // ignore failed file read
-      }
-    }
-    addAttachments(added);
-  };
-
-  const handlePickFiles = async () => {
-    const picked = await window.commandDeck.pickFiles();
-    addAttachments(picked);
-  };
-
-  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    const pastedFiles: File[] = [];
-    for (let i = 0; i < items.length; i++) {
-      if (items[i].kind === 'file') {
-        const f = items[i].getAsFile();
-        if (f) pastedFiles.push(f);
-      }
-    }
-    if (pastedFiles.length > 0) {
-      e.preventDefault();
-      void ingestFileList(pastedFiles);
-    }
-  };
+  const currentProviderStatus = session ? statusMap.get(session.provider) : undefined;
 
   const availableFallbacks = useMemo(() => {
-    if (!session) return [];
+    if (!session?.provider) return [];
     const order: ProviderId[] = ['antigravity', 'claude', 'codex', 'ollama', 'gemini'];
     return order
       .filter((p) => p !== session.provider && statusMap.get(p)?.available)
@@ -2762,227 +3943,13 @@ const ChatCanvasInner: React.FC<Props> = ({
                   ? `Local Qwen (${ollamaModels[0] || 'no model'})`
                   : 'Gemini CLI',
       }));
-  }, [session, statusMap, ollamaModels]);
+  }, [session?.provider, statusMap, ollamaModels]);
 
-  // Voice dictation into the prompt box: live text goes in at the caret (replacing a selection)
-  // while you talk, the final pass replaces it, and cancelling puts the prompt back.
-  const showDictation = (text: string, final: boolean) => {
-    const anchor = dictationAnchorRef.current;
-    if (!anchor) return;
-    const next = insertDictation(anchor.original, text, anchor.selStart, anchor.selEnd);
-    setPrompt(next.text);
-    setCursorPos(next.cursor);
-    requestAnimationFrame(() => {
-      const t = textareaRef.current;
-      if (!t) return;
-      if (final) {
-        t.focus();
-        t.setSelectionRange(next.cursor, next.cursor);
-      } else {
-        t.scrollTop = t.scrollHeight;
-      }
-    });
-  };
-  const dictationBegin = useStableHandler(() => {
-    const el = textareaRef.current;
-    const original = el ? el.value : prompt;
-    const selStart = el?.selectionStart ?? original.length;
-    dictationAnchorRef.current = { original, selStart, selEnd: el?.selectionEnd ?? selStart };
-    sendAfterDictationRef.current = false;
-    dictationSessionRef.current = session?.id;
-    requestAnimationFrame(() => textareaRef.current?.focus()); // so Enter means "stop and send"
-  });
-  const dictationPartial = useStableHandler((text: string) => showDictation(text, false));
-  const dictationFinal = useStableHandler((text: string) => {
-    showDictation(text, true);
-    dictationAnchorRef.current = null;
-    const send = sendAfterDictationRef.current || voice.autoSend;
-    sendAfterDictationRef.current = false;
-    // the user switched sessions mid-transcription: keep the text in the box, don't send it elsewhere
-    if (send && text && dictationSessionRef.current === session?.id) setDictationSendTick((n) => n + 1);
-  });
-  const dictationCancel = useStableHandler(() => {
-    const anchor = dictationAnchorRef.current;
-    dictationAnchorRef.current = null;
-    sendAfterDictationRef.current = false;
-    if (anchor) setPrompt(anchor.original);
-  });
-  const dictationTarget = useMemo<DictationTarget>(
-    () => ({ begin: dictationBegin, partial: dictationPartial, final: dictationFinal, cancel: dictationCancel }),
-    [dictationBegin, dictationPartial, dictationFinal, dictationCancel]
-  );
-
-  // Send after dictation, once the final prompt has rendered (handleSubmit reads `prompt`)
-  useEffect(() => {
-    if (dictationSendTick > 0) void handleSubmit();
-  }, [dictationSendTick]);
-
-  const handleSubmit = async () => {
-    if (dictation.getState().owner === dictationOwner) {
-      // Enter / Send mid-dictation: finish it, then send the final text
-      sendAfterDictationRef.current = true;
-      void dictation.stop();
-      return;
-    }
-    const trimmed = prompt.trim();
-    if (!trimmed && pendingAttachments.length === 0) return;
+  const scrollToBottomOnSubmit = useStableHandler(() => {
     stickToBottomRef.current = true;
     setShowJumpToBottom(false);
     requestAnimationFrame(followBottom);
-
-    // Intercept local slash commands before dispatching to CLI
-    if (trimmed.startsWith('/')) {
-      const spIdx = trimmed.indexOf(' ');
-      const cmdName = (spIdx >= 0 ? trimmed.slice(1, spIdx) : trimmed.slice(1)).toLowerCase();
-      const cmdArgs = spIdx >= 0 ? trimmed.slice(spIdx + 1).trim() : '';
-
-      if (cmdName === 'split') {
-        setPrompt('');
-        onToggleSplit?.();
-        return;
-      }
-      if (cmdName === 'browser') {
-        setPrompt('');
-        onToggleBrowser?.();
-        return;
-      }
-      if (cmdName === 'reload') {
-        setPrompt('');
-        onRelaunchApp?.();
-        return;
-      }
-      if (cmdName === 'handoff') {
-        setPrompt('');
-        if (session && cmdArgs && onQuickHandoff && availableFallbacks[0]) {
-          await onQuickHandoff(availableFallbacks[0].provider, cmdArgs);
-        } else {
-          onOpenHandoffModal?.();
-        }
-        return;
-      }
-      if (cmdName === 'clear' && session && onClearSession) {
-        setPrompt('');
-        await onClearSession();
-        return;
-      }
-      if (cmdName === 'compact' && session && onCompactSession && session.status !== 'running') {
-        setPrompt('');
-        await onCompactSession();
-        return;
-      }
-
-      // Expand /review or project-local .claude/commands/*.md templates
-      let expandedPrompt: string | null = null;
-      if (cmdName === 'review') {
-        expandedPrompt = cmdArgs
-          ? `Review the current uncommitted git diff with focus on: ${cmdArgs}. Point out bugs, edge cases, regressions, or missing tests with exact file:line references.`
-          : 'Review the current uncommitted git diff in this repository. Point out bugs, edge cases, regressions, or missing tests with exact file:line references.';
-      } else {
-        const customCmd = allCommands.find(
-          (c) => c.source !== 'builtin' && c.name.toLowerCase() === cmdName && c.content
-        );
-        if (customCmd?.content) {
-          expandedPrompt = customCmd.content.includes('$ARGUMENTS')
-            ? customCmd.content.replace(/\$ARGUMENTS/g, cmdArgs)
-            : cmdArgs
-              ? `${customCmd.content}\n\n${cmdArgs}`
-              : customCmd.content;
-        }
-      }
-
-      if (expandedPrompt !== null) {
-        const attachmentsToSend = [...pendingAttachments];
-        setSendingError(null);
-        setPrompt('');
-        setPendingAttachments([]);
-        if (session && session.status === 'running' && onQueueMessage) {
-          onQueueMessage({
-            prompt: expandedPrompt,
-            attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
-            provider: activeProvider,
-            model: activeModel,
-            effort: activeEffort,
-            permissionMode: activeMode,
-          });
-          return;
-        }
-        try {
-          if (session) {
-            await onSendMessage(expandedPrompt, {
-              provider: activeProvider,
-              model: activeModel,
-              effort: activeEffort,
-              permissionMode: activeMode,
-              attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
-            });
-          } else {
-            await onStartNewFromDraft(expandedPrompt, {
-              projectId: selectedDraftProjectId,
-              provider: draftProvider,
-              model: draftModel,
-              effort: draftEffort,
-              ultracode: ultracodeOn,
-              permissionMode: draftMode,
-              attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
-            });
-            setDraftUltracode(false);
-          }
-        } catch (err) {
-          setSendingError(err instanceof Error ? err.message : String(err));
-          setPrompt((current) => current || trimmed);
-          setPendingAttachments(attachmentsToSend);
-        }
-        return;
-      }
-    }
-
-    const attachmentsToSend = [...pendingAttachments];
-    setSendingError(null);
-    setPrompt('');
-    setPendingAttachments([]);
-
-    // Queue message cleanly when the session is currently mid-turn!
-    if (session && session.status === 'running') {
-      if (onQueueMessage) {
-        onQueueMessage({
-          prompt: trimmed,
-          attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
-          provider: activeProvider,
-          model: activeModel,
-          effort: activeEffort,
-          permissionMode: activeMode,
-        });
-      }
-      return;
-    }
-
-    try {
-      if (session) {
-        await onSendMessage(trimmed, {
-          provider: activeProvider,
-          model: activeModel,
-          effort: activeEffort,
-          permissionMode: activeMode,
-          attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
-        });
-      } else {
-        await onStartNewFromDraft(trimmed, {
-          projectId: selectedDraftProjectId,
-          provider: draftProvider,
-          model: draftModel,
-          effort: draftEffort,
-          ultracode: ultracodeOn,
-          permissionMode: draftMode,
-          attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
-        });
-        setDraftUltracode(false);
-      }
-    } catch (err) {
-      setSendingError(err instanceof Error ? err.message : String(err));
-      setPrompt((current) => current || trimmed);
-      setPendingAttachments(attachmentsToSend);
-    }
-  };
+  });
 
   const backdropClass =
     settings.backdropStyle === 'aurora-mesh'
@@ -2997,6 +3964,7 @@ const ChatCanvasInner: React.FC<Props> = ({
 
   return (
     <main
+      ref={mainRef}
       onMouseDown={() => onFocusPane?.()}
       className={`relative flex-1 min-w-0 h-full flex flex-col overflow-hidden ${skipBackdrop ? '' : backdropClass} ${
         isSplitPane
@@ -3030,7 +3998,7 @@ const ChatCanvasInner: React.FC<Props> = ({
         dragDepthRef.current = 0;
         setIsDraggingOver(false);
         if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-          void ingestFileList(e.dataTransfer.files);
+          void composerRef.current?.ingestFiles(e.dataTransfer.files);
         }
       }}
     >
@@ -3047,7 +4015,7 @@ const ChatCanvasInner: React.FC<Props> = ({
           </div>
         </div>
       )}
-      {/* Static Backdrop + Pre-Blurred Feathered Frosted-Glass Column (zero live backdrop-filter readback) */}
+      {/* Workspace Wallpaper Backdrop */}
       {!skipBackdrop && <ThemeBackdrop settings={settings} wallpaperDataUrl={wallpaperDataUrl} />}
 
       {/* Takumi's Panda AE86 Inertia Drift Overlay */}
@@ -3057,6 +4025,17 @@ const ChatCanvasInner: React.FC<Props> = ({
       {!hideTopBar && (
       <div className="relative z-10 flex items-center justify-between gap-3 px-4 py-1.5 border-b border-white/[0.06] bg-black/20">
         <div className="flex items-center gap-2 min-w-0 text-[13px]">
+          {project && (
+            <>
+              <span
+                className="text-slate-400 truncate max-w-[140px]"
+                title={project.path}
+              >
+                {getProjectDisplayName(project)}
+              </span>
+              <span className="text-slate-500/80 shrink-0">/</span>
+            </>
+          )}
           {parentSession && (
             <>
               <button
@@ -3077,7 +4056,7 @@ const ChatCanvasInner: React.FC<Props> = ({
                 void window.commandDeck.renameSession(session.id, title).catch((err) => console.error('Rename failed', err));
               }}
               onCancel={() => setRenamingTitle(false)}
-              className="min-w-[140px] w-[min(360px,35vw)] bg-black/40 border border-cyan-400/50 rounded px-1.5 py-0 text-[13px] font-medium text-white outline-none focus:border-cyan-300"
+              className="min-w-[140px] w-[min(360px,35vw)] bg-black/40 border border-brand-400/50 rounded px-1.5 py-0 text-[13px] font-medium text-white outline-none focus:border-brand-300"
             />
           ) : (
             <span
@@ -3112,7 +4091,7 @@ const ChatCanvasInner: React.FC<Props> = ({
       </div>
       )}
 
-      {/* Center Reading Column (sits cleanly above the continuous full-height glass column) */}
+      {/* Center Reading Column */}
       <div
         ref={scrollRef}
         onScroll={handleChatScroll}
@@ -3138,8 +4117,13 @@ const ChatCanvasInner: React.FC<Props> = ({
         onKeyDown={(e) => {
           if (['PageUp', 'Home', 'ArrowUp'].includes(e.key)) stopFollowingByUser();
         }}
-        style={{ scrollbarGutter: 'stable both-edges' }}
-        className="relative z-10 flex-1 overflow-y-auto px-6"
+        style={{
+          scrollbarGutter: 'stable both-edges',
+          paddingRight: centerInWindow
+            ? `calc(${compactPadding ? '1rem' : '1.5rem'} + var(--chat-center-extra-right, 0px))`
+            : undefined,
+        }}
+        className={`relative z-10 flex-1 overflow-y-auto ${compactPadding ? 'px-4' : 'px-6'}`}
       >
         <div ref={contentRef} className="min-h-full chat-column-width py-6">
           {!session ? (
@@ -3178,26 +4162,45 @@ const ChatCanvasInner: React.FC<Props> = ({
 
                     {projects.map((p) => {
                       const isPicked = p.id === selectedDraftProjectId;
+                      const label = getProjectDisplayName(p);
                       return (
-                        <button
+                        <div
                           key={p.id}
-                          type="button"
-                          onClick={() => onSelectDraftProject(p.id)}
-                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-[14px] transition-colors ${
+                          className={`group flex items-center gap-1 rounded-lg transition-colors ${
                             isPicked
                               ? 'bg-white/[0.11] text-white font-medium'
                               : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'
                           }`}
-                          title={p.name}
                         >
-                          <span className="flex items-center gap-2.5 min-w-0">
-                            <Folder className="w-4 h-4 text-slate-400 shrink-0" />
-                            <span className="truncate">{p.name}</span>
-                          </span>
-                          {isPicked && (
-                            <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+                          <button
+                            type="button"
+                            onClick={() => onSelectDraftProject(p.id)}
+                            className="flex-1 min-w-0 flex items-center justify-between gap-2 px-2.5 py-2 text-left text-[14px]"
+                            title={`${label}\n${p.path}`}
+                          >
+                            <span className="flex items-center gap-2.5 min-w-0">
+                              <Folder className="w-4 h-4 text-slate-400 shrink-0" />
+                              <span className="truncate">{label}</span>
+                            </span>
+                            {isPicked && (
+                              <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+                            )}
+                          </button>
+                          {onRenameProject && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onRenameProject(p);
+                              }}
+                              className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 mr-1 rounded-md hover:bg-white/10 text-slate-400 hover:text-white transition-opacity shrink-0"
+                              title="Rename project (display only)"
+                              aria-label={`Rename ${label}`}
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
                           )}
-                        </button>
+                        </div>
                       );
                     })}
                   </div>
@@ -3251,7 +4254,7 @@ const ChatCanvasInner: React.FC<Props> = ({
                         type="button"
                         onClick={() => void handleInstallProvider('claude')}
                         style={{ backgroundColor: 'var(--accent)' }}
-                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11.5px] font-semibold text-slate-950 hover:opacity-90 transition-opacity"
+                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11.5px] font-semibold text-primary-foreground hover:opacity-90 transition-opacity"
                       >
                         <Terminal className="w-3.5 h-3.5" />
                         <span>Install Claude Code</span>
@@ -3294,7 +4297,7 @@ const ChatCanvasInner: React.FC<Props> = ({
             </div>
           ) : (
             <>
-              {/* Quick Sub-Sessions Bar if this parent has child sessions */}
+              {/* Quick Sub-Sessions Bar if this parent has child sessions (with showSubagentActivity) */}
               {realChildSessions.length > 0 && (
                 <div className="mb-4 p-2.5 rounded-lg bg-white/[0.04] border border-white/[0.08] space-y-1.5">
                   <div className="text-[11px] uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
@@ -3306,11 +4309,11 @@ const ChatCanvasInner: React.FC<Props> = ({
                       <button
                         key={c.id}
                         type="button"
-                        onClick={() => onSelectSession(c.id)}
+                        onClick={() => stableOpenChildSession(c.id)}
                         className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.13] text-[12px] text-slate-200 border border-white/[0.07]"
                       >
                         {c.status === 'running' ? (
-                          <Loader2 className="w-3 h-3 animate-spin text-sky-400" />
+                          <Loader2 className="w-3 h-3 animate-spin text-brand-400" />
                         ) : (
                           <span
                             className={`w-1.5 h-1.5 rounded-full ${
@@ -3344,7 +4347,7 @@ const ChatCanvasInner: React.FC<Props> = ({
                         type="button"
                         onClick={() => void handleInstallProvider(currentProviderStatus.provider)}
                         style={{ backgroundColor: 'var(--accent)' }}
-                        className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] font-semibold text-slate-950 hover:opacity-90 transition-opacity shrink-0"
+                        className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] font-semibold text-primary-foreground hover:opacity-90 transition-opacity shrink-0"
                       >
                         {currentProviderStatus.provider === 'ollama' ? (
                           <ExternalLink className="w-3 h-3" />
@@ -3399,10 +4402,10 @@ const ChatCanvasInner: React.FC<Props> = ({
                 <div className="py-16 text-center space-y-3">
                   <Terminal className="w-8 h-8 mx-auto text-slate-500" />
                   <p className="text-[15px] text-slate-300 font-medium">
-                    Ready in <span className="text-white">{project?.name}</span>
+                    Ready in <span className="text-white">{getProjectDisplayName(project)}</span>
                   </p>
                   <p className="text-[13.5px] text-slate-400 max-w-md mx-auto">
-                    Send a prompt below. Any subagents spawned by the CLI will automatically appear as expandable cards inside the chat.
+                    Send a prompt below. Any subagents spawned by the CLI will automatically appear in the Subagents panel.
                   </p>
                 </div>
                 )
@@ -3420,7 +4423,7 @@ const ChatCanvasInner: React.FC<Props> = ({
                   projectRoot={project?.path}
                   subagentChildren={subagentChildren}
                   subagentCtx={subagentCtx}
-                  onSelectSession={stableSelectSession}
+                  onSelectSession={stableOpenChildSession}
                   onZoomImage={openLightbox}
                   onOpenFilePath={stableOpenFilePath}
                   onOpenDiffFilePath={stableOpenDiffFilePath}
@@ -3437,12 +4440,12 @@ const ChatCanvasInner: React.FC<Props> = ({
                 </SubagentCtx.Provider>
               )}
 
-              {/* Live activity block: running real sub-sessions (Agent-tool subagents show as inline cards) & background tasks */}
+              {/* Live activity block: background tasks, plus running sub-sessions with showSubagentActivity */}
               {(runningRealSubagents.length > 0 || runningBackgroundTasks.length > 0) && (
                 <BackgroundActivityBlock
                   subagents={runningRealSubagents}
                   tasks={runningBackgroundTasks}
-                  onSelectSession={stableSelectSession}
+                  onSelectSession={stableOpenChildSession}
                 />
               )}
 
@@ -3503,14 +4506,30 @@ const ChatCanvasInner: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Bottom Floating Composer Bar (always available — starts a new session directly from the New screen!) */}
-      <div className="relative z-20 px-6 pb-4 pt-2">
+      {/* Bottom Floating Composer Bar (hidden for read-only provider-native subagents) */}
+      <div
+        style={
+          centerInWindow
+            ? {
+                paddingRight: `calc(${compactPadding ? '1rem' : '1.5rem'} + var(--chat-center-extra-right, 0px))`,
+              }
+            : undefined
+        }
+        className={`relative z-20 ${compactPadding ? 'px-4 pb-3 pt-1.5' : 'px-6 pb-4 pt-2'}`}
+      >
         {session && showJumpToBottom && (
-          <div className="absolute -top-10 left-1/2 -translate-x-1/2 z-30">
+          <div
+            style={
+              centerInWindow
+                ? { left: 'calc(50% - var(--chat-center-extra-right, 0px) / 2)' }
+                : undefined
+            }
+            className="absolute -top-10 left-1/2 -translate-x-1/2 z-30"
+          >
             <button
               type="button"
               onClick={jumpToBottom}
-              className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-900/90 hover:bg-slate-800 border border-white/15 text-[12px] text-slate-200 shadow-lg backdrop-blur-md transition-colors"
+              className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-popover/90 hover:bg-muted border border-brand-400/35 hover:border-brand-400/60 text-[12px] text-foreground shadow-lg backdrop-blur-md transition-colors"
             >
               <ArrowDown className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
               <span>Jump to bottom</span>
@@ -3522,11 +4541,23 @@ const ChatCanvasInner: React.FC<Props> = ({
           <ConfirmCard key={pendingConfirmation.id} request={pendingConfirmation} onRespond={onRespondConfirmation} />
         )}
 
+        {readOnly ? (
+          <div className="chat-column-width flex items-center justify-between gap-2 rounded-2xl border border-border bg-background/60 px-3.5 py-2.5 text-xs text-muted-foreground shadow-lg backdrop-blur-md">
+            <span className="flex items-center gap-2 min-w-0">
+              <Eye className="size-3.5 text-muted-foreground shrink-0" />
+              <span className="truncate">
+                Read-only provider subagent — message the parent thread to steer or follow up.
+              </span>
+            </span>
+          </div>
+        ) : (
+        <>
+
         {/* Queued follow-up messages strip while agent is running */}
         {queuedMessages.length > 0 && (
-          <div className="chat-column-width mb-2 rounded-xl border border-white/[0.11] bg-[#0a0d13]/90 px-3 py-2 space-y-1.5">
+          <div className="chat-column-width mb-2 rounded-xl border border-white/[0.11] bg-background/90 px-3 py-2 space-y-1.5">
             <div className="flex items-center justify-between text-[11.5px] text-slate-400">
-              <span className="flex items-center gap-1.5 font-medium text-sky-300">
+              <span className="flex items-center gap-1.5 font-medium text-brand-300">
                 <ListPlus className="w-3.5 h-3.5" />
                 <span>Queued ({queuedMessages.length}) — sends automatically when turn finishes</span>
               </span>
@@ -3555,7 +4586,7 @@ const ChatCanvasInner: React.FC<Props> = ({
                       <button
                         type="button"
                         onClick={() => onSendQueuedNow(qm.id)}
-                        className="flex items-center gap-1 px-2 py-0.5 rounded bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/30 text-[11px] font-medium text-sky-200 transition-colors"
+                        className="flex items-center gap-1 px-2 py-0.5 rounded bg-brand-500/20 hover:bg-brand-500/35 border border-brand-400/30 text-[11px] font-medium text-brand-200 transition-colors"
                         title="Interrupt current turn and send this message now"
                       >
                         <ArrowUp className="w-3 h-3" />
@@ -3579,602 +4610,56 @@ const ChatCanvasInner: React.FC<Props> = ({
           </div>
         )}
 
-        <div
-          style={{ backgroundColor: 'color-mix(in srgb, var(--surface-bg) 92%, #000)' }}
-          className="relative chat-column-width rounded-2xl border border-white/[0.12] shadow-2xl"
-        >
-          {/* Live @file / $skill / /command autocomplete popover */}
-          {activeTrigger && mentionSuggestions.length > 0 && (
-            <div
-              style={{ backgroundColor: 'color-mix(in srgb, var(--sidebar-bg) 97%, #000)' }}
-              className="absolute left-0 right-0 bottom-full mb-2 rounded-xl border border-white/[0.14] shadow-2xl backdrop-blur-xl overflow-hidden z-50"
-            >
-              <div className="px-3 py-1.5 border-b border-white/[0.07] flex items-center justify-between text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
-                <span>
-                  {activeTrigger.char === '@'
-                    ? 'Project Files'
-                    : activeTrigger.char === '$'
-                      ? 'Skills'
-                      : 'Slash Commands'}
-                </span>
-                <span className="normal-case font-normal text-slate-500">↑↓ · Tab/Enter · Esc</span>
-              </div>
-              <div className="max-h-[240px] overflow-y-auto p-1.5 space-y-0.5">
-                {mentionSuggestions.map((item, idx) => {
-                  const selected = idx === mentionIndex;
-                  return (
-                    <button
-                      key={`${item.kind}:${item.value}`}
-                      type="button"
-                      onMouseEnter={() => setMentionIndex(idx)}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        applyMentionSuggestion(item);
-                      }}
-                      className={`w-full flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-lg text-left transition-colors ${
-                        selected
-                          ? 'bg-white/[0.12] text-white'
-                          : 'text-slate-300 hover:bg-white/[0.06]'
-                      }`}
-                    >
-                      <span className="flex items-center gap-2 min-w-0">
-                        {item.kind === '@' ? (
-                          <FileCode2 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                        ) : item.kind === '$' ? (
-                          <Sparkles className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                        ) : (
-                          <Terminal className="w-3.5 h-3.5 text-violet-300 shrink-0" />
-                        )}
-                        <span className="text-[13px] font-medium truncate">{item.label}</span>
-                        <span className="text-[12px] text-slate-400 truncate">{item.detail}</span>
-                      </span>
-                      {'source' in item && (
-                        <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-400 shrink-0">
-                          {item.source}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-          {/* Pending Attachments Preview Strip */}
-          {pendingAttachments.length > 0 && (
-            <div className="flex flex-wrap gap-2 px-3.5 pt-3 pb-1">
-              {pendingAttachments.map((att) => (
-                <div
-                  key={att.path}
-                  title={att.path}
-                  className="group relative flex items-center gap-2 rounded-lg border border-white/[0.12] bg-white/[0.06] pr-7 pl-2 py-1.5 text-[11.5px] text-slate-200 max-w-[240px]"
-                >
-                  {att.isImage && att.previewDataUrl ? (
-                    <img
-                      src={att.previewDataUrl}
-                      alt={att.name}
-                      onClick={() => setLightbox({ src: att.previewDataUrl!, caption: att.name })}
-                      className="w-8 h-8 rounded object-cover shrink-0 cursor-zoom-in border border-white/10"
-                    />
-                  ) : (
-                    <FileText className="w-4 h-4 text-slate-400 shrink-0" />
-                  )}
-                  <div className="min-w-0">
-                    <div className="truncate font-medium leading-tight">{att.name}</div>
-                    {att.size ? (
-                      <div className="text-[10px] text-slate-400 font-mono">{formatFileSize(att.size)}</div>
-                    ) : null}
-                  </div>
-                  {att.isImage && att.previewDataUrl && onAnnotateImage && (
-                    <button
-                      type="button"
-                      onClick={() => onAnnotateImage(att.previewDataUrl!, att.name)}
-                      className="p-1 rounded bg-white/[0.08] hover:bg-rose-500/30 text-slate-300 hover:text-rose-100 shrink-0"
-                      title="Annotate this image before sending"
-                    >
-                      <Pencil className="w-3 h-3" />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPendingAttachments((prev) => prev.filter((item) => item.path !== att.path))
-                    }
-                    className="absolute top-1 right-1 p-0.5 rounded bg-black/40 hover:bg-black/75 text-slate-300 hover:text-white"
-                    title="Remove attachment"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <textarea
-            ref={textareaRef}
-            value={prompt}
-            onChange={(e) => {
-              setPrompt(e.target.value);
-              setCursorPos(e.target.selectionStart ?? e.target.value.length);
-              setMentionDismissedAt(null);
-            }}
-            onClick={(e) => {
-              const t = e.currentTarget;
-              setCursorPos(t.selectionStart ?? t.value.length);
-            }}
-            onKeyUp={(e) => {
-              const t = e.currentTarget;
-              setCursorPos(t.selectionStart ?? t.value.length);
-            }}
-            onPaste={handlePaste}
-            onKeyDown={(e) => {
-              if (activeTrigger && mentionSuggestions.length > 0) {
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault();
-                  setMentionIndex((i) => (i + 1) % mentionSuggestions.length);
-                  return;
-                }
-                if (e.key === 'ArrowUp') {
-                  e.preventDefault();
-                  setMentionIndex((i) => (i - 1 + mentionSuggestions.length) % mentionSuggestions.length);
-                  return;
-                }
-                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
-                  e.preventDefault();
-                  applyMentionSuggestion(mentionSuggestions[mentionIndex]);
-                  return;
-                }
-                if (e.key === 'Escape') {
-                  e.preventDefault();
-                  setMentionDismissedAt(activeTrigger.start);
-                  return;
-                }
-              }
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void handleSubmit();
-              }
-            }}
-            rows={1}
-            readOnly={dictating}
-            placeholder={
-              dictating
-                ? 'Listening…'
-                : session?.status === 'running'
-                  ? 'Agent is working — type to queue your next message...'
-                  : 'Ask anything. @ files, $ skills, / commands'
-            }
-            className={`w-full bg-transparent px-4 pt-3.5 pb-2 text-[15px] placeholder:text-slate-400/70 focus:outline-none resize-none leading-relaxed ${
-              dictating ? 'text-slate-300 caret-transparent' : 'text-white'
-            }`}
-          />
-
-          <div
-            ref={menuContainerRef}
-            className="relative flex items-center justify-between gap-2 px-3 pb-2.5 pt-1 text-[13.5px]"
-          >
-            {/* Left: Attachment + voice dictation */}
-            <div className="flex items-center gap-0.5 min-w-0">
-              <button
-                type="button"
-                onClick={() => void handlePickFiles()}
-                className="flex items-center gap-1.5 p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] transition-colors"
-                title="Attach files or images (or drag & drop / Ctrl+V)"
-              >
-                <Plus className="w-[18px] h-[18px]" />
-                {pendingAttachments.length > 0 && (
-                  <span className="text-[11px] font-mono text-white bg-white/[0.12] px-1.5 py-0.5 rounded-full leading-none">
-                    {pendingAttachments.length}
-                  </span>
-                )}
-              </button>
-              {voice.enabled && (
-                <DictationButton
-                  owner={dictationOwner}
-                  active={!isSplitPane || isFocusedPane !== false}
-                  voice={voice}
-                  target={dictationTarget}
-                />
-              )}
-            </div>
-
-            {/* Right: Model + Effort, Permission Mode, Circular Send/Stop */}
-            <div className="flex items-center gap-1.5">
-              {/* Combined Model + Effort Selector */}
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (openMenu !== 'model') refreshCodex(false);
-                    setOpenMenu((m) => (m === 'model' ? null : 'model'));
-                  }}
-                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg transition-colors ${
-                    openMenu === 'model'
-                      ? 'bg-white/[0.11] text-white'
-                      : 'hover:bg-white/[0.07] text-slate-200'
-                  }`}
-                  title="Select model & reasoning effort"
-                >
-                  <ProviderMark provider={activeProvider} className="w-[15px] h-[15px] shrink-0" />
-                  <span className="font-semibold text-white whitespace-nowrap">
-                    {formatModelDisplayName(activeProvider, activeModel)}
-                  </span>
-                  <span className="text-slate-400 font-normal whitespace-nowrap">
-                    {activeEffortLabel}
-                  </span>
-                </button>
-
-                {openMenu === 'model' && (
-                  <div
-                    style={{ backgroundColor: 'color-mix(in srgb, var(--sidebar-bg) 96%, #000)' }}
-                    className="absolute right-0 bottom-full mb-2 w-[280px] rounded-xl border border-white/[0.14] shadow-2xl backdrop-blur-xl overflow-hidden z-50"
-                  >
-                    <div className="max-h-[290px] overflow-y-auto p-1.5 space-y-2">
-                      {['Claude', 'Gemini', 'GPT', 'Claude & GPT (Google AI)', 'Local Qwen'].map((grp) => {
-                        const groupItems = allModelOptions.filter((o) => o.group === grp);
-                        if (groupItems.length === 0) return null;
-                        return (
-                          <div key={grp} className="space-y-0.5">
-                            <div className="px-2.5 py-1 text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
-                              {grp}
-                            </div>
-                            {grp === 'GPT' && codexProblem && (
-                              <div className="px-2.5 py-1 text-[11.5px] text-slate-500 leading-snug">
-                                {codexProblem.message}
-                                {codexProblem.fix && (
-                                  <>
-                                    {' '}
-                                    Fix: <code className="font-mono text-slate-400">{codexProblem.fix}</code>
-                                  </>
-                                )}
-                              </div>
-                            )}
-                            {groupItems.map((o) => {
-                              const avail = o.provider === 'codex' ? true : statusMap.get(o.provider)?.available;
-                              const isSelected =
-                                activeProvider === o.provider &&
-                                (activeModel === o.model ||
-                                  formatModelDisplayName(activeProvider, activeModel) === o.label);
-                              return (
-                                <button
-                                  key={`${o.provider}::${o.model}`}
-                                  type="button"
-                                  onClick={() => {
-                                    if (session) {
-                                      onUpdateConfig({ provider: o.provider, model: o.model });
-                                    } else {
-                                      setDraftProvider(o.provider);
-                                      setDraftModel(o.model);
-                                      onRememberDefaults({
-                                        lastUsedProvider: o.provider,
-                                        lastUsedModel: o.model,
-                                      });
-                                    }
-                                    setOpenMenu(null);
-                                  }}
-                                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-[13.5px] transition-colors ${
-                                    isSelected
-                                      ? 'bg-white/[0.11] text-white font-medium'
-                                      : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'
-                                  }`}
-                                  title={o.subtitle || o.model}
-                                >
-                                  <span className="flex items-center gap-2 min-w-0">
-                                    <ProviderMark provider={o.provider} className="w-3.5 h-3.5 shrink-0" />
-                                    <span className="truncate">{o.label}</span>
-                                    {!avail && (
-                                      <span className="text-[11px] text-slate-500 shrink-0">(offline)</span>
-                                    )}
-                                  </span>
-                                  {isSelected && (
-                                    <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
-                                  )}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    {/* Effort Picker inside Model Popover */}
-                    <div className="p-2 border-t border-white/[0.08] bg-black/25 space-y-1.5">
-                      <div className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold px-1">
-                        Reasoning Effort
-                      </div>
-                      {activeProvider === 'codex' ? (
-                        <>
-                          {/* GPT: the model's own levels, verbatim from Codex's model/list */}
-                          <div className="flex flex-wrap gap-1">
-                            {codexEffortSteps.map((e) => {
-                              const active = activeCodexEffort === e;
-                              const held = codexPersistentOn && codexHeldLevel === e;
-                              return (
-                                <button
-                                  key={e}
-                                  type="button"
-                                  onClick={() => setCodexConfig({ codexEffort: e })}
-                                  title={held ? 'Your level when Persistent is off (Persistent replaces the effort level while on)' : undefined}
-                                  className={`flex-1 min-w-[42px] py-1 rounded-md text-[12px] font-medium transition-colors ${
-                                    active
-                                      ? 'bg-white/[0.15] text-white'
-                                      : held
-                                        ? 'bg-white/[0.05] text-slate-300 ring-1 ring-inset ring-white/[0.15]'
-                                        : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.06]'
-                                  }`}
-                                >
-                                  {codexEffortLabel(e)}
-                                </button>
-                              );
-                            })}
-                          </div>
-                          {(codexHasPersistent || codexFast) && (
-                            <div className="flex gap-1">
-                              {codexHasPersistent && (
-                                <button
-                                  type="button"
-                                  aria-pressed={codexPersistentOn}
-                                  title="Persistent: keeps working on long tasks until they are done, which can take hours. Stop still interrupts it."
-                                  onClick={() => {
-                                    if (codexPersistentOn) {
-                                      setCodexConfig({ codexEffort: codexHeldLevel });
-                                    } else {
-                                      // Hold on to the current level so turning Persistent off brings it back.
-                                      if (activeCodexEffort && activeCodexEffort !== CODEX_PERSISTENT_EFFORT) {
-                                        onRememberDefaults({ lastCodexEffortLevel: activeCodexEffort });
-                                      }
-                                      setCodexConfig({ codexEffort: CODEX_PERSISTENT_EFFORT });
-                                    }
-                                  }}
-                                  className={`flex-1 py-1 rounded-md text-[12px] font-medium transition-colors ${
-                                    codexPersistentOn
-                                      ? 'bg-white/[0.15] text-white'
-                                      : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.06]'
-                                  }`}
-                                >
-                                  ∞ Persistent
-                                </button>
-                              )}
-                              {codexFast && (
-                                <button
-                                  type="button"
-                                  aria-pressed={codexFastOn}
-                                  title={`${codexFast.name || 'Fast'}: ${codexFast.description || 'faster responses (priority processing); uses your ChatGPT plan limits faster.'}`}
-                                  onClick={() => setCodexConfig({ codexServiceTier: codexFastOn ? '' : codexFast.id })}
-                                  className={`flex-1 py-1 rounded-md text-[12px] font-medium transition-colors ${
-                                    codexFastOn
-                                      ? 'bg-white/[0.15] text-white'
-                                      : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.06]'
-                                  }`}
-                                >
-                                  ⚡ {codexFast.name || 'Fast'}
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </>
-                      ) : (
-                      <>
-                      <div className={`grid gap-1 ${effortOptionsShown.length >= 5 ? 'grid-cols-5' : effortOptionsShown.length === 3 ? 'grid-cols-3' : 'grid-cols-4'}`}>
-                        {effortOptionsShown.map((opt) => {
-                          const active = activeEffort === opt.value;
-                          return (
-                            <button
-                              key={opt.value}
-                              type="button"
-                              onClick={() => {
-                                if (session) {
-                                  onUpdateConfig({ effort: opt.value });
-                                } else {
-                                  setDraftEffort(opt.value);
-                                  onRememberDefaults({ lastUsedEffort: opt.value });
-                                }
-                              }}
-                              className={`py-1 rounded-md text-[12px] font-medium transition-colors ${
-                                active
-                                  ? 'bg-white/[0.15] text-white'
-                                  : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.06]'
-                              }`}
-                            >
-                              {opt.value === 'xhigh' && activeProvider !== 'claude' ? 'XHigh' : formatEffortLabel(opt.value, activeProvider)}
-                            </button>
-                          );
-                        })}
-                      </div>
-                      {ultracodeOffered && (
-                        <button
-                          type="button"
-                          aria-pressed={ultracodeOn}
-                          title="Ultracode: Claude runs multi-agent workflows for every substantive task, at the effort level above. Uses your limits much faster. This chat only, from the next message."
-                          onClick={() => {
-                            if (session) onUpdateConfig({ ultracode: !ultracodeOn });
-                            else setDraftUltracode(!ultracodeOn);
-                          }}
-                          className={`w-full py-1 rounded-md text-[12px] font-medium transition-colors ${
-                            ultracodeOn
-                              ? 'bg-white/[0.15] text-white'
-                              : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.06]'
-                          }`}
-                        >
-                          Ultracode
-                        </button>
-                      )}
-                      </>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Permission Mode Selector */}
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFullAccessAsk(false);
-                    setOpenMenu((m) => (m === 'mode' ? null : 'mode'));
-                  }}
-                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg transition-colors ${
-                    openMenu === 'mode'
-                      ? 'bg-white/[0.11] text-white'
-                      : 'hover:bg-white/[0.07] text-slate-200'
-                  }`}
-                  title="CLI execution permission mode"
-                >
-                  {fullAccessOn ? (
-                    <ShieldAlert className="w-[15px] h-[15px] text-orange-400 shrink-0" />
-                  ) : activeMode === 'auto' ? (
-                    <ShieldCheck className="w-[15px] h-[15px] text-slate-300 shrink-0" />
-                  ) : (
-                    <Shield className="w-[15px] h-[15px] text-slate-300 shrink-0" />
-                  )}
-                  <span className={`font-medium whitespace-nowrap ${fullAccessOn ? 'text-orange-400' : 'text-white'}`}>
-                    {fullAccessOn ? 'Full access' : PERMISSION_OPTIONS.find((p) => p.value === activeMode)?.label || 'Auto'}
-                  </span>
-                </button>
-
-                {openMenu === 'mode' && (
-                  <div
-                    style={{ backgroundColor: 'color-mix(in srgb, var(--sidebar-bg) 96%, #000)' }}
-                    className="absolute right-0 bottom-full mb-2 w-[235px] rounded-xl border border-white/[0.14] shadow-2xl backdrop-blur-xl p-1.5 space-y-0.5 z-50"
-                  >
-                    {PERMISSION_OPTIONS.map((opt) => {
-                      const isSelected = activeMode === opt.value && !fullAccessOn;
-                      return (
-                        <button
-                          key={opt.value}
-                          type="button"
-                          onClick={() => {
-                            if (session) {
-                              // Any normal mode ends Full access (the store clears it on a mode change).
-                              onUpdateConfig({ permissionMode: opt.value });
-                            } else {
-                              setDraftMode(opt.value);
-                              onRememberDefaults({ lastUsedPermissionMode: opt.value });
-                            }
-                            setOpenMenu(null);
-                          }}
-                          className={`w-full flex items-start justify-between gap-2 px-2.5 py-2 rounded-lg text-left transition-colors ${
-                            isSelected
-                              ? 'bg-white/[0.11] text-white'
-                              : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'
-                          }`}
-                        >
-                          <div className="min-w-0">
-                            <div className="text-[13.5px] font-medium leading-tight">{opt.label}</div>
-                            <div className="text-[11.5px] text-slate-400 mt-0.5 leading-snug">
-                              {opt.desc}
-                            </div>
-                          </div>
-                          {isSelected && (
-                            <Check className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--accent)' }} />
-                          )}
-                        </button>
-                      );
-                    })}
-                    {fullAccessOffered && session && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (fullAccessOn) return;
-                            if (fullAccessConfirmedRef.current.has(session.id)) {
-                              onUpdateConfig({ codexFullAccess: true });
-                              setOpenMenu(null);
-                            } else {
-                              setFullAccessAsk(true);
-                            }
-                          }}
-                          className={`w-full flex items-start justify-between gap-2 px-2.5 py-2 rounded-lg text-left transition-colors ${
-                            fullAccessOn ? 'bg-orange-500/15' : 'hover:bg-orange-500/10'
-                          }`}
-                        >
-                          <div className="min-w-0">
-                            <div className="text-[13.5px] font-medium leading-tight text-orange-400">Full access</div>
-                            <div className="text-[11.5px] text-orange-300/80 mt-0.5 leading-snug">
-                              Unrestricted access to the internet and any file on your computer
-                            </div>
-                          </div>
-                          {fullAccessOn && <Check className="w-3.5 h-3.5 shrink-0 mt-0.5 text-orange-400" />}
-                        </button>
-                        {fullAccessAsk && !fullAccessOn && (
-                          <div className="px-2.5 py-2 rounded-lg border border-orange-400/30 bg-orange-500/10 space-y-2">
-                            <div className="text-[11.5px] text-orange-200 leading-snug">
-                              GPT can run any command and change any file without asking. Use it for this chat?
-                            </div>
-                            <div className="flex justify-end gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => setFullAccessAsk(false)}
-                                className="px-2 py-1 rounded-md text-[11.5px] text-slate-300 hover:bg-white/[0.08]"
-                              >
-                                Cancel
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  fullAccessConfirmedRef.current.add(session.id);
-                                  setFullAccessAsk(false);
-                                  onUpdateConfig({ codexFullAccess: true });
-                                  setOpenMenu(null);
-                                }}
-                                className="px-2 py-1 rounded-md text-[11.5px] font-medium bg-orange-500/25 hover:bg-orange-500/35 text-orange-100 border border-orange-400/40"
-                              >
-                                Use Full access
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {/* Circular Send / Queue / Stop Button */}
-              {session?.status === 'running' ? (
-                <div className="flex items-center gap-1 ml-1">
-                  {(prompt.trim() || pendingAttachments.length > 0) && (
-                    <button
-                      type="button"
-                      onClick={() => void handleSubmit()}
-                      style={{ backgroundColor: 'var(--accent)' }}
-                      className="w-8 h-8 rounded-full flex items-center justify-center text-slate-950 hover:opacity-90 transition-all"
-                      title="Queue message (sends automatically when current turn finishes)"
-                    >
-                      <ListPlus className="w-4 h-4" />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={onStopSession}
-                    className="w-8 h-8 rounded-full flex items-center justify-center bg-rose-500/25 hover:bg-rose-500/35 text-rose-200 border border-rose-500/40 transition-colors"
-                    title="Stop agent"
-                  >
-                    <Square className="w-3 h-3 fill-current" />
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  disabled={!prompt.trim() && pendingAttachments.length === 0}
-                  onClick={() => void handleSubmit()}
-                  style={{
-                    backgroundColor:
-                      prompt.trim() || pendingAttachments.length > 0 ? 'var(--accent)' : undefined,
-                  }}
-                  className={`ml-1 w-8 h-8 rounded-full flex items-center justify-center transition-all ${
-                    prompt.trim() || pendingAttachments.length > 0
-                      ? 'text-slate-950 hover:opacity-90'
-                      : 'bg-white/[0.1] text-slate-400 cursor-not-allowed'
-                  }`}
-                  title="Send prompt"
-                >
-                  <ArrowUp className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+        <ChatComposer
+          composerRef={composerRef}
+          sessionId={session?.id}
+          sessionStatus={session?.status}
+          sessionProvider={session?.provider}
+          sessionModel={session?.model}
+          sessionEffort={session?.effort}
+          sessionUltracode={session?.ultracode}
+          sessionPermissionMode={session?.permissionMode}
+          sessionCodexEffort={session?.codexEffort}
+          sessionCodexServiceTier={session?.codexServiceTier}
+          sessionCodexFullAccess={session?.codexFullAccess}
+          projectPath={project?.path}
+          selectedDraftProjectId={selectedDraftProjectId}
+          voiceSettings={settings.voiceDictation}
+          lastUsedCodexEffort={settings.lastUsedCodexEffort}
+          lastCodexEffortLevel={settings.lastCodexEffortLevel}
+          lastUsedCodexServiceTier={settings.lastUsedCodexServiceTier}
+          statusMap={statusMap}
+          ollamaModels={ollamaModels}
+          contextSkills={contextSkills}
+          defaultDraftConfig={defaultDraftConfig}
+          claudeOnly={claudeOnly}
+          isSplitPane={isSplitPane}
+          isFocusedPane={isFocusedPane}
+          externalAttachments={externalAttachments}
+          onConsumeExternalAttachments={onConsumeExternalAttachments}
+          externalPromptInsert={externalPromptInsert}
+          onPromptChange={onPromptChange}
+          availableFallbacks={availableFallbacks}
+          onSendMessage={onSendMessage}
+          onQueueMessage={onQueueMessage}
+          onStartNewFromDraft={onStartNewFromDraft}
+          onStopSession={onStopSession}
+          onUpdateConfig={onUpdateConfig}
+          onRememberDefaults={onRememberDefaults}
+          onQuickHandoff={onQuickHandoff}
+          onOpenHandoffModal={onOpenHandoffModal}
+          onCompactSession={onCompactSession}
+          onClearSession={onClearSession}
+          onToggleSplit={onToggleSplit}
+          onToggleBrowser={onToggleBrowser}
+          onRelaunchApp={onRelaunchApp}
+          onAnnotateImage={onAnnotateImage}
+          onOpenLightbox={openLightbox}
+          onSendingError={setSendingError}
+          onBeforeSubmitScroll={scrollToBottomOnSubmit}
+        />
+        </>
+        )}
       </div>
       {/* Click-to-zoom Image Lightbox */}
       {lightbox && (

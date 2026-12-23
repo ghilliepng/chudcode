@@ -41,6 +41,7 @@ const api: CommandDeckAPI = {
   },
   pickWallpaper: () => ipcRenderer.invoke('dialog:pick-wallpaper'),
   loadWallpaperDataUrl: (filePath?: string) => ipcRenderer.invoke('wallpaper:load', filePath),
+  getSystemIdleSeconds: () => ipcRenderer.invoke('system:idle-seconds'),
   loadLocalImage: (filePath: string) => ipcRenderer.invoke('image:load-local', filePath),
   copyImage: (src: string) => ipcRenderer.invoke('image:copy', src),
   getImageThumbnail: (filePath: string, kind: 'inline' | 'tile', dpr: number) =>
@@ -50,6 +51,8 @@ const api: CommandDeckAPI = {
   createProject: (req: { name: string; parentDir: string; gitInit: boolean }) =>
     ipcRenderer.invoke('project:create', req),
   removeProject: (projectId: string) => ipcRenderer.invoke('project:remove', projectId),
+  renameProject: (projectId: string, displayName: string) =>
+    ipcRenderer.invoke('project:rename', projectId, displayName),
   toggleProjectCollapsed: (projectId: string, collapsed: boolean) =>
     ipcRenderer.invoke('project:collapse', projectId, collapsed),
   reorderProjects: (orderedProjectIds: string[]) =>

@@ -1,6 +1,7 @@
 import React from 'react';
 import { AlertTriangle, CheckCircle2, MessageCircleQuestion, X } from 'lucide-react';
 import type { Project, Session } from '../../shared/types';
+import { getProjectDisplayName } from '../../shared/projectName';
 
 /** How a chat's turn ended, as shown on its toast. */
 export type FinishedToastKind = 'finished' | 'needs_input' | 'error';
@@ -104,7 +105,7 @@ export const FinishedToasts = React.memo(function FinishedToasts({
         return (
           <div
             key={t.sessionId}
-            className="group relative rounded-2xl border border-white/[0.12] bg-[#141824]/95 shadow-2xl backdrop-blur-md transition-colors hover:border-white/[0.22]"
+            className="group relative rounded-2xl border border-white/[0.12] bg-card/95 shadow-2xl backdrop-blur-md transition-colors hover:border-white/[0.22]"
           >
             <button
               type="button"
@@ -119,7 +120,7 @@ export const FinishedToasts = React.memo(function FinishedToasts({
                   <span className="font-normal normal-case tracking-normal text-slate-600">· {timeAgo(t.at, now)}</span>
                 </div>
                 <div className="truncate text-[13px] font-semibold leading-snug text-white">{s.title || 'Untitled chat'}</div>
-                {project ? <div className="truncate text-[11px] text-slate-400">{project.name}</div> : null}
+                {project ? <div className="truncate text-[11px] text-slate-400">{getProjectDisplayName(project)}</div> : null}
                 {snippet ? (
                   <p className="mt-1 line-clamp-2 text-[11.5px] leading-snug text-slate-300">{snippet}</p>
                 ) : null}

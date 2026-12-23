@@ -340,7 +340,7 @@ export const ImportClaudeModal: React.FC<Props> = ({ onClose, onImported }) => {
                             </span>
                             {p.subsessionCount > 0 && (
                               <span
-                                className="flex items-center gap-1 text-sky-300"
+                                className="flex items-center gap-1 text-brand-300"
                                 title={
                                   p.worktreeCount > 0
                                     ? `Includes ${p.worktreeCount} worktree subchats`
@@ -417,7 +417,7 @@ export const ImportClaudeModal: React.FC<Props> = ({ onClose, onImported }) => {
               style={{ backgroundColor: selectedVisibleCount > 0 ? 'var(--accent)' : undefined }}
               className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-[12.5px] font-semibold transition-opacity ${
                 selectedVisibleCount > 0
-                  ? 'text-slate-950 hover:opacity-90'
+                  ? 'text-primary-foreground hover:opacity-90'
                   : 'bg-white/10 text-slate-500 cursor-not-allowed'
               }`}
             >

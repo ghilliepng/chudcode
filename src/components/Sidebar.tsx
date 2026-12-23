@@ -18,15 +18,18 @@ import {
   Pencil,
 } from 'lucide-react';
 import type { DotsState, Project, ProjectGroup, ProviderId, ProviderStatus, Session, SessionTriagePatch } from '../../shared/types';
+import { getProjectDisplayName } from '../../shared/projectName';
 import { ProviderIcon } from './ProviderIcon';
 import { formatResumeTime, isResumeScheduled } from '../../shared/autoResume';
 import { sessionOrderKey } from '../../shared/sessionOrder';
-import { isSessionActivelyWorking } from '../../shared/threadList';
+import { isSessionActivelyWorking, resolveRootThreadId } from '../../shared/threadList';
+import { countRunningSubagentsByThread } from '../../shared/lineage';
 import { InlineTitleInput } from './InlineTitleInput';
+import { SubagentCountBadge } from './SubagentCountBadge';
 import { ThreadsSidebar } from './sidebar/ThreadsSidebar';
 
-const SIDEBAR_WIDTH_STORAGE_KEY = 'chudcode.sidebarWidthPx';
-const SIDEBAR_DEFAULT_WIDTH = 312;
+const SIDEBAR_WIDTH_STORAGE_KEY = 'chudcode.sidebarWidthPx.v2';
+const SIDEBAR_DEFAULT_WIDTH = 292;
 const SIDEBAR_MIN_WIDTH = 248;
 const SIDEBAR_MAX_WIDTH = 440;
 
@@ -62,6 +65,7 @@ interface Props {
   onOpenSplitSession?: (sessionId: string) => void;
   onAddProject: () => void;
   onNewProject?: () => void;
+  onRenameProject?: (project: Project) => void;
   onRemoveProject: (projectId: string) => void;
   onToggleProject: (projectId: string, collapsed: boolean) => void;
   onReorderProjects?: (orderedProjectIds: string[]) => void;
@@ -114,6 +118,8 @@ const SessionRow = React.memo<{
   isActive: boolean;
   isSplit: boolean;
   needsConfirm: boolean;
+  hasRunningDescendant?: boolean;
+  runningSubagentCount: number;
   unreadState?: 'finished' | 'needs_input';
   kidsCount: number;
   collapsedChildAttn: 'confirm' | 'needs_input' | 'finished' | null;
@@ -121,7 +127,8 @@ const SessionRow = React.memo<{
   canRename: boolean;
   isRenaming: boolean;
   actions: SessionRowActions;
-}>(function SessionRow({ s, depth, isActive, isSplit, needsConfirm, unreadState, kidsCount, collapsedChildAttn, canSplit, canRename, isRenaming, actions }) {
+}>(function SessionRow({ s, depth, isActive, isSplit, needsConfirm, hasRunningDescendant = false, runningSubagentCount, unreadState, kidsCount, collapsedChildAttn, canSplit, canRename, isRenaming, actions }) {
+  const workingVisual = isSessionActivelyWorking(s) || hasRunningDescendant;
   // Align depth-0 sessions flush with project headers; indent nested sub-sessions cleanly like Claude Code
   const leftPad = depth === 0 ? '10px' : `${10 + depth * 18}px`;
   return (
@@ -142,7 +149,7 @@ const SessionRow = React.memo<{
             : needsConfirm
               ? 'rgba(245,158,11,0.10)'
               : isSplit
-                ? 'rgba(56,189,248,0.10)'
+                ? 'rgb(var(--brand-400) / 0.10)'
                 : undefined,
         }}
         className={`sidebar-session-row group relative flex items-center gap-1.5 pr-2 py-[6.5px] rounded-lg cursor-pointer text-[13.5px] transition-colors ${
@@ -174,7 +181,7 @@ const SessionRow = React.memo<{
           title={
             needsConfirm
               ? `${s.title} — Waiting for your approval / input`
-              : isSessionActivelyWorking(s)
+              : workingVisual
                 ? `${s.title} — Working…`
                 : s.status === 'rate_limited'
                   ? `${s.title} — Rate limited`
@@ -189,7 +196,7 @@ const SessionRow = React.memo<{
             className={
               needsConfirm
                 ? 'session-title-confirm'
-                : isSessionActivelyWorking(s)
+                : workingVisual
                   ? 'session-title-working'
                   : s.status === 'rate_limited' || unreadState === 'needs_input'
                     ? 'text-amber-300 font-medium'
@@ -210,6 +217,8 @@ const SessionRow = React.memo<{
             <Clock className="w-3.5 h-3.5" />
           </span>
         )}
+
+        {!isRenaming && <SubagentCountBadge count={runningSubagentCount} />}
 
         {/* Compact provider icon indicator (hides on hover when row actions appear) */}
         <span className="shrink-0 group-hover:hidden opacity-75">
@@ -242,7 +251,7 @@ const SessionRow = React.memo<{
                 e.stopPropagation();
                 actions.openSplit(s.id);
               }}
-              className="p-1 rounded hover:bg-white/15 text-slate-300 hover:text-cyan-300"
+              className="p-1 rounded hover:bg-white/15 text-slate-300 hover:text-brand-300"
               title="Open in side-by-side split view (or Shift+Click)"
             >
               <Columns2 className="w-3 h-3" />
@@ -317,6 +326,7 @@ const SidebarInner: React.FC<Props> = ({
   onOpenSplitSession,
   onAddProject,
   onNewProject,
+  onRenameProject,
   onRemoveProject,
   onToggleProject,
   onReorderProjects,
@@ -340,8 +350,11 @@ const SidebarInner: React.FC<Props> = ({
 }) => {
   const [widthPx, setWidthPx] = useState<number>(getInitialSidebarWidth);
   const [resizing, setResizing] = useState(false);
+  const [projectContextMenu, setProjectContextMenu] = useState<{ x: number; y: number; project: Project } | null>(null);
+  const projectContextMenuRef = useRef<HTMLDivElement | null>(null);
   const asideRef = useRef<HTMLElement | null>(null);
   const dragStartRef = useRef<{ startX: number; startW: number } | null>(null);
+  const didUserResizeRef = useRef(false);
 
   useEffect(() => {
     if (!resizing) return;
@@ -350,6 +363,7 @@ const SidebarInner: React.FC<Props> = ({
       if (!st) return;
       const maxAllowed = Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.floor(window.innerWidth * 0.38)));
       const next = Math.max(SIDEBAR_MIN_WIDTH, Math.min(maxAllowed, st.startW + (e.clientX - st.startX)));
+      didUserResizeRef.current = true;
       setWidthPx(next);
     };
     const onPointerUp = () => {
@@ -365,7 +379,8 @@ const SidebarInner: React.FC<Props> = ({
   }, [resizing]);
 
   useEffect(() => {
-    if (!resizing) {
+    if (!resizing && didUserResizeRef.current) {
+      didUserResizeRef.current = false;
       try {
         localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(Math.round(widthPx)));
       } catch {
@@ -380,6 +395,24 @@ const SidebarInner: React.FC<Props> = ({
   const [moveMenuProjectId, setMoveMenuProjectId] = useState<string | null>(null);
   const [dragOverGroupId, setDragOverGroupId] = useState<string | null>(null);
   const moveMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!projectContextMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (projectContextMenuRef.current && !projectContextMenuRef.current.contains(e.target as Node)) {
+        setProjectContextMenu(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setProjectContextMenu(null);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [projectContextMenu]);
 
   useEffect(() => {
     if (!moveMenuProjectId) return;
@@ -558,34 +591,54 @@ const SidebarInner: React.FC<Props> = ({
     return best;
   };
 
+  const activeRootSessionId = useMemo(
+    () => resolveRootThreadId(sessions, activeSessionId),
+    [sessions, activeSessionId]
+  );
+
+  const runningSubagentsByThread = useMemo(
+    () => countRunningSubagentsByThread(sessions, pendingConfirmSessionIds),
+    [sessions, pendingConfirmSessionIds]
+  );
+
   const renderSessionRow = (s: Session, depth: number) => {
-    const kids = filteredKidsByParent.get(s.id) || EMPTY_KIDS;
-    const hasKids = kids.length > 0;
-    const collapsedChildAttn =
-      hasKids && s.collapsed ? getDescendantAttention(s.id) : null;
+    const childAttn = getDescendantAttention(s.id);
+    const hasRunningDesc = (() => {
+      const stack = [...(childrenByParent.get(s.id) || [])];
+      const visited = new Set<string>();
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        if (visited.has(cur.id)) continue;
+        visited.add(cur.id);
+        if (isSessionActivelyWorking(cur)) return true;
+        const nested = childrenByParent.get(cur.id);
+        if (nested?.length) stack.push(...nested);
+      }
+      return false;
+    })();
+    const effectiveNeedsConfirm = Boolean(pendingConfirmSessionIds?.has(s.id)) || childAttn === 'confirm';
+    const effectiveUnread =
+      unreadBySession[s.id] ??
+      (childAttn === 'needs_input' ? 'needs_input' : childAttn === 'finished' ? 'finished' : undefined);
 
     return (
       <div key={s.id}>
         <SessionRow
           s={s}
           depth={depth}
-          isActive={s.id === activeSessionId}
+          isActive={s.id === activeRootSessionId}
           isSplit={Boolean(splitSessionId && s.id === splitSessionId)}
-          needsConfirm={Boolean(pendingConfirmSessionIds?.has(s.id))}
-          unreadState={unreadBySession[s.id]}
-          kidsCount={kids.length}
-          collapsedChildAttn={collapsedChildAttn}
+          needsConfirm={effectiveNeedsConfirm}
+          hasRunningDescendant={hasRunningDesc}
+          runningSubagentCount={runningSubagentsByThread.get(s.id) ?? 0}
+          unreadState={effectiveUnread}
+          kidsCount={0}
+          collapsedChildAttn={null}
           canSplit={canSplit}
           canRename={canRename}
           isRenaming={renamingSessionId === s.id}
           actions={rowActions}
         />
-
-        {hasKids && !s.collapsed && (
-          <div className="mt-0.5 space-y-0.5">
-            {kids.map((child) => renderSessionRow(child, depth + 1))}
-          </div>
-        )}
       </div>
     );
   };
@@ -626,9 +679,9 @@ const SidebarInner: React.FC<Props> = ({
         isDragging ? 'opacity-40' : ''
       } ${
         dropPos === 'before'
-          ? 'border-t-2 border-sky-400 pt-0.5'
+          ? 'border-t-2 border-brand-400 pt-0.5'
           : dropPos === 'after'
-            ? 'border-b-2 border-sky-400 pb-0.5'
+            ? 'border-b-2 border-brand-400 pb-0.5'
             : ''
       }`}
     >
@@ -643,6 +696,17 @@ const SidebarInner: React.FC<Props> = ({
           setDraggingProjectId(null);
           setDragOverProject(null);
         }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const menuW = 176;
+          const menuH = 112;
+          setProjectContextMenu({
+            x: Math.min(e.clientX, window.innerWidth - menuW - 8),
+            y: Math.min(e.clientY, window.innerHeight - menuH - 8),
+            project,
+          });
+        }}
         className="group relative flex items-center gap-1 pl-[10px] pr-1.5 py-1 rounded text-[12px] text-slate-400/90 hover:text-slate-200 cursor-grab active:cursor-grabbing"
       >
         <GripVertical className="w-2.5 h-2.5 absolute left-0 text-slate-600 opacity-0 group-hover:opacity-80 transition-opacity pointer-events-none" />
@@ -650,9 +714,9 @@ const SidebarInner: React.FC<Props> = ({
           type="button"
           onClick={() => onToggleProject(project.id, !project.collapsed)}
           className="flex items-center gap-1 truncate flex-1 text-left"
-          title={`${project.name} (drag to reorder)`}
+          title={`${getProjectDisplayName(project)} (drag to reorder)`}
         >
-          <span className="font-medium truncate">{project.name}</span>
+          <span className="font-medium truncate">{getProjectDisplayName(project)}</span>
           {project.collapsed ? (
             <ChevronRight className="w-3.5 h-3.5 shrink-0 text-slate-500" />
           ) : (
@@ -667,6 +731,16 @@ const SidebarInner: React.FC<Props> = ({
         >
           <Plus className="w-3.5 h-3.5" />
         </button>
+        {onRenameProject && (
+          <button
+            type="button"
+            onClick={() => onRenameProject(project)}
+            className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-white/10 text-slate-300"
+            title="Rename project (display only)"
+          >
+            <Pencil className="w-3 h-3" />
+          </button>
+        )}
         {groupsEnabled && (
           <button
             type="button"
@@ -776,14 +850,19 @@ const SidebarInner: React.FC<Props> = ({
         width: `${widthPx}px`,
         maxWidth: 'min(440px, 38vw)',
         minWidth: `${SIDEBAR_MIN_WIDTH}px`,
-        backgroundColor: 'var(--sidebar-bg)',
       }}
-      className="relative shrink-0 h-full flex flex-col border-r border-white/[0.07] select-none"
+      className="relative shrink-0 my-4 ml-4 select-none"
     >
+      {/* The gap above the card still drags the window */}
+      <div className="absolute -top-4 -left-4 right-0 h-4 titlebar-drag" />
+      {/* Card surface, shared with the status card. Kept a sibling of the content: its backdrop-filter would
+          otherwise become the containing block of the sidebar's position:fixed menus and clip them. */}
+      <div aria-hidden className="floating-theme-card absolute inset-0 rounded-[16px] border pointer-events-none" />
+      <div className="relative h-full flex flex-col overflow-hidden rounded-[16px]">
       {/* Integrated Chud Code branding at top of sidebar (draggable window region) */}
       <div className="h-10 shrink-0 flex items-center gap-2.5 px-3.5 titlebar-drag select-none">
         <img src="./logo.png" alt="Chud Code" className="w-[22px] h-[22px] object-contain shrink-0" />
-        <span className="text-[14.5px] font-semibold tracking-tight text-slate-100 truncate">
+        <span className="min-w-0 flex-1 pr-1 text-[14.5px] font-semibold tracking-tight text-slate-100 truncate">
           Chud Code
         </span>
       </div>
@@ -820,6 +899,7 @@ const SidebarInner: React.FC<Props> = ({
           onMarkSessionUnread={onMarkSessionUnread}
           onAddProject={onAddProject}
           onNewProject={onNewProject}
+          onRenameProject={onRenameProject}
         />
       ) : (
         <>
@@ -926,7 +1006,7 @@ const SidebarInner: React.FC<Props> = ({
               type="button"
               onClick={onAddProject}
               style={{ backgroundColor: 'var(--accent)' }}
-              className="px-3 py-1.5 rounded-md text-[13px] font-medium text-slate-950 hover:opacity-90 transition-opacity"
+              className="px-3 py-1.5 rounded-md text-[13px] font-medium text-primary-foreground hover:opacity-90 transition-opacity"
             >
               Add Project Folder
             </button>
@@ -956,7 +1036,7 @@ const SidebarInner: React.FC<Props> = ({
                       setDragOverGroupId(null);
                     }}
                     className={`group flex items-center gap-1.5 px-1.5 py-1 rounded-md text-[12.5px] ${
-                      isDropTarget ? 'bg-sky-500/15 ring-1 ring-sky-400/60' : 'hover:bg-white/[0.04]'
+                      isDropTarget ? 'bg-brand-500/15 ring-1 ring-brand-400/60' : 'hover:bg-white/[0.04]'
                     }`}
                   >
                     <button
@@ -1051,7 +1131,7 @@ const SidebarInner: React.FC<Props> = ({
                         setDragOverGroupId(null);
                       }}
                       className={`px-1.5 pt-1 text-[11px] uppercase tracking-wider text-slate-500 rounded ${
-                        dragOverGroupId === '__none__' ? 'bg-sky-500/15 ring-1 ring-sky-400/60' : ''
+                        dragOverGroupId === '__none__' ? 'bg-brand-500/15 ring-1 ring-brand-400/60' : ''
                       }`}
                     >
                       Other projects
@@ -1066,8 +1146,9 @@ const SidebarInner: React.FC<Props> = ({
       </div>
         </>
       )}
+      </div>
 
-      {/* Right-Edge Drag Resize Handle */}
+      {/* Right-Edge Drag Resize Handle (stops short of the rounded corners) */}
       <div
         onPointerDown={(e) => {
           e.preventDefault();
@@ -1075,12 +1156,72 @@ const SidebarInner: React.FC<Props> = ({
           dragStartRef.current = { startX: e.clientX, startW: renderedW };
           setResizing(true);
         }}
-        onDoubleClick={() => setWidthPx(SIDEBAR_DEFAULT_WIDTH)}
+        onDoubleClick={() => {
+          didUserResizeRef.current = false;
+          setWidthPx(SIDEBAR_DEFAULT_WIDTH);
+          try {
+            localStorage.removeItem(SIDEBAR_WIDTH_STORAGE_KEY);
+          } catch {
+            // ignore
+          }
+        }}
         title="Drag edge to resize sidebar (double-click to reset)"
-        className={`absolute right-0 inset-y-0 w-[5px] -mr-[2px] z-30 cursor-col-resize transition-colors ${
+        className={`absolute right-0 inset-y-4 w-[5px] -mr-[2px] z-30 cursor-col-resize transition-colors ${
           resizing ? 'bg-white/25' : 'hover:bg-white/15 bg-transparent'
         }`}
       />
+
+      {projectContextMenu && (
+        <div
+          ref={projectContextMenuRef}
+          style={{
+            left: projectContextMenu.x,
+            top: projectContextMenu.y,
+            backgroundColor: 'var(--sidebar-bg)',
+          }}
+          className="fixed z-50 w-44 rounded-lg border border-white/15 shadow-2xl py-1 text-[12.5px] text-slate-200"
+        >
+          {onRenameProject && (
+            <button
+              type="button"
+              onClick={() => {
+                const target = projectContextMenu.project;
+                setProjectContextMenu(null);
+                onRenameProject(target);
+              }}
+              className="w-full flex items-center gap-2 px-2.5 py-1.5 hover:bg-white/[0.08] text-left"
+            >
+              <Pencil className="w-3.5 h-3.5 text-slate-400" />
+              <span>Rename project</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              const id = projectContextMenu.project.id;
+              setProjectContextMenu(null);
+              onNewSession(id);
+            }}
+            className="w-full flex items-center gap-2 px-2.5 py-1.5 hover:bg-white/[0.08] text-left"
+          >
+            <Plus className="w-3.5 h-3.5 text-slate-400" />
+            <span>New session</span>
+          </button>
+          <div className="my-1 border-t border-white/[0.08]" />
+          <button
+            type="button"
+            onClick={() => {
+              const id = projectContextMenu.project.id;
+              setProjectContextMenu(null);
+              onRemoveProject(id);
+            }}
+            className="w-full flex items-center gap-2 px-2.5 py-1.5 hover:bg-rose-500/20 text-rose-300 text-left"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>Remove project</span>
+          </button>
+        </div>
+      )}
     </aside>
   );
 };

@@ -56,6 +56,8 @@ interface WorkerPayload {
   budgets: Record<ProviderId, ProviderBudgetConfig>;
   /** Epoch ms marks: report local Antigravity cost recorded since each (Gemini usage calibration). */
   agyMarks?: number[];
+  /** Custom project names set in Chud Code, by lower-cased project path (the projectKey). */
+  projectNames?: Record<string, string>;
   liveLedger: {
     id: string;
     timestamp: number;
@@ -542,9 +544,9 @@ export function discoverCodexRollouts(
 }
 
 function readLocalClaudeCachedLimits(nowMs: number): {
-  fiveHour?: { pctLeft: number; resetInMs: number; paceLeftPct: number };
-  sevenDay?: { pctLeft: number; resetInMs: number; paceLeftPct: number };
-  subModels: { key: string; label: string; pctLeft: number; resetInMs: number; paceLeftPct: number }[];
+  fiveHour?: { pctLeft: number; resetInMs: number; resetAt?: number; paceLeftPct: number };
+  sevenDay?: { pctLeft: number; resetInMs: number; resetAt?: number; paceLeftPct: number };
+  subModels: { key: string; label: string; pctLeft: number; resetInMs: number; resetAt?: number; paceLeftPct: number }[];
   nextWeeklyResetMs?: number;
 } | null {
   try {
@@ -568,7 +570,7 @@ function readLocalClaudeCachedLimits(nowMs: number): {
         ? (root0.utilization as Record<string, unknown>)
         : root0;
 
-    const parseBucket = (b: unknown, windowDurationMs: number) => {
+    const parseBucket = (b: unknown, windowDurationMs: number, allowMissingReset = false) => {
       if (!b || typeof b !== 'object') return undefined;
       const obj = b as Record<string, unknown>;
       const rawUtil =
@@ -581,10 +583,15 @@ function readLocalClaudeCachedLimits(nowMs: number): {
               : typeof obj.percent === 'number'
                 ? obj.percent
                 : undefined;
-      if (rawUtil === undefined || !Number.isFinite(rawUtil)) return undefined;
-      // Normalize 0..1 vs 0..100
-      const usedPct = rawUtil <= 1 && rawUtil >= 0 ? rawUtil * 100 : rawUtil;
-      const resetsRaw = obj.resets_at || obj.resetsAt || obj.resetAt;
+      if (rawUtil === undefined || !Number.isFinite(rawUtil) || rawUtil < 0) return undefined;
+      // Live API values are 0..100 (e.g. 0 = 0%, 1 = 1%); only convert strict 0..1 fractions.
+      const usedPct = rawUtil > 0 && rawUtil < 1 ? rawUtil * 100 : rawUtil;
+      const pctLeft = Math.max(0, Math.min(100, 100 - usedPct));
+      const resetsRaw = obj.resets_at ?? obj.resetsAt ?? obj.resetAt;
+      if (resetsRaw === undefined || resetsRaw === null || resetsRaw === '') {
+        if (!allowMissingReset) return undefined;
+        return { pctLeft, resetInMs: 0, resetAt: undefined, paceLeftPct: 100 };
+      }
       const resetMs =
         typeof resetsRaw === 'string'
           ? Date.parse(resetsRaw)
@@ -595,9 +602,8 @@ function readLocalClaudeCachedLimits(nowMs: number): {
             : NaN;
       if (!Number.isFinite(resetMs) || resetMs <= nowMs) return undefined;
       const resetInMs = Math.max(0, resetMs - nowMs);
-      const pctLeft = Math.max(0, Math.min(100, 100 - usedPct));
       const paceLeftPct = Math.max(0, Math.min(100, (resetInMs / windowDurationMs) * 100));
-      return { pctLeft, resetInMs, paceLeftPct };
+      return { pctLeft, resetInMs, resetAt: resetMs, paceLeftPct };
     };
 
     const fiveHoursMs = 5 * 60 * 60 * 1000;
@@ -605,12 +611,13 @@ function readLocalClaudeCachedLimits(nowMs: number): {
 
     const fiveHour = parseBucket(root.five_hour || root.fiveHour, fiveHoursMs);
     const sevenDay = parseBucket(root.seven_day || root.sevenDay, sevenDaysMs);
-    const subModels: { key: string; label: string; pctLeft: number; resetInMs: number; paceLeftPct: number }[] = [];
+    const snapshotIsFresh = Boolean(fiveHour || sevenDay);
+    const subModels: { key: string; label: string; pctLeft: number; resetInMs: number; resetAt?: number; paceLeftPct: number }[] = [];
 
     for (const [k, v] of Object.entries(root)) {
       if (!k.startsWith('seven_day_') && !k.startsWith('sevenDay')) continue;
       if (k === 'seven_day' || k === 'sevenDay') continue;
-      const parsed = parseBucket(v, sevenDaysMs);
+      const parsed = parseBucket(v, sevenDaysMs, snapshotIsFresh);
       if (!parsed) continue;
       const suffix = k
         .replace(/^seven_day_/i, '')
@@ -634,7 +641,7 @@ function readLocalClaudeCachedLimits(nowMs: number): {
         const scopeModel = (scope.model || {}) as Record<string, unknown>;
         const displayName = scopeModel.display_name;
         if (typeof displayName !== 'string' || !displayName) continue;
-        const parsed = parseBucket(obj, sevenDaysMs);
+        const parsed = parseBucket(obj, sevenDaysMs, snapshotIsFresh);
         if (!parsed) continue;
         const nice = displayName.charAt(0).toUpperCase() + displayName.slice(1).toLowerCase();
         const label = `Weekly · ${nice}`;
@@ -905,7 +912,7 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
     if (!projMap.has(r.projectKey)) projMap.set(r.projectKey, r.projectName);
   }
   const availableProjects = Array.from(projMap.entries())
-    .map(([key, name]) => ({ key, name }))
+    .map(([key, name]) => ({ key, name: payload.projectNames?.[key] || name }))
     .sort((a, b) => a.name.localeCompare(b.name));
 
   const filtered = allRecords.filter((r) => {
@@ -1117,6 +1124,7 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
       capUsd: sessionCap,
       usedTokens: sessionUsedTok,
       resetInMs: claude5h ? claude5h.resetInMs : sessionResetInMs,
+      resetAt: claude5h ? claude5h.resetAt : cycleActive ? cycleStart + fiveHoursMs : undefined,
       rateLimitMessage: cfg.rateLimitMessage,
     });
 
@@ -1151,10 +1159,12 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
       capUsd: cfg.budgetCapUsd,
       usedTokens: winUsedTok,
       resetInMs: claude7d ? claude7d.resetInMs : Math.max(0, nextReset - now),
+      resetAt: claude7d ? claude7d.resetAt : nextReset,
       rateLimitMessage: cfg.rateLimitMessage,
     });
 
     if (prov === 'claude') {
+      let hasCachedFable = false;
       if (cachedClaude && cachedClaude.subModels.length > 0) {
         for (const sm of cachedClaude.subModels) {
           // The cached scoped limit only carries a percentage — derive the
@@ -1166,6 +1176,7 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
             .replace(/_/g, ' ')
             .trim()
             .toLowerCase();
+          if (modelTerm.includes('fable')) hasCachedFable = true;
           const smRecs = winRecs.filter((r) =>
             modelTerm ? r.model.toLowerCase().includes(modelTerm) : false
           );
@@ -1184,11 +1195,15 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
             capUsd: cfg.subModelCapUsd || 300,
             usedTokens: smUsedTok,
             resetInMs: sm.resetInMs,
+            resetAt: sm.resetAt,
           });
         }
-      } else {
+      }
+      if (!hasCachedFable) {
         const fableRecs = winRecs.filter((r) => r.model.toLowerCase().includes('fable'));
-        if (fableRecs.length > 0 || cfg.subModelCapUsd) {
+        // Only synthesize a local Fable estimate when there is actual local Fable usage;
+        // do not assume Fable shares the general weekly reset timestamp.
+        if (fableRecs.length > 0) {
           const fableUsedUsd = fableRecs.reduce((s, r) => s + r.totalCostUsd, 0);
           const fableUsedTok = fableRecs.reduce(
             (s, r) => s + r.inputTokens + r.outputTokens + r.cacheReadTokens + r.cacheWriteTokens,
@@ -1200,11 +1215,11 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
             provider: 'claude',
             label: 'Weekly · Fable',
             pctLeft: Math.max(0, Math.min(100, (1 - fableUsedUsd / Math.max(1, fableCap)) * 100)),
-            paceLeftPct: winPaceLeft,
+            paceLeftPct: 100,
             usedUsd: fableUsedUsd,
             capUsd: fableCap,
             usedTokens: fableUsedTok,
-            resetInMs: Math.max(0, nextReset - now),
+            resetInMs: 0,
           });
         }
       }

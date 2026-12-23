@@ -52,7 +52,7 @@ function getInitialWidth(): number {
 }
 
 function getTabIcon(tab: DockTab) {
-  if (tab.kind === 'browser') return <Globe className="w-3.5 h-3.5 text-sky-400 shrink-0" />;
+  if (tab.kind === 'browser') return <Globe className="w-3.5 h-3.5 text-brand-400 shrink-0" />;
   const clean = tab.filePath.replace(/#L\d+(?:-L\d+)?$/i, '').replace(/:\d+(?::\d+)?$/, '').toLowerCase();
   if (/\.(png|jpe?g|webp|gif|bmp|svg)$/.test(clean)) {
     return <ImageIcon className="w-3.5 h-3.5 text-amber-300 shrink-0" />;
@@ -144,14 +144,20 @@ const DockPanelInner: React.FC<Props> = ({
   return (
     <section
       ref={panelRef}
+      data-testid="dock-panel"
       style={{
         width: `${widthPx}px`,
-        maxWidth: 'min(100%, max(320px, calc(100% - 280px)))',
-        backgroundColor: 'color-mix(in srgb, var(--bg-base) 94%, #000)',
+        maxWidth: 'min(calc(100% - 16px), max(320px, calc(100% - 280px)))',
       }}
-      className="relative h-full shrink-0 flex flex-col border-l border-white/[0.1] overflow-hidden select-none"
+      className="relative mt-3 mb-4 mr-4 min-h-0 min-w-[240px] shrink flex flex-col select-none"
     >
-      {/* Left-Edge Drag Resize Handle */}
+      {/* Shared floating card surface */}
+      <div
+        aria-hidden
+        className="floating-theme-card absolute inset-0 rounded-[16px] border pointer-events-none"
+      />
+
+      {/* Left-Edge Drag Resize Handle (stops short of the 16px rounded corners) */}
       <div
         onPointerDown={(e) => {
           e.preventDefault();
@@ -161,16 +167,15 @@ const DockPanelInner: React.FC<Props> = ({
         }}
         onDoubleClick={() => setWidthPx(560)}
         title="Drag edge to resize (double-click to reset width)"
-        className={`absolute left-0 inset-y-0 w-[6px] -ml-[2px] z-30 cursor-col-resize transition-colors ${
-          resizing ? 'bg-sky-400/70' : 'hover:bg-sky-400/45 bg-transparent'
+        className={`absolute left-0 inset-y-4 w-[6px] -ml-[3px] z-30 cursor-col-resize transition-colors ${
+          resizing ? 'bg-brand-400/70' : 'hover:bg-brand-400/45 bg-transparent'
         }`}
       />
 
+      {/* Clipped inner shell inset 1px inside the card border; isolate guarantees rounded clipping over <webview> */}
+      <div className="relative z-10 m-[1px] flex min-h-0 flex-1 flex-col overflow-hidden rounded-[15px] isolate">
       {/* Unified Tab Bar */}
-      <div
-        style={{ backgroundColor: 'color-mix(in srgb, var(--sidebar-bg) 90%, #000)' }}
-        className="flex items-center gap-1 px-1.5 pt-1.5 pb-0 border-b border-white/[0.08] shrink-0 overflow-x-auto"
-      >
+      <div className="floating-theme-chrome flex items-center gap-1 px-2.5 pt-2 pb-0 border-b shrink-0 overflow-x-auto">
         <div className="flex items-center gap-1 flex-1 min-w-0 overflow-x-auto">
           {tabs.map((tab) => {
             const isActive = tab.id === activeTab.id;
@@ -187,7 +192,7 @@ const DockPanelInner: React.FC<Props> = ({
                 title={tab.kind === 'file' ? tab.filePath : tab.title}
                 className={`group flex items-center gap-1.5 pl-2.5 pr-1.5 py-1.5 rounded-t-lg text-[12px] cursor-pointer transition-colors max-w-[190px] min-w-[90px] border-t border-x ${
                   isActive
-                    ? 'bg-black/45 text-white font-medium border-white/[0.12] -mb-[1px] pb-[7px]'
+                    ? 'bg-black/30 text-white font-medium border-white/[0.12] -mb-[1px] pb-[7px]'
                     : 'bg-white/[0.02] text-slate-400 hover:text-slate-200 hover:bg-white/[0.06] border-transparent'
                 }`}
               >
@@ -229,7 +234,7 @@ const DockPanelInner: React.FC<Props> = ({
       </div>
 
       {/* Tab Content Area (keeps browser webviews mounted so pages/scroll persist across tab switches!) */}
-      <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden select-text">
+      <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden rounded-b-[15px] select-text">
         {/* Transparent shield while dragging so <webview> never swallows pointermove */}
         {resizing && <div className="absolute inset-0 z-40 cursor-col-resize" />}
 
@@ -286,6 +291,7 @@ const DockPanelInner: React.FC<Props> = ({
             </div>
           );
         })}
+      </div>
       </div>
     </section>
   );

@@ -495,7 +495,7 @@ export const ImageAnnotateModal: React.FC<Props> =({ src, name, onAttach, onClos
             disabled={saving || !imgSize}
             onClick={() => void handleExportAndAttach()}
             style={{ backgroundColor: 'var(--accent)' }}
-            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-slate-950 hover:opacity-90 transition-opacity disabled:opacity-50"
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-primary-foreground hover:opacity-90 transition-opacity disabled:opacity-50"
           >
             {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
             <span>Attach to Chat</span>

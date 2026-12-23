@@ -51,22 +51,29 @@ import {
   writeCachedDraftContext,
   writeCachedUsageSummary,
 } from './utils/startupCache';
+import { useWallpaperTheme } from './utils/useWallpaperTheme';
 import { Sidebar } from './components/Sidebar';
 import { ThemeBackdrop } from './components/ThemeBackdrop';
 import { ChatCanvas, type QueuedPromptItem } from './components/ChatCanvas';
 import { InspectorPanel } from './components/InspectorPanel';
+import { LineageAgentPanel } from './components/LineageAgentPanel';
 import { InlineTitleInput } from './components/InlineTitleInput';
 import { NewProjectModal } from './components/NewProjectModal';
+import { RenameProjectModal } from './components/RenameProjectModal';
+import { getProjectDisplayName } from '../shared/projectName';
 import type { DockTab } from './components/DockPanel';
 import type { CompareImageItem } from './components/ImageCompareModal';
 import { COMPARE_IMAGES_EVENT, type CompareImagesDetail } from './components/MarkdownView';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { DotsFloatingWidget } from './components/DotsFloatingWidget';
 import { lazyChunk } from './utils/lazyChunk';
 import { shareSession, upsertSession } from './utils/sessionShare';
 import { useStableArray, useStableHandler } from './utils/reactHooks';
 import { useSidebarSessions } from './utils/sidebarSessions';
+import { useLineageSessions } from './utils/lineageSessions';
 import { contextTurnMarkerOf } from '../shared/contextTurn';
-import { hasRunningBackgroundTask } from '../shared/threadList';
+import { hasRunningBackgroundTask, resolveRootThreadId } from '../shared/threadList';
+import { buildLineageTree } from '../shared/lineage';
 import { resolveVoiceSettings } from '../shared/voice';
 import { sessionActivityWithDescendants } from '../shared/roadmapSession';
 import {
@@ -113,9 +120,6 @@ const RoadmapPage = lazyChunk(() =>
 );
 const BrowserPane = lazyChunk(() =>
   import('./components/BrowserPane').then((m) => ({ default: m.BrowserPane }))
-);
-const DotsFloatingWidget = lazyChunk(() =>
-  import('./components/DotsFloatingWidget').then((m) => ({ default: m.DotsFloatingWidget }))
 );
 
 const EMPTY_QUEUE: QueuedPromptItem[] = [];
@@ -222,6 +226,8 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(() => buildInitialSettingsFromCache());
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [splitSessionId, setSplitSessionId] = useState<string | null>(null);
+  const [lineagePanelSessionId, setLineagePanelSessionId] = useState<string | null>(null);
+  const [lineagePanelHistory, setLineagePanelHistory] = useState<string[]>([]);
   const [focusedPane, setFocusedPane] = useState<'primary' | 'secondary'>('primary');
   const [draftProjectId, setDraftProjectId] = useState<string | null>(null);
   const [providerStatuses, setProviderStatuses] = useState<ProviderStatus[]>([]);
@@ -231,6 +237,9 @@ export default function App() {
   const [wallpaperDataUrl, setWallpaperDataUrl] = useState<string | null>(
     () => readCachedAppearance()?.wallpaperUrl ?? null
   );
+  /** Video wallpaper that would not play: the theme background shows instead until another file is picked. */
+  const [failedWallpaperUrl, setFailedWallpaperUrl] = useState<string | null>(null);
+  const wallpaperPlayable = Boolean(wallpaperDataUrl) && wallpaperDataUrl !== failedWallpaperUrl;
   const [inspectorTab, setInspectorTab] = useState<'overview' | 'git'>('overview');
   const [requestedDiffFile, setRequestedDiffFile] = useState<{ path: string; nonce: number } | null>(null);
   const [settingsTab, setSettingsTab] = useState<'themes' | 'clis' | 'discord' | 'remote' | null>(null);
@@ -239,6 +248,13 @@ export default function App() {
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState<string | null>(null);
   const [importClaudeOpen, setImportClaudeOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [renameProjectId, setRenameProjectId] = useState<string | null>(null);
+  const renameProject = renameProjectId ? projects.find((p) => p.id === renameProjectId) || null : null;
+  const applyRenamedProject = useCallback((updated: Project) => {
+    setProjects((prev) =>
+      prev.map((p) => (p.id === updated.id ? { ...p, name: updated.name, displayName: updated.displayName } : p))
+    );
+  }, []);
   const usageRefreshTimerRef = useRef<number | null>(null);
   const usageRefreshAtRef = useRef(0);
   const [usageDashboardOpen, setUsageDashboardOpen] = useState(false);
@@ -263,6 +279,7 @@ export default function App() {
     mounted: false,
     visible: false,
     loading: false,
+    hydrating: false,
     audible: false,
     onDotsPage: false,
     dotName: 'Raiden',
@@ -340,10 +357,15 @@ export default function App() {
   projectsRef.current = projects;
   const splitSessionIdRef = useRef<string | null>(null);
   splitSessionIdRef.current = splitSessionId;
+  const lineagePanelSessionIdRef = useRef<string | null>(null);
+  lineagePanelSessionIdRef.current = lineagePanelSessionId;
   const primarySessionIdRef = useRef<string | null>(null);
   primarySessionIdRef.current = activeSessionId;
   const autoHandoffTriggeredRef = useRef<Set<string>>(new Set());
   const suppressAutoQueueRef = useRef<Set<string>>(new Set());
+  /** A queued message that wasn't sent (e.g. stopped while compacting first) goes back to the front of its queue. */
+  const requeueUnsent = (sessionId: string, item: QueuedPromptItem) =>
+    setQueuedBySession((prev) => ({ ...prev, [sessionId]: [item, ...(prev[sessionId] || [])] }));
 
   const defaultModelForProvider = useCallback(
     (prov: ProviderId): string => {
@@ -421,6 +443,13 @@ export default function App() {
       return;
     }
     setDotsOpen(true);
+    // Activate/reuse the isolated Dots view immediately on shortcut click instead of waiting for post-mount rAF.
+    if (!dotsExpanded) {
+      void window.commandDeck
+        .dotsSetLayout(false, undefined, { widgetActive: true })
+        .then(setDotsState)
+        .catch(() => {});
+    }
   });
   const handleOpenDotsExternal = useStableHandler(() => {
     void window.commandDeck.dotsOpenExternalApp().catch(() => {});
@@ -484,12 +513,7 @@ export default function App() {
 
   // Apply active CSS theme variables live & persist lightweight startup appearance cache
   useEffect(() => {
-    applyThemeCssVars(
-      settings.themePreset,
-      settings.customTheme,
-      settings.glassBlur,
-      settings.glassDarkness
-    );
+    applyThemeCssVars(settings);
     writeCachedAppearance(settings, wallpaperDataUrl);
   }, [settings, wallpaperDataUrl]);
 
@@ -580,7 +604,9 @@ export default function App() {
       });
 
     const unsub = window.commandDeck.onStreamEvent((ev) => {
-      if (ev.type === 'session-created' && ev.session) {
+      if (ev.type === 'project-updated' && ev.project) {
+        applyRenamedProject(ev.project);
+      } else if (ev.type === 'session-created' && ev.session) {
         setSessions((prev) => {
           if (prev.some((s) => s.id === ev.session!.id)) return prev;
           return [ev.session!, ...prev];
@@ -662,7 +688,9 @@ export default function App() {
           const sess =
             pendingSessionsRef.current.get(sid) || sessionsRef.current.find((s) => s.id === sid);
           const isCurrentlyViewed =
-            sid === primarySessionIdRef.current || sid === splitSessionIdRef.current;
+            sid === primarySessionIdRef.current ||
+            sid === splitSessionIdRef.current ||
+            sid === lineagePanelSessionIdRef.current;
           // Stamp completion (and visit time if currently open) so Threads inbox sorting and Done badges stay exact.
           if (sess) {
             const stamped: Session = {
@@ -723,15 +751,19 @@ export default function App() {
               [sid]: rest,
             }));
             setTimeout(() => {
-              void window.commandDeck.sendMessage({
-                sessionId: sid,
-                prompt: nextItem.prompt,
-                attachments: nextItem.attachments,
-                provider: nextItem.provider,
-                model: nextItem.model,
-                effort: nextItem.effort,
-                permissionMode: nextItem.permissionMode,
-              });
+              void window.commandDeck
+                .sendMessage({
+                  sessionId: sid,
+                  prompt: nextItem.prompt,
+                  attachments: nextItem.attachments,
+                  provider: nextItem.provider,
+                  model: nextItem.model,
+                  effort: nextItem.effort,
+                  permissionMode: nextItem.permissionMode,
+                })
+                .then((r) => {
+                  if (!r.ok) requeueUnsent(sid, nextItem);
+                });
             }, 120);
           }
         }
@@ -804,6 +836,14 @@ export default function App() {
         setDotsState(ev.dotsState);
       }
     });
+
+    // Hydrate current Dots state so we never miss a prewarmed state broadcast before subscription.
+    void window.commandDeck
+      .dotsGetState()
+      .then((st) => {
+        if (mounted && st) setDotsState(st);
+      })
+      .catch(() => {});
 
     return () => {
       mounted = false;
@@ -922,7 +962,30 @@ export default function App() {
     [sessions, splitSessionId]
   );
 
+  const lineageAgentSession = useMemo(
+    () => (lineagePanelSessionId ? sessions.find((s) => s.id === lineagePanelSessionId) || null : null),
+    [sessions, lineagePanelSessionId]
+  );
+
   const activeSession = focusedPane === 'secondary' && secondarySession ? secondarySession : primarySession;
+  const inspectorLineageSessions = useLineageSessions(sessions, activeSession?.id || null);
+
+  // Close the dedicated Lineage side panel when switching to a different root thread (or Home)
+  const activeRootThreadId = useMemo(
+    () => resolveRootThreadId(sessions, activeSession?.id || null),
+    [sessions, activeSession?.id]
+  );
+  const prevActiveRootThreadIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      prevActiveRootThreadIdRef.current !== null &&
+      prevActiveRootThreadIdRef.current !== activeRootThreadId
+    ) {
+      setLineagePanelSessionId(null);
+      setLineagePanelHistory([]);
+    }
+    prevActiveRootThreadIdRef.current = activeRootThreadId;
+  }, [activeRootThreadId]);
   /** Home (the Roadmap dashboard) fills the primary pane while no chat is open there. */
   const showHome = homeOpen && !activeSessionId;
   const dotsOccluded = Boolean(
@@ -931,6 +994,7 @@ export default function App() {
       commandPaletteOpen ||
       overflowMenuOpen ||
       newProjectOpen ||
+      renameProjectId ||
       importClaudeOpen ||
       annotateTarget ||
       compareModal ||
@@ -950,6 +1014,11 @@ export default function App() {
     return null;
   }, [secondarySession, projects]);
 
+  const lineageAgentProject = useMemo(() => {
+    if (lineageAgentSession) return projects.find((p) => p.id === lineageAgentSession.projectId) || null;
+    return null;
+  }, [lineageAgentSession, projects]);
+
   const activeProject = focusedPane === 'secondary' && secondarySession ? secondaryProject : primaryProject;
 
   const activeFileTabPath = useMemo(() => {
@@ -966,6 +1035,11 @@ export default function App() {
     if (!secondarySession?.parentId) return null;
     return sessions.find((s) => s.id === secondarySession.parentId) || null;
   }, [secondarySession, sessions]);
+
+  const lineageAgentParentSession = useMemo(() => {
+    if (!lineageAgentSession?.parentId) return null;
+    return sessions.find((s) => s.id === lineageAgentSession.parentId) || null;
+  }, [lineageAgentSession, sessions]);
 
   // Same array while the children are unchanged, so the memoised chat panes can skip updates
   // that come from unrelated sessions
@@ -985,6 +1059,15 @@ export default function App() {
         .filter((s) => s.parentId === secondarySession.id)
         .sort((a, b) => b.updatedAt - a.updatedAt);
     }, [secondarySession, sessions])
+  );
+
+  const lineageAgentChildSessions = useStableArray(
+    useMemo(() => {
+      if (!lineageAgentSession) return [];
+      return sessions
+        .filter((s) => s.parentId === lineageAgentSession.id)
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+    }, [lineageAgentSession, sessions])
   );
 
   const refreshGitAndConnectors = useCallback(async (projectPath?: string) => {
@@ -1151,6 +1234,7 @@ export default function App() {
         };
         protectSubtree(primarySessionIdRef.current);
         protectSubtree(splitSessionIdRef.current);
+        protectSubtree(lineagePanelSessionIdRef.current);
         for (const s of current) {
           if (s.status === 'running') protectSubtree(s.id);
         }
@@ -1241,6 +1325,11 @@ export default function App() {
     ensureSessionLoaded(splitSessionId);
   }, [stateHydrated, splitSessionId, ensureSessionLoaded]);
 
+  useEffect(() => {
+    if (!stateHydrated) return;
+    ensureSessionLoaded(lineagePanelSessionId);
+  }, [stateHydrated, lineagePanelSessionId, ensureSessionLoaded]);
+
   // Mirror open chat ids to sessionStorage so any page reload returns to the current chat instead of home
   useEffect(() => {
     if (!stateHydrated) return;
@@ -1254,9 +1343,9 @@ export default function App() {
     }
   }, [stateHydrated, activeSessionId, splitSessionId]);
 
-  // Clear unread indicator and persist lastVisitedAt as soon as a session is opened in primary or split pane
+  // Clear unread indicator and persist lastVisitedAt as soon as a session is opened in primary, split, or lineage panel
   useEffect(() => {
-    const visitedIds = [activeSessionId, splitSessionId].filter((x): x is string => Boolean(x));
+    const visitedIds = [activeSessionId, splitSessionId, lineagePanelSessionId].filter((x): x is string => Boolean(x));
     if (visitedIds.length > 0 && stateHydrated) {
       const now = Date.now();
       const updates: Array<{ sessionId: string; patch: SessionTriagePatch }> = [];
@@ -1292,13 +1381,15 @@ export default function App() {
     setUnreadBySession((prev) => {
       const hasPrimary = activeSessionId && prev[activeSessionId];
       const hasSplit = splitSessionId && prev[splitSessionId];
-      if (!hasPrimary && !hasSplit) return prev;
+      const hasLineage = lineagePanelSessionId && prev[lineagePanelSessionId];
+      if (!hasPrimary && !hasSplit && !hasLineage) return prev;
       const next = { ...prev };
       if (activeSessionId) delete next[activeSessionId];
       if (splitSessionId) delete next[splitSessionId];
+      if (lineagePanelSessionId) delete next[lineagePanelSessionId];
       return next;
     });
-  }, [activeSessionId, splitSessionId, stateHydrated, setSessions]);
+  }, [activeSessionId, splitSessionId, lineagePanelSessionId, stateHydrated, setSessions]);
 
   // Opening a chat (any way) also clears its finished card
   useEffect(() => {
@@ -1504,7 +1595,17 @@ export default function App() {
       effort: parent ? parent.effort : def.effort,
       permissionMode: parent ? parent.permissionMode : def.permissionMode,
     });
-    setActiveSessionId(sess.id);
+    if (parentId) {
+      const rootId = resolveRootThreadId(sessionsRef.current, parentId) || parentId;
+      if (primarySessionIdRef.current !== rootId) {
+        setActiveSessionId(rootId);
+        setFocusedPane('primary');
+      }
+      setLineagePanelHistory([]);
+      setLineagePanelSessionId(sess.id);
+    } else {
+      setActiveSessionId(sess.id);
+    }
   };
 
   const handleRenameSession = async (sessionId: string, title: string) => {
@@ -1523,6 +1624,10 @@ export default function App() {
     if (splitSessionId === sessionId) {
       setSplitSessionId(null);
       setFocusedPane('primary');
+    }
+    if (lineagePanelSessionId === sessionId) {
+      setLineagePanelSessionId(null);
+      setLineagePanelHistory([]);
     }
   };
 
@@ -1579,7 +1684,7 @@ export default function App() {
       await window.commandDeck.stopSession(sessionId);
       await new Promise((r) => setTimeout(r, 120));
       autoHandoffTriggeredRef.current.delete(sessionId);
-      await window.commandDeck.sendMessage({
+      const res = await window.commandDeck.sendMessage({
         sessionId,
         prompt: target.prompt,
         attachments: target.attachments,
@@ -1588,6 +1693,7 @@ export default function App() {
         effort: target.effort,
         permissionMode: target.permissionMode,
       });
+      if (!res.ok) requeueUnsent(sessionId, target);
     } finally {
       setTimeout(() => {
         suppressAutoQueueRef.current.delete(sessionId);
@@ -1840,13 +1946,25 @@ export default function App() {
     if (!next.wallpaperPath) setWallpaperDataUrl(null);
   };
 
-  const handlePickWallpaper = async () => {
+  const handlePickWallpaper = async (): Promise<string | null> => {
     const res = await window.commandDeck.pickWallpaper();
-    if (res) {
-      setWallpaperDataUrl(res.dataUrl);
-      const snap = await window.commandDeck.getInitialState();
-      setSettings(snap.settings);
-    }
+    if (!res) return null;
+    setFailedWallpaperUrl(null);
+    setWallpaperDataUrl(res.dataUrl);
+    const snap = await window.commandDeck.getInitialState();
+    setSettings(snap.settings);
+    return res.dataUrl;
+  };
+
+  const wallpaperTheme = useWallpaperTheme({
+    active: stateHydrated && settings.themePreset === 'wallpaper',
+    wallpaperUrl: wallpaperDataUrl,
+    stored: settings.wallpaperTheme,
+    onUpdateSettings: handleUpdateSettings,
+  });
+  const handleMatchWallpaper = async () => {
+    const url = wallpaperDataUrl ?? (await handlePickWallpaper());
+    if (url) await wallpaperTheme.enable(url);
   };
 
   // ---- Stable handlers for the memoised panes (each calls the latest closure when invoked) ----
@@ -1884,6 +2002,7 @@ export default function App() {
     setProjects((p) => p.filter((x) => x.id !== id));
     setSessions((s) => s.filter((x) => x.projectId !== id));
   });
+  const openRenameProject = useStableHandler((project: Project) => setRenameProjectId(project.id));
   const sidebarToggleProject = useStableHandler(async (id: string, collapsed: boolean) => {
     await window.commandDeck.toggleProjectCollapsed(id, collapsed);
     setProjects((prev) => prev.map((p) => (p.id === id ? { ...p, collapsed } : p)));
@@ -2072,12 +2191,124 @@ export default function App() {
     if (updated) setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
   });
 
+  // Lineage dedicated right-side agent panel handlers
+  const handleOpenLineageAgent = useStableHandler((sid: string, opts?: { fullSize?: boolean }) => {
+    if (opts?.fullSize) {
+      setActiveSessionId(sid);
+      setFocusedPane('primary');
+      if (lineagePanelSessionIdRef.current === sid) {
+        setLineagePanelSessionId(null);
+        setLineagePanelHistory([]);
+      }
+      return;
+    }
+    setLineagePanelHistory([]);
+    setLineagePanelSessionId(sid);
+  });
+  const handleOpenLineageAgentInPanel = useStableHandler((sid: string) => {
+    handleOpenLineageAgent(sid, { fullSize: false });
+  });
+  const handleNavigateLineageNested = useStableHandler((sid: string) => {
+    const cur = lineagePanelSessionIdRef.current;
+    if (cur && cur !== sid) {
+      setLineagePanelHistory((prev) => [...prev.slice(-19), cur]);
+    }
+    setLineagePanelSessionId(sid);
+  });
+  const handleLineageGoBack = useStableHandler(() => {
+    if (lineagePanelHistory.length > 0) {
+      const prevId = lineagePanelHistory[lineagePanelHistory.length - 1]!;
+      setLineagePanelHistory((h) => h.slice(0, -1));
+      setLineagePanelSessionId(prevId);
+      return;
+    }
+    if (lineageAgentSession?.parentId && lineageAgentSession.parentId !== activeRootThreadId) {
+      setLineagePanelSessionId(lineageAgentSession.parentId);
+    }
+  });
+  const handleCloseLineagePanel = useCallback(() => {
+    // Closing the panel is purely a UI toggle — never stops or interrupts any running agent.
+    setLineagePanelSessionId(null);
+    setLineagePanelHistory([]);
+  }, []);
+  const handleOpenLineageFullSize = useStableHandler((sid: string) => {
+    handleOpenLineageAgent(sid, { fullSize: true });
+  });
+  const handleStopLineageAgent = useStableHandler((sid: string) => {
+    void window.commandDeck.stopSession(sid);
+  });
+  const handleToggleLineagePanel = useStableHandler(() => {
+    if (lineagePanelSessionIdRef.current) {
+      handleCloseLineagePanel();
+      return;
+    }
+    const tree = buildLineageTree({
+      sessions: inspectorLineageSessions,
+      selectedSessionId: activeSession?.id || null,
+      pendingConfirmSessionIds,
+      unreadBySession,
+    });
+    const firstTarget = tree.activeBranches[0]?.session.id || tree.previousBranches[0]?.session.id;
+    if (firstTarget) {
+      setLineagePanelHistory([]);
+      setLineagePanelSessionId(firstTarget);
+    }
+  });
+  const lineageSendMessage = useStableHandler((prompt: string, overrides: SendOverrides) =>
+    lineageAgentSession ? handleSendMessageFor(lineageAgentSession.id, prompt, overrides) : Promise.resolve()
+  );
+  const lineageQueueMessage = useStableHandler((item: Omit<QueuedPromptItem, 'id'>) => {
+    if (lineageAgentSession) handleQueueMessageFor(lineageAgentSession.id, item);
+  });
+  const lineageRemoveQueued = useStableHandler((qid: string) => {
+    if (lineageAgentSession) handleRemoveQueuedMessage(lineageAgentSession.id, qid);
+  });
+  const lineageSendQueuedNow = useStableHandler((qid: string) => {
+    if (lineageAgentSession) void handleSendQueuedNow(lineageAgentSession.id, qid);
+  });
+  const lineageClearQueue = useStableHandler(() => {
+    if (lineageAgentSession) handleClearQueue(lineageAgentSession.id);
+  });
+  const lineageStop = useStableHandler(() => {
+    if (lineageAgentSession && !lineageAgentSession.originToolUseId) {
+      void window.commandDeck.stopSession(lineageAgentSession.id);
+    }
+  });
+  const lineageUpdateConfig = useStableHandler((patch: ConfigPatch) => {
+    if (lineageAgentSession) void handleUpdateSessionConfigFor(lineageAgentSession.id, patch);
+  });
+  const lineageOpenFilePath = useStableHandler((fp: string) =>
+    handleOpenFilePath(fp, lineageAgentSession?.cwd || lineageAgentProject?.path)
+  );
+  const lineageOpenDiffFilePath = useStableHandler((fp: string) =>
+    handleOpenDiffFilePath(fp, lineageAgentSession?.cwd || lineageAgentProject?.path)
+  );
+  const lineageQuickHandoff = useStableHandler(async (prov: ProviderId, notes?: string) => {
+    if (!lineageAgentSession) return;
+    const next = await window.commandDeck.createHandoff({
+      fromSessionId: lineageAgentSession.id,
+      targetProvider: prov,
+      targetModel: defaultModelForProvider(prov),
+      asSubsession: true,
+      extraNotes: notes,
+    });
+    handleNavigateLineageNested(next.id);
+  });
+  const lineageCompact = useStableHandler(async () => {
+    if (lineageAgentSession) await window.commandDeck.compactSession(lineageAgentSession.id);
+  });
+  const lineageClear = useStableHandler(async () => {
+    if (!lineageAgentSession) return;
+    const updated = await window.commandDeck.clearSessionMessages(lineageAgentSession.id);
+    if (updated) setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+  });
+
   // ---- Home: the Roadmap dashboard's host (projects, sessions, providers, usage, chat embedding) ----
   const roadmapProjects = useMemo<EnvironmentProject[]>(
     () =>
       projects
         .filter((p) => p.path && p.id !== '__no_folder__')
-        .map((p) => ({ environmentId: LOCAL_ENVIRONMENT_ID, id: p.id, title: p.name, workspaceRoot: p.path })),
+        .map((p) => ({ environmentId: LOCAL_ENVIRONMENT_ID, id: p.id, title: getProjectDisplayName(p), workspaceRoot: p.path })),
     [projects]
   );
   // Only rebuilt while Home is on screen, and kept identical when nothing the dashboard reads changed
@@ -2196,6 +2427,7 @@ export default function App() {
               projects={projects}
               selectedDraftProjectId={null}
               onSelectDraftProject={noopSelectDraft}
+              onRenameProject={openRenameProject}
               project={proj}
               session={sess}
               parentSession={null}
@@ -2232,6 +2464,7 @@ export default function App() {
               onCompareImage={stableCompareImage}
               externalPromptInsert={opts.promptInsert}
               onPromptChange={opts.onPromptChange}
+              showSubagentActivity
               hideTopBar
             />
           </ErrorBoundary>
@@ -2364,6 +2597,20 @@ export default function App() {
     () => void refreshContextBreakdown(activeSessionIdForInspector, activeProjectPath, true),
     [refreshContextBreakdown, activeSessionIdForInspector, activeProjectPath]
   );
+  const inspectorRefreshUsage = useCallback(() => {
+    void window.commandDeck
+      .getUsageAnalytics({
+        timeframe: '90d',
+        providerFilter: 'all',
+        projectFilter: 'all',
+        forceRefresh: false,
+      })
+      .then((u) => {
+        setUsageSummary(u);
+        writeCachedUsageSummary(u);
+      })
+      .catch(() => {});
+  }, []);
   const inspectorCompact = useCallback(async () => {
     if (!activeSessionIdForInspector) return;
     await window.commandDeck.compactSession(activeSessionIdForInspector);
@@ -2460,8 +2707,18 @@ export default function App() {
   const browserOpen = dockTabs.some((t) => t.kind === 'browser');
 
   return (
-    <div className="h-screen w-screen flex overflow-hidden" style={{ backgroundColor: 'var(--bg-base)' }}>
-      {/* Full-Height Left Sidebar (integrated Chud Code branding at top + drag-resize) */}
+    <div className="relative h-screen w-screen flex overflow-hidden" style={{ backgroundColor: 'var(--bg-base)' }}>
+      {/* Continuous wallpaper / backdrop behind the whole window: the sidebar card, breadcrumb and window controls float on it */}
+      <div className={`absolute inset-0 pointer-events-none ${workspaceBackdropClass}`}>
+        <ThemeBackdrop
+          settings={settings}
+          wallpaperDataUrl={wallpaperPlayable ? wallpaperDataUrl : null}
+          wide={showHome}
+          onWallpaperFailed={setFailedWallpaperUrl}
+        />
+      </div>
+
+      {/* Floating Left Sidebar Card (integrated Chud Code branding at top + drag-resize) */}
       <Sidebar
         projects={projects}
         sessions={sidebarSessions}
@@ -2485,6 +2742,7 @@ export default function App() {
         projectGroups={settings.projectGroups ?? EMPTY_PROJECT_GROUPS}
         onUpdateProjectGroups={sidebarUpdateGroups}
         onRemoveProject={sidebarRemoveProject}
+        onRenameProject={openRenameProject}
         onToggleProject={sidebarToggleProject}
         onReorderProjects={sidebarReorderProjects}
         onOpenNewSessionScreen={sidebarNewSessionScreen}
@@ -2504,17 +2762,12 @@ export default function App() {
         onOpenSettings={sidebarOpenSettings}
       />
 
-      {/* Right Workspace Column: Seamless Backdrop + Integrated Breadcrumb Top Strip + Main Body */}
-      <div
-        className={`relative flex-1 flex flex-col min-w-0 h-full overflow-hidden ${workspaceBackdropClass}`}
-      >
-        {/* Continuous Wallpaper / Frosted Column extending cleanly behind the top breadcrumb & window controls */}
-        <ThemeBackdrop settings={settings} wallpaperDataUrl={wallpaperDataUrl} wide={showHome} />
-
+      {/* Right Workspace Column: Integrated Breadcrumb Top Strip + Main Body */}
+      <div className="relative flex-1 flex flex-col min-w-0 h-full overflow-hidden">
         {/* Integrated Workspace Top Strip (no separate full-width toolbar; native window controls stay on right) */}
         <header className="relative z-30 h-10 shrink-0 flex items-center justify-between gap-3 pl-5 pr-[142px] titlebar-drag select-none">
           {/* Project / Thread Breadcrumb */}
-          <div className="flex items-center gap-2 min-w-0 text-[13.5px] titlebar-no-drag">
+          <div className="relative top-[5px] flex items-center gap-2 min-w-0 text-[13.5px] titlebar-no-drag">
             {showHome ? (
               <span className="font-medium text-slate-100 truncate">Home</span>
             ) : (
@@ -2525,7 +2778,7 @@ export default function App() {
                       className="text-slate-300/85 truncate max-w-[200px]"
                       title={activeProject.path}
                     >
-                      {activeProject.name}
+                      {getProjectDisplayName(activeProject)}
                     </span>
                     <span className="text-slate-500/80 shrink-0">/</span>
                   </>
@@ -2559,7 +2812,7 @@ export default function App() {
                         .catch((err) => console.error('Rename failed', err));
                     }}
                     onCancel={() => setRenamingBreadcrumb(false)}
-                    className="min-w-[160px] w-[min(420px,38vw)] bg-black/45 border border-sky-400/50 rounded px-1.5 py-0.5 text-[13.5px] font-medium text-white outline-none"
+                    className="min-w-[160px] w-[min(420px,38vw)] bg-black/45 border border-brand-400/50 rounded px-1.5 py-0.5 text-[13.5px] font-medium text-white outline-none"
                   />
                 ) : (
                   <span
@@ -2582,7 +2835,7 @@ export default function App() {
           </div>
 
           {/* Quick Icon Controls (File Browser, In-App Browser, Settings) + Contextual Overflow Menu */}
-          <div ref={overflowMenuRef} className="relative flex items-center gap-0.5 shrink-0 titlebar-no-drag">
+          <div ref={overflowMenuRef} className="relative top-[6px] flex items-center gap-0.5 shrink-0 titlebar-no-drag">
             <button
               type="button"
               onClick={handleToggleFileBrowser}
@@ -2609,7 +2862,7 @@ export default function App() {
               aria-pressed={browserOpen}
               className={`h-7 w-7 inline-flex items-center justify-center rounded-md transition-colors ${
                 browserOpen
-                  ? 'text-sky-300 bg-white/[0.12]'
+                  ? 'text-brand-300 bg-white/[0.12]'
                   : 'text-slate-300/80 hover:bg-white/[0.1] hover:text-white'
               }`}
               title={
@@ -2727,7 +2980,7 @@ export default function App() {
                 >
                   <span className="flex items-center gap-2">
                     <Columns2
-                      className={`w-3.5 h-3.5 ${splitSessionId ? 'text-cyan-300' : 'text-slate-400'}`}
+                      className={`w-3.5 h-3.5 ${splitSessionId ? 'text-brand-300' : 'text-slate-400'}`}
                     />
                     <span>{splitSessionId ? 'Close Split View' : 'Split View'}</span>
                   </span>
@@ -2818,7 +3071,7 @@ export default function App() {
 
         {/* Main Workspace Body (supports Home, single/split Chat + floating status card, FileBrowser, DockPanel) */}
         <div className="relative z-10 flex-1 flex min-w-0 min-h-0 overflow-hidden">
-          <div className="relative flex-1 flex min-w-0 h-full overflow-hidden">
+          <div className="relative flex-1 flex min-w-4 h-full overflow-hidden">
           {showHome ? (
             <div className="relative flex min-w-0 flex-1 flex-col">
               <div className="relative z-10 flex min-h-0 flex-1 flex-col">
@@ -2838,6 +3091,7 @@ export default function App() {
                   projects={projects}
                   selectedDraftProjectId={draftProjectId}
                   onSelectDraftProject={setDraftProjectId}
+                  onRenameProject={openRenameProject}
                   project={primaryProject}
                   session={primarySession}
                   parentSession={primaryParentSession}
@@ -2856,6 +3110,8 @@ export default function App() {
                   onRetryLoad={ensureSessionLoaded}
                   onFocusPane={focusPrimaryPane}
                   onSelectSession={selectSessionPrimary}
+                  onOpenSubagentPanel={handleOpenLineageAgentInPanel}
+                  readOnly={Boolean(primarySession?.originToolUseId)}
                   onSendMessage={primarySendMessage}
                   onQueueMessage={primaryQueueMessage}
                   onRemoveQueuedMessage={primaryRemoveQueued}
@@ -2886,6 +3142,7 @@ export default function App() {
                   externalPromptInsert={focusedPane === 'primary' ? externalPromptInsert : null}
                   hideTopBar={!secondarySession}
                   hideBackdrop
+                  centerInWindow={!secondarySession}
                   externalDriftTrigger={driftTrigger}
                 />
               </ErrorBoundary>
@@ -2897,6 +3154,7 @@ export default function App() {
                       projects={projects}
                       selectedDraftProjectId={draftProjectId}
                       onSelectDraftProject={setDraftProjectId}
+                      onRenameProject={openRenameProject}
                       project={secondaryProject}
                       session={secondarySession}
                       parentSession={secondaryParentSession}
@@ -2916,6 +3174,8 @@ export default function App() {
                       onFocusPane={focusSecondaryPane}
                       onCloseSplitPane={closeSplitPane}
                       onSelectSession={selectSessionSecondary}
+                      onOpenSubagentPanel={handleOpenLineageAgentInPanel}
+                      readOnly={Boolean(secondarySession?.originToolUseId)}
                       onSendMessage={secondarySendMessage}
                       onQueueMessage={secondaryQueueMessage}
                       onRemoveQueuedMessage={secondaryRemoveQueued}
@@ -2955,6 +3215,7 @@ export default function App() {
                 <InspectorPanel
                   activeTab={inspectorTab}
                   onTabChange={setInspectorTab}
+                  onRenameProject={openRenameProject}
                   project={activeProject}
                   session={activeSession}
                   gitInfo={gitInfo}
@@ -2967,6 +3228,7 @@ export default function App() {
                   requestedDiffFile={requestedDiffFile}
                   onRefreshGit={inspectorRefreshGit}
                   onRefreshContext={inspectorRefreshContext}
+                  onRefreshUsage={inspectorRefreshUsage}
                   onUpdateSettings={stableUpdateSettings}
                   onCompactSession={inspectorCompact}
                   onOpenFolderInExplorer={openFolderInExplorer}
@@ -2980,11 +3242,70 @@ export default function App() {
                   onToggleWhiplashClip={toggleWhiplashClip}
                   onGetDiff={inspectorGetDiff}
                   onCommit={inspectorCommit}
+                  lineageSessions={inspectorLineageSessions}
+                  openLineageSessionId={lineagePanelSessionId}
+                  pendingConfirmSessionIds={pendingConfirmSessionIds}
+                  unreadBySession={unreadBySession}
+                  onOpenLineageAgent={handleOpenLineageAgent}
+                  onStopLineageAgent={handleStopLineageAgent}
+                  onSelectParentSession={selectSessionPrimary}
+                  onToggleLineagePanel={handleToggleLineagePanel}
                 />
               </ErrorBoundary>
             </>
           )}
           </div>
+
+          {!showHome && lineageAgentSession && (
+            <ErrorBoundary label="lineage agent panel" className="m-4 self-start" onDismiss={handleCloseLineagePanel}>
+              <LineageAgentPanel
+                projects={projects}
+                project={lineageAgentProject}
+                session={lineageAgentSession}
+                parentSession={lineageAgentParentSession}
+                childSessions={lineageAgentChildSessions}
+                canGoBack={
+                  lineagePanelHistory.length > 0 ||
+                  Boolean(
+                    lineageAgentSession.parentId &&
+                      lineageAgentSession.parentId !== activeRootThreadId
+                  )
+                }
+                onGoBack={handleLineageGoBack}
+                onClose={handleCloseLineagePanel}
+                onOpenFullSize={handleOpenLineageFullSize}
+                onNavigateAgent={handleNavigateLineageNested}
+                settings={settings}
+                providerStatuses={providerStatuses}
+                ollamaModels={ollamaModels}
+                queuedMessages={queuedBySession[lineageAgentSession.id] || EMPTY_QUEUE}
+                pendingConfirmation={pendingConfirmations[lineageAgentSession.id]?.[0] || null}
+                onRespondConfirmation={handleRespondConfirmation}
+                loadFailed={Boolean(loadFailedIds[lineageAgentSession.id])}
+                onRetryLoad={ensureSessionLoaded}
+                onSendMessage={lineageSendMessage}
+                onQueueMessage={lineageQueueMessage}
+                onRemoveQueuedMessage={lineageRemoveQueued}
+                onSendQueuedNow={lineageSendQueuedNow}
+                onClearQueue={lineageClearQueue}
+                onStartNewFromDraft={stableStartNewFromDraft}
+                onStopSession={lineageStop}
+                onUpdateConfig={lineageUpdateConfig}
+                onRememberDefaults={rememberDefaults}
+                defaultDraftConfig={defaultDraftConfig}
+                onAddProject={stableAddProject}
+                onOpenImportClaude={openImportClaude}
+                onOpenThemes={openThemes}
+                onOpenFilePath={lineageOpenFilePath}
+                onOpenDiffFilePath={lineageOpenDiffFilePath}
+                onQuickHandoff={lineageQuickHandoff}
+                onCompactSession={lineageCompact}
+                onClearSession={lineageClear}
+                onAnnotateImage={annotateImage}
+                onCompareImage={stableCompareImage}
+              />
+            </ErrorBoundary>
+          )}
 
           {fileBrowserOpen && (
             <Suspense fallback={null}>
@@ -3107,6 +3428,9 @@ export default function App() {
             onClose={() => setSettingsTab(null)}
             onUpdateSettings={handleUpdateSettings}
             onPickWallpaper={handlePickWallpaper}
+            onMatchWallpaper={handleMatchWallpaper}
+            wallpaperThemeStatus={wallpaperTheme.status}
+            wallpaperUnavailable={stateHydrated && Boolean(settings.wallpaperPath) && !wallpaperPlayable}
             onRefreshProviders={async () => {
               const [st, om] = await Promise.all([
                 window.commandDeck.getProviderStatuses(true),
@@ -3139,6 +3463,7 @@ export default function App() {
       <CommandPalette
         open={commandPaletteOpen}
         onClose={() => setCommandPaletteOpen(false)}
+        onRenameProject={openRenameProject}
         projects={projects}
         sessions={sessions}
         activeSession={activeSession}
@@ -3202,6 +3527,20 @@ export default function App() {
             setProjects((prev) => (prev.some((p) => p.id === proj.id) ? prev : [proj, ...prev]));
             openNewChatDraft(proj.id);
             if (warning) window.alert(warning);
+          }}
+        />
+      )}
+
+      {/* Rename Project Modal (display name only; the folder is never touched) */}
+      {renameProject && (
+        <RenameProjectModal
+          key={renameProject.id}
+          project={renameProject}
+          onClose={() => setRenameProjectId(null)}
+          onSave={async (projectId, displayName) => {
+            const updated = await window.commandDeck.renameProject(projectId, displayName);
+            if (updated) applyRenamedProject(updated);
+            return updated;
           }}
         />
       )}
@@ -3292,9 +3631,9 @@ export default function App() {
                   onChange={(e) => setHandoffTarget(e.target.value as 'antigravity' | 'claude' | 'ollama')}
                   className="w-full bg-white/[0.06] border border-white/10 rounded-lg px-3 py-2 text-white"
                 >
-                  <option value="antigravity" className="bg-[#111520]">Gemini (Gemini 4 Neon)</option>
-                  <option value="claude" className="bg-[#111520]">Claude (Sonnet)</option>
-                  <option value="ollama" className="bg-[#111520]">
+                  <option value="antigravity" className="bg-popover">Gemini (Gemini 4 Neon)</option>
+                  <option value="claude" className="bg-popover">Claude (Sonnet)</option>
+                  <option value="ollama" className="bg-popover">
                     Local Qwen ({ollamaModels[0] || 'no model'})
                   </option>
                 </select>
@@ -3333,7 +3672,7 @@ export default function App() {
                 type="button"
                 onClick={() => void handleRunHandoff()}
                 style={{ backgroundColor: 'var(--accent)' }}
-                className="px-4 py-1.5 rounded-lg text-[12.5px] font-semibold text-slate-950 hover:opacity-90"
+                className="px-4 py-1.5 rounded-lg text-[12.5px] font-semibold text-primary-foreground hover:opacity-90"
               >
                 Create Handoff Session
               </button>
@@ -3345,7 +3684,7 @@ export default function App() {
       {autoUpdateStatus &&
         (autoUpdateStatus.state === 'ready' || autoUpdateStatus.state === 'runtime-update-required') &&
         updateBannerDismissed !== `${autoUpdateStatus.state}:${autoUpdateStatus.targetCommit || ''}` && (
-          <div className="fixed bottom-4 right-4 z-50 max-w-sm rounded-xl border border-emerald-400/35 bg-slate-950/95 backdrop-blur-md shadow-2xl px-3.5 py-2.5 text-[12px] text-slate-200 flex items-center gap-3">
+          <div className="fixed bottom-4 right-4 z-50 max-w-sm rounded-xl border border-emerald-400/35 bg-popover/95 backdrop-blur-md shadow-2xl px-3.5 py-2.5 text-[12px] text-slate-200 flex items-center gap-3">
             <div className="min-w-0 flex-1">
               <div className="font-semibold text-emerald-200">
                 {autoUpdateStatus.state === 'ready'
@@ -3374,7 +3713,7 @@ export default function App() {
                     autoUpdateStatus.releasesUrl || 'https://github.com/ghilliepng/chudcode/releases'
                   )
                 }
-                className="shrink-0 px-2.5 py-1 rounded-lg bg-sky-400 text-slate-950 font-semibold text-[11.5px] hover:bg-sky-300 transition-colors"
+                className="shrink-0 px-2.5 py-1 rounded-lg bg-primary text-primary-foreground font-semibold text-[11.5px] hover:opacity-90 transition-opacity"
               >
                 Download
               </button>

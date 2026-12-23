@@ -204,6 +204,8 @@ export interface AutoResumeState {
 export interface Project {
   id: string;
   name: string;
+  /** Optional display-only name set in Chud Code, stored separately from `path`. */
+  displayName?: string;
   path: string;
   createdAt: number;
   collapsed?: boolean;
@@ -490,7 +492,9 @@ export type ThemePresetId =
   | 'amber-flightdeck'
   | 'sakura-dusk'
   | 'emerald-terminal'
-  | 'custom';
+  | 'custom'
+  /** Colours generated from the custom wallpaper (AppSettings.wallpaperTheme). */
+  | 'wallpaper';
 
 export type BackdropStyle = 'none' | 'aurora-mesh' | 'cyber-grid' | 'sunset-horizon' | 'image';
 
@@ -667,12 +671,13 @@ export interface RemoteControlStatus {
 
 export interface AppSettings {
   themePreset: ThemePresetId;
+  /** The user's own palette. Kept as it is while a preset or the wallpaper theme is active. */
   customTheme: CustomThemeColors;
+  /** Last palette generated from a wallpaper, and which file it came from. */
+  wallpaperTheme?: { source: string; colors: CustomThemeColors };
   backdropStyle: BackdropStyle;
   wallpaperPath?: string;
   wallpaperOpacity: number;
-  glassBlur: number;
-  glassDarkness: number;
   showWhiplashClip?: boolean;
   lastUsedProvider?: ProviderId;
   lastUsedModel?: string;
@@ -881,6 +886,7 @@ export interface InterruptedChats {
 export interface StreamEventPayload {
   type:
     | 'state-sync'
+    | 'project-updated'
     | 'session-updated'
     | 'session-created'
     | 'ledger-added'
@@ -903,6 +909,7 @@ export interface StreamEventPayload {
     | 'interrupted-chats'
     | 'dots-state';
   session?: Session;
+  project?: Project;
   /** 'interrupted-chats': what the last close cut off and has not been resumed yet. */
   interruptedChats?: InterruptedChats;
   idleCompactStatus?: IdleCompactStatus;
@@ -1202,6 +1209,8 @@ export interface CommandDeckAPI {
   getPathForFile: (file: File) => string;
   pickWallpaper: () => Promise<{ path: string; dataUrl: string } | null>;
   loadWallpaperDataUrl: (filePath?: string) => Promise<string | null>;
+  /** Seconds since the last mouse or keyboard input anywhere on the PC. */
+  getSystemIdleSeconds: () => Promise<number>;
   loadLocalImage: (filePath: string) => Promise<string | null>;
   /** Puts an image (data URL or a local image path/file URL) on the clipboard; false if it can't. */
   copyImage: (src: string) => Promise<boolean>;
@@ -1215,6 +1224,7 @@ export interface CommandDeckAPI {
     gitInit: boolean;
   }) => Promise<{ ok: boolean; project?: Project; error?: string; gitWarning?: string }>;
   removeProject: (projectId: string) => Promise<void>;
+  renameProject: (projectId: string, displayName: string) => Promise<Project | null>;
   toggleProjectCollapsed: (projectId: string, collapsed: boolean) => Promise<void>;
   reorderProjects: (orderedProjectIds: string[]) => Promise<Project[]>;
   createSession: (req: CreateSessionRequest) => Promise<Session>;

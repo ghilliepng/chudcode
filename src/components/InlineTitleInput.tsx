@@ -55,7 +55,7 @@ export const InlineTitleInput: React.FC<{
       onDragStart={(e) => e.preventDefault()}
       className={
         className ||
-        'flex-1 min-w-0 bg-black/40 border border-cyan-400/50 rounded px-1.5 py-0 text-[13px] text-white outline-none focus:border-cyan-300'
+        'flex-1 min-w-0 bg-black/40 border border-brand-400/50 rounded px-1.5 py-0 text-[13px] text-white outline-none focus:border-brand-300'
       }
     />
   );

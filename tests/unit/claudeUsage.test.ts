@@ -75,6 +75,38 @@ describe('normalizeUsage', () => {
     assert.deepEqual(ids, [['seven_day_fable', 10], ['seven_day_sonnet', 20]]);
   });
 
+  test('top-level seven_day_fable with 0% utilization and separate reset timestamp is normalized without duplicates', () => {
+    const FABLE_RESET = '2026-12-02T09:00:00Z';
+    const w = byId({
+      data: {
+        five_hour: { utilization: 1, resets_at: RESET },
+        seven_day: { utilization: 68, resets_at: RESET },
+        seven_day_fable: { utilization: 0, resets_at: FABLE_RESET },
+        seven_day_oauth_apps: { utilization: 0, resets_at: null },
+      },
+    });
+    assert.deepEqual(w.seven_day_fable, {
+      id: 'seven_day_fable',
+      label: 'Weekly · Fable',
+      usedPct: 0,
+      leftPct: 100,
+      resetsAt: FABLE_RESET,
+    });
+    assert.equal(w.seven_day_oauthapps, undefined);
+
+    // Unused Fable in limits[] with resets_at: null preserves 0% and omits resetsAt
+    const unused = byId({
+      limits: [{ kind: 'weekly_scoped', percent: 0, resets_at: null, scope: { model: { display_name: 'Fable' } } }],
+    });
+    assert.deepEqual(unused.seven_day_fable, {
+      id: 'seven_day_fable',
+      label: 'Weekly · Fable',
+      usedPct: 0,
+      leftPct: 100,
+      resetsAt: undefined,
+    });
+  });
+
   test('junk yields no windows', () => {
     for (const raw of [null, undefined, 3, 'x', [], {}, { five_hour: null }, { five_hour: {} }, { limits: 'x' }]) {
       assert.deepEqual(usage.normalizeUsage(raw), [], JSON.stringify(raw));

@@ -36,7 +36,7 @@ export const RemotePairPrompt: React.FC<Props> = ({ requests, onStatus }) => {
 
   return (
     <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60 backdrop-blur-sm">
-      <div className="w-[400px] max-w-[92vw] rounded-2xl border border-white/[0.12] bg-[#141824] shadow-2xl p-5 space-y-4">
+      <div className="w-[400px] max-w-[92vw] rounded-2xl border border-white/[0.12] bg-card shadow-2xl p-5 space-y-4">
         <div className="flex items-center gap-2.5">
           <div className="p-2 rounded-xl bg-emerald-500/15 border border-emerald-400/30">
             <ShieldCheck className="w-5 h-5 text-emerald-300" />

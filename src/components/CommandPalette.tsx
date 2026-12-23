@@ -13,6 +13,7 @@ import {
   Globe,
   MessageSquare,
   MoveHorizontal,
+  Pencil,
   Plus,
   RotateCw,
   Search,
@@ -21,6 +22,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { Project, ProviderId, Session } from '../../shared/types';
+import { getProjectDisplayName } from '../../shared/projectName';
 
 export interface PaletteItem {
   id: string;
@@ -44,6 +46,7 @@ interface Props {
   ollamaModels: string[];
   onSelectSession: (sessionId: string, split?: boolean) => void;
   onNewSessionInProject: (projectId: string | null) => void;
+  onRenameProject?: (project: Project) => void;
   onToggleSplit: () => void;
   onToggleBrowser: () => void;
   onToggleFileBrowser?: () => void;
@@ -75,6 +78,7 @@ const CommandPaletteInner: React.FC<Props> = ({
   ollamaModels,
   onSelectSession,
   onNewSessionInProject,
+  onRenameProject,
   onToggleSplit,
   onToggleBrowser,
   onToggleFileBrowser,
@@ -114,7 +118,7 @@ const CommandPaletteInner: React.FC<Props> = ({
         group: 'Actions',
         label: 'New session',
         subtitle: 'Start a fresh thread',
-        icon: <Plus className="w-4 h-4 text-sky-400" />,
+        icon: <Plus className="w-4 h-4 text-brand-400" />,
         onSelect: () => onNewSessionInProject(null),
       },
       {
@@ -123,7 +127,7 @@ const CommandPaletteInner: React.FC<Props> = ({
         label: isSplitActive ? 'Close split view' : 'Open side-by-side split view',
         subtitle: 'Work in two sessions simultaneously',
         shortcut: '/split',
-        icon: <Columns2 className="w-4 h-4 text-cyan-300" />,
+        icon: <Columns2 className="w-4 h-4 text-brand-300" />,
         onSelect: () => onToggleSplit(),
       },
       ...(onToggleFileBrowser
@@ -160,7 +164,7 @@ const CommandPaletteInner: React.FC<Props> = ({
               label: 'Toggle Floating Raiden Widget (ChatGPT Dots)',
               subtitle: 'Show or hide the draggable Raiden call widget without leaving your coding workspace',
               shortcut: 'Ctrl+Shift+D',
-              icon: <Cat className="w-4 h-4 text-violet-300" />,
+              icon: <Cat className="w-4 h-4 text-brand-300" />,
               onSelect: () => onOpenDots(),
             },
           ]
@@ -172,7 +176,7 @@ const CommandPaletteInner: React.FC<Props> = ({
               group: 'Actions' as const,
               label: 'Open Raiden in Browser App Window',
               subtitle: 'Launch or focus chatgpt.com/dots in a Chrome/Edge app window',
-              icon: <ExternalLink className="w-4 h-4 text-violet-300" />,
+              icon: <ExternalLink className="w-4 h-4 text-brand-300" />,
               onSelect: () => onOpenDotsExternal(),
             },
           ]
@@ -183,7 +187,7 @@ const CommandPaletteInner: React.FC<Props> = ({
         label: isBrowserOpen ? 'Close in-app browser' : 'Open in-app browser',
         subtitle: 'Browse docs or let models research the web visibly',
         shortcut: 'Ctrl+B',
-        icon: <Globe className="w-4 h-4 text-sky-300" />,
+        icon: <Globe className="w-4 h-4 text-brand-300" />,
         onSelect: () => onToggleBrowser(),
       },
       ...(onOpenImageCompare
@@ -243,7 +247,7 @@ const CommandPaletteInner: React.FC<Props> = ({
           label: 'Hand off active session to another CLI',
           subtitle: `Package git state + context from "${activeSession.title}"`,
           shortcut: '/handoff',
-          icon: <ArrowRightLeft className="w-4 h-4 text-violet-300" />,
+          icon: <ArrowRightLeft className="w-4 h-4 text-brand-300" />,
           onSelect: () => onOpenHandoff(),
         },
         {
@@ -252,7 +256,7 @@ const CommandPaletteInner: React.FC<Props> = ({
           label: 'Compact active session context',
           subtitle: 'Summarize conversation history to free context window',
           shortcut: '/compact',
-          icon: <Sparkles className="w-4 h-4 text-sky-300" />,
+          icon: <Sparkles className="w-4 h-4 text-brand-300" />,
           onSelect: () => onCompactSession(),
         },
         {
@@ -276,7 +280,7 @@ const CommandPaletteInner: React.FC<Props> = ({
         id: `sess:${s.id}`,
         group: 'Sessions',
         label: s.title,
-        subtitle: `${proj?.name || 'General'} · ${s.provider === 'antigravity' ? 'Gemini' : s.provider === 'codex' ? 'GPT' : s.provider === 'ollama' ? 'Qwen' : s.provider}`,
+        subtitle: `${proj ? getProjectDisplayName(proj) : 'General'} · ${s.provider === 'antigravity' ? 'Gemini' : s.provider === 'codex' ? 'GPT' : s.provider === 'ollama' ? 'Qwen' : s.provider}`,
         shortcut: 'Shift+Enter split',
         icon: <MessageSquare className="w-4 h-4 text-slate-400" />,
         onSelect: ({ split }) => onSelectSession(s.id, split),
@@ -284,14 +288,25 @@ const CommandPaletteInner: React.FC<Props> = ({
     }
 
     for (const p of projects) {
+      const label = getProjectDisplayName(p);
       out.push({
         id: `proj:${p.id}`,
         group: 'Projects',
-        label: `New session in ${p.name}`,
-        subtitle: p.name,
+        label: `New session in ${label}`,
+        subtitle: label,
         icon: <Folder className="w-4 h-4 text-amber-300/80" />,
         onSelect: () => onNewSessionInProject(p.id),
       });
+      if (onRenameProject) {
+        out.push({
+          id: `proj-rename:${p.id}`,
+          group: 'Projects',
+          label: `Rename project: ${label}`,
+          subtitle: 'Change display name in Chud Code and Discord Rich Presence',
+          icon: <Pencil className="w-4 h-4 text-slate-400" />,
+          onSelect: () => onRenameProject(p),
+        });
+      }
     }
 
     const modelChoices: { provider: ProviderId; model: string; label: string }[] = [
@@ -312,7 +327,7 @@ const CommandPaletteInner: React.FC<Props> = ({
         id: `model:${mc.provider}:${mc.model}`,
         group: 'Models',
         label: mc.label,
-        icon: <Sparkles className="w-4 h-4 text-cyan-400/80" />,
+        icon: <Sparkles className="w-4 h-4 text-brand-400/80" />,
         onSelect: () => onSwitchModel(mc.provider, mc.model),
       });
     }
@@ -329,7 +344,7 @@ const CommandPaletteInner: React.FC<Props> = ({
           group: 'Projects',
           label: `Preview ${f.split('/').pop() || f}`,
           subtitle: f,
-          icon: <FileText className="w-4 h-4 text-sky-300/80" />,
+          icon: <FileText className="w-4 h-4 text-brand-300/80" />,
           onSelect: () => onPreviewFile(f),
         });
       }

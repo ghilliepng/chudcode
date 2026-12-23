@@ -28,6 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import type { GitInfo, Project, ProjectDirEntry } from '../../shared/types';
+import { getProjectDisplayName } from '../../shared/projectName';
 
 interface Props {
   project: Project | null;
@@ -153,6 +154,7 @@ export const FileBrowserPane: React.FC<Props> = ({
 }) => {
   const [widthPx, setWidthPx] = useState<number>(getInitialWidth);
   const [resizing, setResizing] = useState(false);
+  const panelRef = useRef<HTMLElement | null>(null);
   const dragStartRef = useRef<{ startX: number; startW: number } | null>(null);
 
   const [entriesByDir, setEntriesByDir] = useState<Record<string, ProjectDirEntry[]>>({});
@@ -393,7 +395,7 @@ export const FileBrowserPane: React.FC<Props> = ({
       <button
         type="button"
         onClick={() => onMentionFile(entry.relPath)}
-        className="p-1 rounded hover:bg-white/[0.14] text-slate-400 hover:text-sky-300 transition-colors"
+        className="p-1 rounded hover:bg-white/[0.14] text-slate-400 hover:text-brand-300 transition-colors"
         title={`Mention @${entry.relPath} in chat`}
       >
         <AtSign className="w-3 h-3" />
@@ -533,35 +535,46 @@ export const FileBrowserPane: React.FC<Props> = ({
 
   return (
     <aside
+      ref={panelRef}
+      data-testid="file-browser-panel"
       style={{
         width: `${widthPx}px`,
-        backgroundColor: 'color-mix(in srgb, var(--sidebar-bg) 92%, #000)',
+        maxWidth: 'calc(100% - 16px)',
       }}
-      className="relative h-full shrink-0 flex flex-col border-l border-white/[0.08] overflow-hidden select-none"
+      className="relative mt-3 mb-4 mr-4 min-h-0 min-w-[180px] shrink flex flex-col select-none"
     >
-      {/* Left-Edge Drag Resize Handle */}
+      {/* Shared floating card surface */}
+      <div
+        aria-hidden
+        className="floating-theme-card absolute inset-0 rounded-[16px] border pointer-events-none"
+      />
+
+      {/* Left-Edge Drag Resize Handle (stops short of the 16px rounded corners) */}
       <div
         onPointerDown={(e) => {
           e.preventDefault();
-          dragStartRef.current = { startX: e.clientX, startW: widthPx };
+          const renderedW = panelRef.current?.getBoundingClientRect().width || widthPx;
+          dragStartRef.current = { startX: e.clientX, startW: renderedW };
           setResizing(true);
         }}
         onDoubleClick={() => setWidthPx(DEFAULT_WIDTH)}
         title="Drag edge to resize (double-click to reset width)"
-        className={`absolute left-0 inset-y-0 w-[6px] -ml-[2px] z-30 cursor-col-resize transition-colors ${
-          resizing ? 'bg-sky-400/70' : 'hover:bg-sky-400/45 bg-transparent'
+        className={`absolute left-0 inset-y-4 w-[6px] -ml-[3px] z-30 cursor-col-resize transition-colors ${
+          resizing ? 'bg-brand-400/70' : 'hover:bg-brand-400/45 bg-transparent'
         }`}
       />
 
+      {/* Clipped inner shell inset 1px inside the card border */}
+      <div className="relative z-10 m-[1px] flex min-h-0 flex-1 flex-col overflow-hidden rounded-[15px]">
       {/* Header */}
-      <div className="px-2.5 py-2 border-b border-white/[0.08] bg-black/25 flex items-center justify-between gap-1.5 shrink-0">
+      <div className="floating-theme-chrome px-3 py-2 border-b flex items-center justify-between gap-1.5 shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
           <FolderOpen className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
           <span
             className="text-[12.5px] font-semibold text-slate-100 truncate"
             title={project ? project.path : 'Project Files'}
           >
-            {project ? project.name : 'Files'}
+            {project ? getProjectDisplayName(project) : 'Files'}
           </span>
         </div>
 
@@ -573,7 +586,7 @@ export const FileBrowserPane: React.FC<Props> = ({
             className="p-1 rounded hover:bg-white/[0.1] text-slate-400 hover:text-white transition-colors disabled:opacity-35"
             title="Refresh files"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-sky-300' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-brand-300' : ''}`} />
           </button>
           <button
             type="button"
@@ -581,7 +594,7 @@ export const FileBrowserPane: React.FC<Props> = ({
             onClick={() => setIncludeIgnored((v) => !v)}
             className={`p-1 rounded hover:bg-white/[0.1] transition-colors disabled:opacity-35 ${
               includeIgnored
-                ? 'text-sky-300 bg-white/[0.08]'
+                ? 'text-brand-300 bg-white/[0.08]'
                 : 'text-slate-400 hover:text-white'
             }`}
             title={
@@ -617,7 +630,7 @@ export const FileBrowserPane: React.FC<Props> = ({
         <div className="px-2 py-2 border-b border-white/[0.06] shrink-0">
           <div className="relative flex items-center">
             {searching ? (
-              <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin absolute left-2.5 pointer-events-none" />
+              <Loader2 className="w-3.5 h-3.5 text-brand-400 animate-spin absolute left-2.5 pointer-events-none" />
             ) : (
               <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 pointer-events-none" />
             )}
@@ -769,7 +782,7 @@ export const FileBrowserPane: React.FC<Props> = ({
 
       {/* Subtle Footer */}
       {project && (
-        <div className="px-2.5 py-1.5 border-t border-white/[0.07] bg-black/25 flex items-center justify-between gap-2 text-[11px] text-slate-500 shrink-0">
+        <div className="floating-theme-chrome px-3 py-2 border-t flex items-center justify-between gap-2 text-[11px] text-slate-500 shrink-0">
           <span className="font-mono truncate" title={project.path}>
             {project.path}
           </span>
@@ -784,6 +797,7 @@ export const FileBrowserPane: React.FC<Props> = ({
           )}
         </div>
       )}
+      </div>
     </aside>
   );
 };

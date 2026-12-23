@@ -483,7 +483,7 @@ export const Model3DViewer: React.FC<Props> = ({
             onClick={() => setAutoRotate((v) => !v)}
             className={`flex items-center gap-1 px-2 py-0.5 rounded transition-colors ${
               autoRotate
-                ? 'bg-sky-500/25 text-sky-200 border border-sky-400/35'
+                ? 'bg-brand-500/25 text-brand-200 border border-brand-400/35'
                 : 'bg-white/[0.06] text-slate-300 hover:bg-white/[0.14]'
             }`}
             title="Toggle turntable spin"

@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type { DotsCallAction, DotsState } from '../../shared/types';
+import { deriveDotsCompactPresentation } from '../../shared/dotsUi';
 
 interface Props {
   dotsState: DotsState;
@@ -119,14 +120,15 @@ function loadInitialPos(width: number, height: number): Pos {
   }
   const savedSidebarW = (() => {
     try {
-      const w = Number(localStorage.getItem('chudcode.sidebarWidthPx'));
+      const w = Number(localStorage.getItem('chudcode.sidebarWidthPx.v2'));
       if (Number.isFinite(w) && w >= 240 && w <= 460) return w;
     } catch {
       // ignore
     }
-    return 312;
+    return 292;
   })();
-  return clampPos({ x: savedSidebarW + 20, y: TITLEBAR_TOP_MIN + 10 }, width, height);
+  // 16px sidebar inset + 20px gap
+  return clampPos({ x: savedSidebarW + 36, y: TITLEBAR_TOP_MIN + 10 }, width, height);
 }
 
 /** Animated transparent Raiden cat using row 0 (7 idle frames, 192×208 cells) of the supplied sprite sheet. */
@@ -249,19 +251,24 @@ export const DotsFloatingWidget: React.FC<Props> = ({
     }
   }, [resizing, expandedSize]);
 
-  // Keep the isolated WebContentsView synced without tearing down sessions or calls
+  // Keep the isolated WebContentsView hidden (while keeping Raiden + active calls alive) when compact,
+  // occluded, or embedFailed — without re-firing on every compact drag coordinate update.
   useEffect(() => {
+    if (!expanded || occluded || dotsState.embedFailed) {
+      void window.commandDeck
+        .dotsSetLayout(false, undefined, { widgetActive: true })
+        .then(onStateChange)
+        .catch(() => {});
+    }
+  }, [expanded, occluded, dotsState.embedFailed, onStateChange]);
+
+  // Sync native WebContentsView bounds only while the expanded window is actively shown.
+  useEffect(() => {
+    if (!expanded || occluded || dotsState.embedFailed) return;
     let rafId: number | null = null;
 
     const pushLayout = () => {
       rafId = null;
-      if (!expanded || occluded || dotsState.embedFailed) {
-        void window.commandDeck
-          .dotsSetLayout(false, undefined, { widgetActive: true })
-          .then(onStateChange)
-          .catch(() => {});
-        return;
-      }
       const el = hostRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
@@ -335,20 +342,16 @@ export const DotsFloatingWidget: React.FC<Props> = ({
       try {
         const res = await window.commandDeck.dotsCallAction(action);
         if (res.state) onStateChange(res.state);
-        if (!res.ok && res.fallbackToOfficial) {
-          flashNotice(res.message);
-          onSetExpanded(true);
-        } else if (!res.ok) {
+        if (!res.ok) {
           flashNotice(res.message);
         }
       } catch {
-        flashNotice('Could not reach the official Dots view — opening it directly.');
-        onSetExpanded(true);
+        flashNotice('Could not reach the official Dots view. Click Expand to inspect.');
       } finally {
         setPendingAction(null);
       }
     },
-    [pendingAction, onStateChange, onSetExpanded, flashNotice]
+    [pendingAction, onStateChange, flashNotice]
   );
 
   const handleOpenExternalApp = useCallback(async () => {
@@ -436,8 +439,6 @@ export const DotsFloatingWidget: React.FC<Props> = ({
   };
 
   const dotName = dotsState.dotName || 'Raiden';
-  const isIdleReady = dotsState.onDotsPage && dotsState.callStatus === 'idle' && dotsState.controls.canStart;
-  const needsOfficialUi = !dotsState.onDotsPage || (dotsState.callStatus === 'unknown' && !dotsState.loading);
 
   const verifiedTimerDisplay =
     isCallActive && dotsState.callStartedAt !== undefined
@@ -446,19 +447,8 @@ export const DotsFloatingWidget: React.FC<Props> = ({
         ? dotsState.timerText
         : '';
 
-  const subtitleText = dotsState.embedFailed
-    ? 'Unavailable'
-    : isCallActive
-      ? verifiedTimerDisplay || '00:00'
-      : pendingAction === 'start'
-        ? 'Connecting…'
-        : dotsState.loading
-          ? 'Connecting…'
-          : isIdleReady
-            ? 'Ready'
-            : !dotsState.onDotsPage
-              ? 'Sign in'
-              : 'Open view';
+  const compact = deriveDotsCompactPresentation(dotsState, pendingAction, verifiedTimerDisplay);
+  const subtitleText = compact.subtitle;
 
   if (!expanded) {
     // Compact floating call card matching the active theme surface of the floating status card
@@ -586,7 +576,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
                 )}
               </button>
             </div>
-          ) : isIdleReady ? (
+          ) : compact.mode === 'ready' ? (
             <button
               type="button"
               disabled={pendingAction !== null}
@@ -606,6 +596,16 @@ export const DotsFloatingWidget: React.FC<Props> = ({
                 </>
               )}
             </button>
+          ) : compact.mode === 'connecting' ? (
+            <button
+              type="button"
+              disabled
+              className="floating-theme-pill-btn w-full h-[42px] rounded-full flex items-center justify-center gap-2 text-[13px] font-medium opacity-80 cursor-default"
+              title="Connecting to Raiden…"
+            >
+              <Loader2 className="w-4 h-4 animate-spin text-slate-400" />
+              <span>Connecting…</span>
+            </button>
           ) : (
             <button
               type="button"
@@ -613,14 +613,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
               className="floating-theme-pill-btn w-full h-[42px] rounded-full flex items-center justify-center gap-2 text-[13px] font-medium transition-colors"
               title="Open the official ChatGPT Dots interface for sign-in, permissions, or controls"
             >
-              {needsOfficialUi ? (
-                <span>{!dotsState.onDotsPage ? 'Sign in to Raiden' : 'Open Official View'}</span>
-              ) : (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin text-slate-400" />
-                  <span>Connecting…</span>
-                </>
-              )}
+              <span>{compact.mode === 'sign-in' ? 'Sign in to Raiden' : 'Open Official View'}</span>
             </button>
           )}
         </div>

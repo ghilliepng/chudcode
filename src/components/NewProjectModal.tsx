@@ -152,7 +152,7 @@ export const NewProjectModal: React.FC<Props> = ({ onClose, onCreated }) => {
               disabled={!canCreate}
               style={{ backgroundColor: canCreate ? 'var(--accent)' : undefined }}
               className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-[12.5px] font-semibold transition-opacity ${
-                canCreate ? 'text-slate-950 hover:opacity-90' : 'bg-white/10 text-slate-500 cursor-not-allowed'
+                canCreate ? 'text-primary-foreground hover:opacity-90' : 'bg-white/10 text-slate-500 cursor-not-allowed'
               }`}
             >
               {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}

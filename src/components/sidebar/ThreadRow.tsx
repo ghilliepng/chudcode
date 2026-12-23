@@ -3,11 +3,8 @@ import {
   AlarmClock,
   AlarmClockOff,
   AlertCircle,
-  Bot,
   Check,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   CircleDashed,
   Clock,
   GitBranch,
@@ -35,6 +32,7 @@ import {
 import { formatResumeTime, isResumeScheduled } from '../../../shared/autoResume';
 import { ProviderIcon } from '../ProviderIcon';
 import { InlineTitleInput } from '../InlineTitleInput';
+import { SubagentCountBadge } from '../SubagentCountBadge';
 import { ProjectAvatar } from './ProjectAvatar';
 import { SnoozeMenuButton } from './SnoozeMenu';
 
@@ -44,7 +42,7 @@ export type ThreadDropVerb = 'pin' | 'unpin' | 'settle' | 'unsettle' | 'wake';
 const TONE_TEXT_CLASS: Record<ThreadTopStatus['tone'], string> = {
   amber: 'text-amber-300',
   indigo: 'text-indigo-300',
-  sky: 'text-sky-300',
+  sky: 'text-brand-300',
   rose: 'text-rose-300',
   emerald: 'text-emerald-300',
 };
@@ -102,6 +100,8 @@ export interface ThreadRowProps {
   descendantAttn?: 'confirm' | 'needs_input' | 'finished' | null;
   kidsCount: number;
   runningKidsCount: number;
+  /** Subagents running under this thread, same number as the Subagents panel. */
+  runningSubagentCount: number;
   runningDescendantStartedAt?: number | null;
   isRenaming: boolean;
   canRename: boolean;
@@ -152,6 +152,7 @@ export const ThreadRow: React.FC<ThreadRowProps> = React.memo(function ThreadRow
   descendantAttn,
   kidsCount,
   runningKidsCount,
+  runningSubagentCount,
   runningDescendantStartedAt,
   isRenaming,
   canRename,
@@ -216,7 +217,7 @@ export const ThreadRow: React.FC<ThreadRowProps> = React.memo(function ThreadRow
               : session.status === 'error'
                 ? 'text-rose-300'
                 : isWoke
-                  ? 'text-sky-300 font-medium'
+                  ? 'text-brand-300 font-medium'
                   : null;
 
   const slimStatusTitleClass = needsApprovalHighlight
@@ -258,7 +259,7 @@ export const ThreadRow: React.FC<ThreadRowProps> = React.memo(function ThreadRow
   const dragDestinationBadge = destinationVerb ? (() => {
     const { label, Icon } = DROP_VERB_META[destinationVerb];
     return (
-      <span className="pointer-events-none ml-auto inline-flex h-5 shrink-0 items-center gap-1 rounded border border-sky-400/45 bg-sky-500/15 px-1.5 text-[10.5px] font-medium text-sky-300">
+      <span className="pointer-events-none ml-auto inline-flex h-5 shrink-0 items-center gap-1 rounded border border-brand-400/45 bg-brand-500/15 px-1.5 text-[10.5px] font-medium text-brand-300">
         <Icon className="w-3 h-3" />
         {label}
       </span>
@@ -268,7 +269,7 @@ export const ThreadRow: React.FC<ThreadRowProps> = React.memo(function ThreadRow
   const isPinned = session.pinnedAt != null && section === 'pinned';
   const showAutoResume = isResumeScheduled(session.autoResume);
   const worktreeBranch = session.worktree?.branch;
-  const hasMetaLine = Boolean(worktreeBranch || kidsCount > 0 || showAutoResume);
+  const hasMetaLine = Boolean(worktreeBranch || showAutoResume);
 
   const handleRowClick = (e: React.MouseEvent) => {
     if (isRenaming) return;
@@ -291,9 +292,9 @@ export const ThreadRow: React.FC<ThreadRowProps> = React.memo(function ThreadRow
 
   const dropBorderClass =
     dropIndicator === 'before'
-      ? 'border-t-2 border-sky-400'
+      ? 'border-t-2 border-brand-400'
       : dropIndicator === 'after'
-        ? 'border-b-2 border-sky-400'
+        ? 'border-b-2 border-brand-400'
         : '';
 
   // ---------------------- SLIM VARIANT (Snoozed / Settled) ----------------------
@@ -335,9 +336,9 @@ export const ThreadRow: React.FC<ThreadRowProps> = React.memo(function ThreadRow
             backgroundColor: isActive
               ? 'rgba(255,255,255,0.10)'
               : sweepAction !== null
-                ? 'rgba(56,189,248,0.14)'
+                ? 'rgb(var(--brand-400) / 0.14)'
                 : isSplit
-                  ? 'rgba(56,189,248,0.09)'
+                  ? 'rgb(var(--brand-400) / 0.09)'
                   : undefined,
           }}
           className={`group/row relative flex h-9 w-full cursor-pointer items-center gap-2 rounded-md px-2.5 text-left outline-none select-none transition-colors ${
@@ -372,13 +373,15 @@ export const ThreadRow: React.FC<ThreadRowProps> = React.memo(function ThreadRow
             </span>
           )}
 
+          {!isRenaming && <SubagentCountBadge count={runningSubagentCount} />}
+
           {destinationVerb ? (
             dragDestinationBadge
           ) : (
             <span className="relative ml-auto flex h-6 min-w-7 shrink-0 items-center justify-end">
               <span className="inline-flex items-center justify-end text-[11.5px] tabular-nums text-slate-500 transition-opacity group-hover/row:opacity-0">
                 {section === 'snoozed' && snoozeCountdown !== null ? (
-                  <span className="inline-flex items-center gap-1 text-sky-300/90">
+                  <span className="inline-flex items-center gap-1 text-brand-300/90">
                     <AlarmClock className="w-3 h-3" />
                     {snoozeCountdown}
                   </span>
@@ -467,11 +470,11 @@ export const ThreadRow: React.FC<ThreadRowProps> = React.memo(function ThreadRow
           backgroundColor: isActive
             ? 'rgba(255,255,255,0.10)'
             : sweepAction !== null
-              ? 'rgba(56,189,248,0.14)'
+              ? 'rgb(var(--brand-400) / 0.14)'
               : needsApprovalHighlight
                 ? 'rgba(245,158,11,0.10)'
                 : isSplit
-                  ? 'rgba(56,189,248,0.09)'
+                  ? 'rgb(var(--brand-400) / 0.09)'
                   : undefined,
         }}
         className={`group/row relative w-full cursor-pointer rounded-md px-2.5 py-2 text-left outline-none select-none transition-all ${
@@ -605,6 +608,7 @@ export const ThreadRow: React.FC<ThreadRowProps> = React.memo(function ThreadRow
               </span>
             </span>
           )}
+          {!hasMetaLine && !isRenaming && <SubagentCountBadge count={runningSubagentCount} />}
           {!hasMetaLine && !isRenaming && (
             <span className="shrink-0 opacity-65">
               <ProviderIcon provider={session.provider} className="w-3.5 h-3.5" />
@@ -634,30 +638,7 @@ export const ThreadRow: React.FC<ThreadRowProps> = React.memo(function ThreadRow
               </span>
             )}
             <span className="flex-1" />
-            {kidsCount > 0 && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onToggleCollapse(session.id, !session.collapsed);
-                }}
-                onDoubleClick={(e) => e.stopPropagation()}
-                className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 hover:bg-white/10 text-slate-400 hover:text-white transition-colors"
-                title={
-                  session.collapsed
-                    ? `Expand ${kidsCount} sub-session${kidsCount === 1 ? '' : 's'}`
-                    : 'Collapse sub-sessions'
-                }
-              >
-                <Bot className={`w-3 h-3 ${runningKidsCount > 0 ? 'text-sky-300' : ''}`} />
-                <span className="tabular-nums">{kidsCount}</span>
-                {session.collapsed ? (
-                  <ChevronRight className="w-3 h-3" />
-                ) : (
-                  <ChevronDown className="w-3 h-3" />
-                )}
-              </button>
-            )}
+            <SubagentCountBadge count={runningSubagentCount} />
             <span className="shrink-0 opacity-65">
               <ProviderIcon provider={session.provider} className="w-3.5 h-3.5" />
             </span>
