@@ -35,6 +35,8 @@ import { ModelCatalogService } from './modelCatalog';
 import { codexLimitsForAutoResume } from '../shared/codex';
 import { BrowserBridgeService } from './browserBridge';
 import { DotsService } from './dotsService';
+import { DotAvatarStore } from './dotAvatar';
+import { DOT_AVATAR_EXTENSIONS } from '../shared/dotAvatar';
 import { DiscordRpcService } from './discordRpc';
 import { RemoteControlService } from './remoteServer';
 import { SessionMgmtService } from './sessionMgmt';
@@ -346,6 +348,7 @@ initCrashLogger(() => ({
 const analytics = new UsageAnalyticsService(store, broadcast);
 const contextInspector = new ContextInspectorService(store, broadcast);
 const browserBridge = new BrowserBridgeService(store.getDataDir(), broadcast);
+const dotAvatar = new DotAvatarStore(store.getDataDir());
 const dotsService = new DotsService({
   getMainWindow: () => mainWindow,
   onStateChange: (dotsState) => broadcast({ type: 'dots-state', dotsState }),
@@ -2351,6 +2354,18 @@ function registerIpcHandlers(): void {
   handle('dots:forward', () => dotsService.goForward());
   handle('dots:call-action', (_e, action: unknown) => dotsService.dispatchCallAction(action));
   handle('dots:open-external-app', () => dotsService.openExternalAppWindow());
+  handle('dots:avatar-pick', async () => {
+    if (!mainWindow) return { status: 'cancelled' };
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Choose Dot Avatar',
+      properties: ['openFile'],
+      filters: [{ name: 'Images', extensions: DOT_AVATAR_EXTENSIONS }],
+    });
+    return res.canceled || !res.filePaths[0] ? { status: 'cancelled' } : dotAvatar.pick(res.filePaths[0]);
+  });
+  handle('dots:avatar-commit', () => dotAvatar.commit());
+  handle('dots:avatar-load', () => dotAvatar.load());
+  handle('dots:avatar-reset', () => dotAvatar.reset());
   handle('app:relaunch', () => {
     logEvent('app:relaunch', 'requested from the app (Relaunch button / Ctrl+Shift+R / command palette)');
     void remoteServer?.stop();

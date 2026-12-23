@@ -1,3 +1,4 @@
+import type { DotAvatarImage, DotAvatarPickResult } from './dotAvatar';
 import type { VoiceDictationSettings, VoiceModelKey } from './voice';
 import type { CodexSkillInfo, CodexStatus } from './codex';
 import type { ModelCatalog } from './modelCatalog';
@@ -1412,5 +1413,10 @@ export interface CommandDeckAPI {
   dotsGoForward: () => Promise<void>;
   dotsCallAction: (action: DotsCallAction) => Promise<DotsBridgeActionResult>;
   dotsOpenExternalApp: () => Promise<DotsFallbackResult>;
+  /** Asks for an image file and validates it; nothing is stored until dotsAvatarCommit. */
+  dotsAvatarPick: () => Promise<DotAvatarPickResult>;
+  dotsAvatarCommit: () => Promise<boolean>;
+  dotsAvatarLoad: () => Promise<DotAvatarImage | null>;
+  dotsAvatarReset: () => Promise<void>;
   onStreamEvent: (cb: (event: StreamEventPayload) => void) => () => void;
 }

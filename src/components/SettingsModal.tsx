@@ -36,6 +36,7 @@ import {
 } from '../../shared/pricing';
 import type { WallpaperThemeStatus } from '../utils/useWallpaperTheme';
 import { VoiceDictationCard } from './VoiceDictationCard';
+import { DotAvatarCard } from './DotAvatarCard';
 
 interface Props {
   initialTab: 'themes' | 'clis' | 'discord' | 'remote';
@@ -616,6 +617,8 @@ export const SettingsModal: React.FC<Props> = ({
                 </div>
 
               </section>
+
+              <DotAvatarCard />
             </>
           )}
 

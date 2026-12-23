@@ -18,7 +18,15 @@ import { DotsService } from '../../electron/dotsService';
 import { RAIDEN_BRIDGE_FILE } from '../../electron/raidenBridge';
 import { LocalStore } from '../../electron/store';
 import { DotAvatar, DotIcon } from '../../src/components/DotIcon';
-import { DOT_CAT_AVATAR_KEY, readDotCatAvatar, setDotCatAvatar } from '../../src/utils/dotAvatarPref';
+import { DotAvatarCard } from '../../src/components/DotAvatarCard';
+import {
+  DOT_AVATAR_KEY,
+  chooseCustomDotAvatar,
+  pickCatDotAvatar,
+  readDotAvatar,
+  resetDotAvatar,
+} from '../../src/utils/dotAvatarPref';
+import type { DotAvatarPickResult } from '../../shared/dotAvatar';
 import { DotsFloatingWidget } from '../../src/components/DotsFloatingWidget';
 import { tempDir } from '../helpers/tmp';
 
@@ -127,26 +135,48 @@ describe('Dot labels', () => {
     assert.match(widget(signedOut), /Sign in to ChatGPT Dots/);
   });
 
-  /** Runs with a throwaway localStorage, as the renderer has. */
-  const withStorage = (seed: Record<string, string>, run: () => void) => {
-    const data = new Map(Object.entries(seed));
-    const g = globalThis as { localStorage?: unknown };
-    const before = Object.getOwnPropertyDescriptor(g, 'localStorage');
-    Object.defineProperty(g, 'localStorage', {
-      configurable: true,
-      value: {
+  /** Runs with a throwaway localStorage, the avatar IPC and an image decoder, as the renderer has. */
+  const inRenderer = async (
+    opts: { saved?: string; pick?: DotAvatarPickResult; decodes?: boolean; commits?: boolean },
+    run: (calls: string[]) => void | Promise<void>
+  ) => {
+    const data = new Map<string, string>(opts.saved ? [[DOT_AVATAR_KEY, opts.saved]] : []);
+    const calls: string[] = [];
+    const fakes: Record<string, unknown> = {
+      localStorage: {
         getItem: (k: string) => data.get(k) ?? null,
         setItem: (k: string, v: string) => void data.set(k, v),
         removeItem: (k: string) => void data.delete(k),
       },
-    });
+      window: {
+        commandDeck: {
+          dotsAvatarPick: async () => (calls.push('pick'), opts.pick ?? { status: 'cancelled' }),
+          dotsAvatarCommit: async () => (calls.push('commit'), opts.commits !== false),
+          dotsAvatarReset: async () => void calls.push('reset'),
+          dotsAvatarLoad: async () => null,
+        },
+      },
+      Image: class {
+        src = '';
+        async decode() {
+          if (opts.decodes === false) throw new Error('EncodingError');
+        }
+      },
+    };
+    const before = Object.keys(fakes).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const);
+    for (const [k, value] of Object.entries(fakes)) Object.defineProperty(globalThis, k, { configurable: true, value });
     try {
-      run();
+      await run(calls);
     } finally {
-      if (before) Object.defineProperty(g, 'localStorage', before);
-      else delete g.localStorage;
+      for (const [k, d] of before) {
+        if (d) Object.defineProperty(globalThis, k, d);
+        else delete (globalThis as Record<string, unknown>)[k];
+      }
     }
   };
+  const SRC = 'data:image/png;base64,QUJD';
+  const picked: DotAvatarPickResult = { status: 'picked', image: { dataUrl: SRC, sheet: false } };
+  const bothStates = (dotName: string) => [false, true].map((expanded) => widget({ dotName }, { expanded }));
 
   test('the widget shows the user\'s own Dot name in both states', () => {
     assert.match(widget({ dotName: 'Nova' }), /title="Call Nova"/);
@@ -155,33 +185,70 @@ describe('Dot labels', () => {
     assert.match(renderToStaticMarkup(h(DotAvatar, { dotName: 'Nova' })), /aria-label="Nova"/);
   });
 
-  test('compact card and expanded header are neutral by default for every name, Raiden included', () => {
-    withStorage({}, () => {
-      assert.equal(readDotCatAvatar(), false);
+  test('compact card and expanded header are neutral by default for every name, Raiden included', () =>
+    inRenderer({}, () => {
+      assert.equal(readDotAvatar().choice, 'neutral');
       for (const dotName of ['', 'Nova', 'Raiden']) {
-        for (const expanded of [false, true]) {
-          const html = widget({ dotName }, { expanded });
-          assert.doesNotMatch(html, /raiden-spritesheet/, `${dotName || 'no profile'} expanded=${expanded}`);
+        for (const html of bothStates(dotName)) {
+          assert.doesNotMatch(html, /raiden-spritesheet|<img/);
           assert.match(html, /lucide-circle-dot/);
         }
       }
       assert.match(renderToStaticMarkup(h(DotIcon)), /lucide-circle-dot/);
-    });
-  });
+    }));
 
-  test('the cat is a local opt-in that applies to both states and turns off again', () => {
-    withStorage({}, () => {
-      setDotCatAvatar(true);
+  test('the cat is a local opt-in that applies to both states and resets', () =>
+    inRenderer({}, () => {
+      pickCatDotAvatar();
       for (const dotName of ['', 'Nova', 'Raiden']) {
-        for (const expanded of [false, true]) {
-          assert.match(widget({ dotName }, { expanded }), /raiden-spritesheet\.png/);
-        }
+        for (const html of bothStates(dotName)) assert.match(html, /raiden-spritesheet\.png/);
       }
       assert.match(renderToStaticMarkup(h(DotIcon)), /lucide-cat/);
-      setDotCatAvatar(false);
-      assert.doesNotMatch(widget({ dotName: 'Raiden' }), /raiden-spritesheet/);
-    });
-    withStorage({ [DOT_CAT_AVATAR_KEY]: 'true' }, () => assert.equal(readDotCatAvatar(), false));
+      resetDotAvatar();
+      for (const html of bothStates('Raiden')) assert.doesNotMatch(html, /raiden-spritesheet/);
+    }));
+
+  test('a custom image shows in both states and in the Settings preview until reset', () =>
+    inRenderer({ pick: picked }, async (calls) => {
+      assert.equal(await chooseCustomDotAvatar(), null);
+      assert.deepEqual(calls, ['pick', 'commit']);
+      for (const html of bothStates('Nova')) assert.ok(html.includes(`<img src="${SRC}" alt="Nova"`));
+      const card = renderToStaticMarkup(h(DotAvatarCard));
+      assert.ok(card.includes(SRC));
+      assert.match(card, /Reset to Default/);
+      resetDotAvatar();
+      assert.equal(calls.at(-1), 'reset');
+      for (const html of bothStates('Nova')) assert.doesNotMatch(html, /<img/);
+      assert.doesNotMatch(renderToStaticMarkup(h(DotAvatarCard)), /Reset to Default/);
+    }));
+
+  test('a cancelled, refused, undecodable or unsaved image leaves the avatar as it was', async () => {
+    const cases: [Parameters<typeof inRenderer>[0], RegExp | null, string[]][] = [
+      [{}, null, ['pick']],
+      [{ pick: { status: 'invalid', error: 'Too big.' } }, /Too big/, ['pick']],
+      [{ pick: picked, decodes: false }, /damaged/, ['pick']],
+      [{ pick: picked, commits: false }, /couldn't be saved/, ['pick', 'commit']],
+    ];
+    for (const [opts, message, expected] of cases) {
+      await inRenderer(opts, async (calls) => {
+        const error = await chooseCustomDotAvatar();
+        if (message) assert.match(error ?? '', message);
+        else assert.equal(error, null);
+        assert.deepEqual(calls, expected);
+        assert.equal(readDotAvatar().choice, 'neutral');
+      });
+    }
+  });
+
+  test('a saved custom choice without its file, or an unknown value, is neutral', async () => {
+    for (const saved of ['custom', 'raiden', '1']) {
+      await inRenderer({ saved }, () => {
+        for (const html of bothStates('Raiden')) {
+          assert.match(html, /lucide-circle-dot/);
+          assert.doesNotMatch(html, /raiden-spritesheet|<img/);
+        }
+      });
+    }
   });
 
   test('command palette and sidebar shortcut follow the name', () => {
