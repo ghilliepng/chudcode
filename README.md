@@ -1,6 +1,15 @@
 # ChudCode
 
-Windows desktop control center for **Claude Code**, **Antigravity CLI (Gemini 4 Neon)**, and **Gemini CLI** — with nested subagent sub-sessions in the sidebar, live token/USD budgets, custom themes & wallpapers, and 1-click Git context handoffs.
+Windows desktop control center for **Claude Code**, **Codex (GPT)**, **Antigravity CLI (Gemini 4 Neon)**, and **Gemini CLI** — with nested subagent sub-sessions in the sidebar, live token/USD budgets, custom themes & wallpapers, and 1-click Git context handoffs.
+
+## What's New in 2.0
+- **New workspace layout:** one integrated header, a floating status card, and a wider chat column.
+- **Wallpaper themes:** colours can be generated from your wallpaper, and wallpapers can be videos.
+- **Lineage panel:** see a chat's subagents, with running counts in the sidebar.
+- **Live usage bars:** current Claude readings, including per-model weekly limits, with a red warning when usage is high.
+- **Home dashboard:** follows the plan file live, sends typed design answers to the PM chat, and recognises work that has already been merged.
+- **ChatGPT Dots:** a floating widget with call controls and image copying.
+- **Also new:** project display names, an Ultracode switch for Claude chats, and auto-compact for Gemini and local chats before the next message.
 
 ## Security & Storage
 - Sandboxed Electron renderer (`contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, strict CSP).

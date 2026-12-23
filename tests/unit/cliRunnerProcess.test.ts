@@ -483,7 +483,8 @@ describe('with a fake CLI', () => {
       assert.match(r.error || '', /Stopped/);
       await sleep(300);
       assert.deepEqual(a.prompts(), ['/compact']);
-      assert.equal(a.runner.isSessionBusy(a.s.id), false);
+      // The chat is free once Windows has ended the process, which can take a moment on a busy PC.
+      assert.ok(await waitFor(() => !a.runner.isSessionBusy(a.s.id), 5000));
     });
   });
 
