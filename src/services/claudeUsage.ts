@@ -376,39 +376,81 @@ function normalizeWindow(raw: unknown, def: LimitDef): ClaudeLimitWindow | null 
   return null;
 }
 
-// Model-scoped weekly windows (e.g. the Fable allowance) are not top-level
-// buckets — they arrive as `limits[]` entries with kind `weekly_scoped` and
-// `scope.model.display_name`, each carrying its own `percent` (pct used).
+// Model-scoped weekly windows (e.g. the Fable allowance) arrive either as
+// `limits[]` entries with kind `weekly_scoped` and `scope.model.display_name`
+// or as top-level `seven_day_<model>` / `sevenDay<Model>` objects.
+function collectTopLevelScopedWindows(
+  obj: unknown,
+  out: ClaudeLimitWindow[],
+  seen: Set<string>,
+  depth = 0
+): void {
+  if (!isObj(obj) || depth > 4) return;
+  for (const [key, value] of Object.entries(obj)) {
+    if (/^seven_day_.+/i.test(key) || /^sevenDay[A-Z].*/.test(key)) {
+      if (!isObj(value)) continue;
+      const suffix = key
+        .replace(/^seven_day_/i, '')
+        .replace(/^sevenDay/i, '')
+        .replace(/_/g, ' ')
+        .trim();
+      if (!suffix) continue;
+      const normSuffix = normKey(suffix);
+      if (normSuffix === 'oauthapps' || normSuffix === 'cowork') continue;
+      const id = `seven_day_${normSuffix}`;
+      if (seen.has(id)) continue;
+      const used = findPctInObject(value, USED_PCT_KEYS);
+      const left = used == null ? findPctInObject(value, LEFT_PCT_KEYS) : null;
+      if (used == null && left == null) continue;
+      const usedPct = Math.round(used != null ? used : 100 - left!);
+      const leftPct = Math.round(left != null ? left : 100 - used!);
+      const nice = suffix.charAt(0).toUpperCase() + suffix.slice(1).toLowerCase();
+      seen.add(id);
+      out.push({
+        id,
+        label: `Weekly · ${nice}`,
+        usedPct,
+        leftPct,
+        resetsAt: extractResets(value),
+      });
+    } else if ((key === 'data' || key === 'utilization') && isObj(value)) {
+      collectTopLevelScopedWindows(value, out, seen, depth + 1);
+    }
+  }
+}
+
 function normalizeScopedWindows(raw: unknown): ClaudeLimitWindow[] {
-  const node = findByAliases(raw, ['limits']);
-  if (!Array.isArray(node)) return [];
   const out: ClaudeLimitWindow[] = [];
   const seen = new Set<string>();
-  for (const entry of node) {
-    if (!isObj(entry)) continue;
-    const kind = typeof entry.kind === 'string' ? entry.kind : '';
-    if (!kind.startsWith('weekly')) continue;
-    const scope = isObj(entry.scope) ? entry.scope : null;
-    const scopeModel = scope && isObj(scope.model) ? scope.model : null;
-    const displayName =
-      scopeModel && typeof scopeModel.display_name === 'string' && scopeModel.display_name
-        ? scopeModel.display_name
-        : null;
-    if (!displayName) continue;
-    const used = findPctInObject(entry, USED_PCT_KEYS);
-    if (used == null) continue;
-    const nice = displayName.charAt(0).toUpperCase() + displayName.slice(1).toLowerCase();
-    const id = `seven_day_${normKey(displayName)}`;
-    if (seen.has(id)) continue;
-    seen.add(id);
-    out.push({
-      id,
-      label: `Weekly · ${nice}`,
-      usedPct: Math.round(used),
-      leftPct: Math.round(100 - used),
-      resetsAt: extractResets(entry),
-    });
+  const node = findByAliases(raw, ['limits']);
+  if (Array.isArray(node)) {
+    for (const entry of node) {
+      if (!isObj(entry)) continue;
+      const kind = typeof entry.kind === 'string' ? entry.kind : '';
+      if (!kind.startsWith('weekly')) continue;
+      const scope = isObj(entry.scope) ? entry.scope : null;
+      const scopeModel = scope && isObj(scope.model) ? scope.model : null;
+      const displayName =
+        scopeModel && typeof scopeModel.display_name === 'string' && scopeModel.display_name
+          ? scopeModel.display_name
+          : null;
+      if (!displayName) continue;
+      const used = findPctInObject(entry, USED_PCT_KEYS);
+      if (used == null) continue;
+      const nice = displayName.charAt(0).toUpperCase() + displayName.slice(1).toLowerCase();
+      const id = `seven_day_${normKey(displayName)}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        id,
+        label: `Weekly · ${nice}`,
+        usedPct: Math.round(used),
+        leftPct: Math.round(100 - used),
+        resetsAt: extractResets(entry),
+      });
+    }
   }
+  collectTopLevelScopedWindows(raw, out, seen);
   return out;
 }
 

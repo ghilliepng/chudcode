@@ -13,7 +13,10 @@ import {
   type StartIssueOptions,
   type Workflow,
 } from "../../../shared/roadmap";
-import { WORKER_CHAT_RULES } from "../../../shared/roadmapTaskChat";
+import {
+  WORKER_CHAT_RULES,
+  WORKER_REMAINING_ISSUES_RULE,
+} from "../../../shared/roadmapTaskChat";
 import { describeLoad } from "../../../shared/roadmapLoad";
 import { msg } from "./i18n";
 import type { DriverKind } from "./ui";
@@ -276,6 +279,35 @@ export interface ProjectRoadmapDocument {
 
 const PM_MODELS_STORAGE_KEY = "chudcode:roadmap-pm-models:v1";
 const PM_EFFORTS_STORAGE_KEY = "chudcode:roadmap-pm-efforts:v1";
+const SELECTED_PROJECT_STORAGE_KEY = "chudcode:roadmap-selected-project:v1";
+
+/** The dashboard's "All" tab, as opposed to a project's key. */
+export const ALL_PROJECTS_KEY = "all";
+
+/** The project tab last selected on the dashboard ("all" on first use). */
+export function readSelectedProjectKey(): string {
+  try {
+    return globalThis.localStorage?.getItem(SELECTED_PROJECT_STORAGE_KEY) || ALL_PROJECTS_KEY;
+  } catch {
+    return ALL_PROJECTS_KEY;
+  }
+}
+
+export function saveSelectedProjectKey(key: string): void {
+  try {
+    globalThis.localStorage?.setItem(SELECTED_PROJECT_STORAGE_KEY, key);
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
+/** The tab to show for a saved key: "all" when that project isn't in the list. */
+export function resolveSelectedProjectKey(
+  savedKey: string,
+  projectKeys: readonly string[],
+): string {
+  return projectKeys.includes(savedKey) ? savedKey : ALL_PROJECTS_KEY;
+}
 
 export function readPmEffortMap(): Readonly<Record<string, RoadmapEffortLevel>> {
   try {
@@ -420,6 +452,51 @@ function parseDecisions(raw: unknown): readonly DesignDecision[] | undefined {
 function stringList(raw: unknown): readonly string[] {
   if (!Array.isArray(raw)) return [];
   return raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+}
+
+/** Which of several overlapping reads of a project's roadmap may be shown: never an older one after a newer. */
+export class RoadmapReadOrder {
+  private readonly begun = new Map<string, number>();
+  private readonly shown = new Map<string, number>();
+
+  /** Call when the read starts. */
+  begin(key: string): number {
+    const ticket = (this.begun.get(key) ?? 0) + 1;
+    this.begun.set(key, ticket);
+    return ticket;
+  }
+
+  /** Call with a read that can be shown; false when something newer is already on screen. */
+  accept(key: string, ticket: number): boolean {
+    if (ticket <= (this.shown.get(key) ?? 0)) return false;
+    this.shown.set(key, ticket);
+    return true;
+  }
+
+  /** The dashboard wrote the file itself: reads that began before now may still show it as it was. */
+  supersede(key: string): void {
+    this.shown.set(key, this.begun.get(key) ?? 0);
+  }
+}
+
+/**
+ * What to show after a read, or null to keep `shown`: nothing changed, or the file is missing or
+ * half-written for a moment. Only a project that never had a readable roadmap gets the empty one.
+ * `raw` is the file behind a document (null = no file, undefined = it could not be read).
+ */
+export function documentAfterRead(
+  shown: { readonly raw: string | null | undefined } | null,
+  read: { readonly exists: boolean; readonly contents: string | null } | null,
+  projectName: string,
+): { readonly doc: ProjectRoadmapDocument; readonly raw: string | null | undefined } | null {
+  if (read?.exists && read.contents) {
+    if (shown?.raw === read.contents) return null;
+    const doc = parseRoadmapDocument(read.contents, projectName);
+    if (doc) return { doc, raw: read.contents };
+  }
+  const raw = read !== null && !read.exists ? null : undefined;
+  if (shown && (shown.raw || shown.raw === raw)) return null;
+  return { doc: createEmptyRoadmapDocument(projectName), raw };
 }
 
 export function createEmptyRoadmapDocument(projectName: string): ProjectRoadmapDocument {
@@ -653,8 +730,9 @@ export function buildTaskKickoffPrompt(
     kickoffReviewStep(task),
     "5. Leave " +
       roadmapPath +
-      " unchanged. Commit and write JSON {commit,criteria:[{criterion,evidence,passed}],remainingIssues:[],artifacts:[]} to the path from git rev-parse --git-path t3-report.json. Use full HEAD and exact criteria. Attach test and visual evidence.",
-    "6. Verify the final commit contains only this task, then report. Do not merge, push or open a pull request yourself.",
+      " unchanged. Commit and write JSON {commit,criteria:[{criterion,evidence,passed}],remainingIssues:[],artifacts:[]} to the path from git rev-parse --git-path t3-report.json. Use full HEAD and exact criteria. Attach test and visual evidence. " +
+      WORKER_REMAINING_ISSUES_RULE,
+    "6. Verify the final commit contains only this task, then report. Never force-push. If this task or the project's rules say you merge your own work after review, merge and push only where those rules say; otherwise do not merge, push or open a pull request yourself.",
   ];
   return lines.join("\n");
 }

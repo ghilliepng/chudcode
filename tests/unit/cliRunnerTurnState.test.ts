@@ -289,6 +289,23 @@ describe('qwen CLI turns', () => {
     assert.equal(a.finished(), 1);
     assert.equal(a.s.status, 'idle');
   });
+
+  test('over the auto-compact threshold: compresses only when the next message comes, then sends it', async () => {
+    const a = app({ provider: 'ollama' });
+    a.store.updateSettings({ localQwenBackend: 'ollama', autoCompactPct: 40 });
+    await a.send('hi');
+    a.s.lastContextTokens = 60_000;
+    a.s.contextWindowTokens = 128_000;
+    await sleep(2500);
+    assert.equal(a.s.messages.filter((m) => m.role === 'user').length, 1, 'idle: left alone');
+    await a.send('next');
+    assert.deepEqual(
+      a.s.messages.filter((m) => m.role === 'user').map((m) => m.content),
+      ['hi', '/compress', 'next']
+    );
+    assert.equal(a.finished(), 2, 'none for the compression itself');
+    assert.ok(await waitFor(() => a.s.status === 'idle', 10000));
+  });
 });
 
 /** Loopback fetch (the offline guard replaces the global one). */

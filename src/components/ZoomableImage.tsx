@@ -465,7 +465,7 @@ export const ZoomableImage: React.FC<Props> = ({
             left: Math.min(menu.x, window.innerWidth - 190),
             top: Math.min(menu.y, window.innerHeight - 100),
           }}
-          className="z-[200] w-[180px] py-1 rounded-lg bg-[#0f131c] border border-white/15 shadow-2xl text-[12.5px] text-slate-100 cursor-default"
+          className="z-[200] w-[180px] py-1 rounded-lg bg-sidebar border border-white/15 shadow-2xl text-[12.5px] text-slate-100 cursor-default"
         >
           <button
             type="button"
@@ -507,7 +507,7 @@ export const ZoomableImage: React.FC<Props> = ({
             {caption}
           </div>
         )}
-        <div className="flex items-center gap-1 px-2 py-1 rounded-full bg-[#0f131c]/90 border border-white/15 shadow-2xl backdrop-blur-md text-[12px] text-slate-200">
+        <div className="flex items-center gap-1 px-2 py-1 rounded-full bg-sidebar/90 border border-white/15 shadow-2xl backdrop-blur-md text-[12px] text-slate-200">
           <button
             type="button"
             onClick={() => stepZoom(1 / 1.25)}

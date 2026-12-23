@@ -134,7 +134,11 @@ describe('dashboard tasks run as their own top-level chats', () => {
     const [worker] = t.byRole('worker');
     assert.equal(worker.parentId, undefined);
     assert.match(t.runner.state.sent[0].prompt, /this task's own chat/);
+    assert.match(t.runner.state.sent[0].prompt, /Never edit ROADMAP\.json and never force-push/);
+    assert.match(t.runner.state.sent[0].prompt, /one reviewer session/);
+    assert.match(t.runner.state.sent[0].prompt, /merge and push only where those rules say/);
     assert.match(t.runner.state.sent[0].prompt, /Start no sessions of your own/);
+    assert.match(t.runner.state.sent[0].prompt, /Waiting for a review or merge is not a remainingIssues entry/);
     t.commit(worker);
     t.finish(worker);
     await t.service.runPass();
@@ -153,6 +157,10 @@ describe('dashboard tasks run as their own top-level chats', () => {
     const [reviewer] = t.byRole('reviewer');
     assert.equal(reviewer.parentId, worker.id);
     assert.equal(t.task().phase, 'verifying');
+    const reviewPrompt = t.runner.state.sent.find((m) => m.sessionId === reviewer.id)!.prompt;
+    assert.match(reviewPrompt, /Never edit ROADMAP\.json, merge, push, or hand the work over yourself/);
+    assert.match(reviewPrompt, /Start no sessions of your own/);
+    assert.doesNotMatch(reviewPrompt, /one reviewer session/);
     // The reviewer working does not read as the worker having resumed.
     await t.service.runPass();
     assert.equal(t.task().phase, 'verifying');
@@ -185,6 +193,57 @@ describe('dashboard tasks run as their own top-level chats', () => {
     git(repo, 'branch', '-D', worker.worktree!.branch);
     await t.service.runPass();
     assert.deepEqual([t.task().phase, t.task().status], ['done', 'done']);
+  });
+
+  test('a worker that already had its work reviewed and merged does not get a second review', async () => {
+    const t = setup();
+    const repo = t.project.path;
+    const bare = tempDir('origin');
+    git(bare, 'init', '--bare');
+    git(repo, 'remote', 'add', 'origin', bare);
+    git(repo, 'push', 'origin', 'HEAD');
+    await t.plan([queued('T-1', { verifier: 'claude-opus' })]);
+    await t.service.runPass();
+    const [worker] = t.byRole('worker');
+    assert.match(
+      t.runner.state.sent[0].prompt,
+      /Unless this task or the project's rules have you get your own review and merge your own work, the server requests independent review/,
+    );
+    const head = t.commit(worker);
+    // The worker merges its reviewed branch locally onto the target branch before finishing.
+    git(repo, 'merge', '--no-ff', '-m', 'Merge reviewed task', worker.worktree!.branch);
+    t.finish(worker);
+    await t.service.runPass();
+    assert.deepEqual([t.task().phase, t.task().status], ['done', 'done']);
+    assert.equal(t.task().integratedCommit, head);
+    assert.equal(t.byRole('reviewer').length, 0);
+  });
+
+  test('a worker that already merged onto a listed mergeBranch does not get a second review', async () => {
+    const t = setup();
+    const repo = t.project.path;
+    const milestoneDir = tempDir('milestone');
+    const base = git(repo, 'rev-parse', 'HEAD').trim();
+    git(repo, 'worktree', 'add', '-b', 'milestone/m1', milestoneDir, base);
+    const before = JSON.stringify({ version: 1, milestones: [] });
+    fs.writeFileSync(t.file, before);
+    const task = queued('T-1', { verifier: 'claude-opus' });
+    const res = await t.service.write({
+      projectId: t.project.id,
+      contents: JSON.stringify({ version: 1, mergeBranches: ['milestone/m1'], milestones: [{ tasks: [task] }] }),
+      expectedRoadmap: before,
+      roadmapStarts: { ...settings, ids: ['T-1'] },
+    });
+    assert.deepEqual(res, { ok: true });
+    await t.service.runPass();
+    const [worker] = t.byRole('worker');
+    const head = t.commit(worker);
+    git(milestoneDir, 'merge', '--no-ff', '-m', 'Merge reviewed task', worker.worktree!.branch);
+    t.finish(worker);
+    await t.service.runPass();
+    assert.deepEqual([t.task().phase, t.task().status], ['done', 'done']);
+    assert.equal(t.task().integratedCommit, head);
+    assert.equal(t.byRole('reviewer').length, 0);
   });
 });
 

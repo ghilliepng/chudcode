@@ -412,7 +412,7 @@ const ComparePairTile: React.FC<{ pair: ComparePair; onFailed: (absPath: string)
       <MoveHorizontal className="w-3.5 h-3.5" />
     </span>
     <span className="absolute top-1 left-1 rounded bg-black/60 px-1 text-[10px] uppercase tracking-wide text-slate-200">Before</span>
-    <span className="absolute top-1 right-1 rounded bg-black/60 px-1 text-[10px] uppercase tracking-wide text-sky-200">After</span>
+    <span className="absolute top-1 right-1 rounded bg-black/60 px-1 text-[10px] uppercase tracking-wide text-brand-200">After</span>
     <span className="absolute inset-x-0 bottom-0 px-2 py-1 text-[11px] text-slate-100 bg-gradient-to-t from-black/80 to-transparent truncate text-left">
       {pair.label} · click to compare
     </span>

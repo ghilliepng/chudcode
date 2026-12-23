@@ -268,3 +268,116 @@ describe('openAntigravityUsage', { skip: process.platform !== 'win32' ? 'Windows
     assert.equal(spawned.length, 0);
   });
 });
+
+describe('Claude live limits and Fable window', () => {
+  test('updateClaudeLive inserts missing seven_day_fable (including 0%) with its own reset timestamp and emits usage-updated', () => {
+    const dir = tempDir('claude-fable');
+    const emitted: UsageAnalyticsResponse[] = [];
+    const svc = new UsageAnalyticsService(new LocalStore(dir), (ev) => {
+      if (ev.type === 'usage-updated' && ev.usageSummary) emitted.push(ev.usageSummary);
+    });
+    const inner = svc as unknown as {
+      summaryCache: { cachedAt: number; data: UsageAnalyticsResponse } | null;
+    };
+    const now = Date.now();
+    const weeklyReset = now + 4 * 24 * H;
+    const fableReset = now + 2 * 24 * H;
+    inner.summaryCache = {
+      cachedAt: now,
+      data: {
+        timeframe: '90d',
+        availableProjects: [],
+        totals: {
+          sessions: 0,
+          costUsd: 0,
+          processedTokens: 0,
+          cachedInput: 0,
+          uncachedInput: 0,
+          cacheWrite: 0,
+          output: 0,
+          cacheSavingsUsd: 0,
+          costByType: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+        },
+        providers: [],
+        series: [],
+        models: [],
+        limits: [
+          { id: 'claude:session', provider: 'claude', label: 'Session', pctLeft: 99, paceLeftPct: 90, usedUsd: 0, capUsd: 100, usedTokens: 0, resetInMs: 0 },
+          { id: 'claude:main', provider: 'claude', label: 'Weekly', pctLeft: 32, paceLeftPct: 50, usedUsd: 0, capUsd: 1000, usedTokens: 0, resetInMs: 0 },
+          { id: 'antigravity:session', provider: 'antigravity', label: '5-hour', pctLeft: 80, paceLeftPct: 80, usedUsd: 0, capUsd: 50, usedTokens: 0, resetInMs: 0 },
+        ],
+      },
+    };
+
+    svc.updateClaudeLive({
+      ok: true,
+      source: 'live',
+      fetchedAt: new Date(now).toISOString(),
+      limits: [
+        { id: 'five_hour', label: '5-hour', usedPct: 1, leftPct: 99, resetsAt: new Date(now + 4 * H).toISOString() },
+        { id: 'seven_day', label: '7-day', usedPct: 68, leftPct: 32, resetsAt: new Date(weeklyReset).toISOString() },
+        { id: 'seven_day_fable', label: 'Weekly · Fable', usedPct: 0, leftPct: 100, resetsAt: new Date(fableReset).toISOString() },
+      ],
+    });
+
+    assert.equal(emitted.length, 1);
+    const ids = emitted[0].limits.map((b) => b.id);
+    assert.deepEqual(ids, ['claude:session', 'claude:main', 'claude:seven_day_fable', 'antigravity:session']);
+    const weeklyBar = emitted[0].limits.find((b) => b.id === 'claude:main')!;
+    const fableBar = emitted[0].limits.find((b) => b.id === 'claude:seven_day_fable')!;
+    assert.equal(fableBar.pctLeft, 100);
+    assert.equal(weeklyBar.resetAt, weeklyReset);
+    assert.equal(fableBar.resetAt, fableReset);
+  });
+
+  test('updateClaudeLive drops stale synthetic claude:fable when live response omits Fable', () => {
+    const dir = tempDir('claude-nofable');
+    const emitted: UsageAnalyticsResponse[] = [];
+    const svc = new UsageAnalyticsService(new LocalStore(dir), (ev) => {
+      if (ev.type === 'usage-updated' && ev.usageSummary) emitted.push(ev.usageSummary);
+    });
+    const inner = svc as unknown as {
+      summaryCache: { cachedAt: number; data: UsageAnalyticsResponse } | null;
+    };
+    const now = Date.now();
+    inner.summaryCache = {
+      cachedAt: now,
+      data: {
+        timeframe: '90d',
+        availableProjects: [],
+        totals: {
+          sessions: 0,
+          costUsd: 0,
+          processedTokens: 0,
+          cachedInput: 0,
+          uncachedInput: 0,
+          cacheWrite: 0,
+          output: 0,
+          cacheSavingsUsd: 0,
+          costByType: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+        },
+        providers: [],
+        series: [],
+        models: [],
+        limits: [
+          { id: 'claude:session', provider: 'claude', label: 'Session', pctLeft: 99, paceLeftPct: 90, usedUsd: 0, capUsd: 100, usedTokens: 0, resetInMs: 0 },
+          { id: 'claude:main', provider: 'claude', label: 'Weekly', pctLeft: 32, paceLeftPct: 50, usedUsd: 0, capUsd: 1000, usedTokens: 0, resetInMs: 0 },
+          { id: 'claude:fable', provider: 'claude', label: 'Weekly · Fable', pctLeft: 100, paceLeftPct: 50, usedUsd: 0, capUsd: 300, usedTokens: 0, resetInMs: 4 * 24 * H },
+        ],
+      },
+    };
+
+    svc.updateClaudeLive({
+      ok: true,
+      source: 'live',
+      fetchedAt: new Date(now).toISOString(),
+      limits: [
+        { id: 'five_hour', label: '5-hour', usedPct: 1, leftPct: 99, resetsAt: new Date(now + 4 * H).toISOString() },
+        { id: 'seven_day', label: '7-day', usedPct: 68, leftPct: 32, resetsAt: new Date(now + 4 * 24 * H).toISOString() },
+      ],
+    });
+
+    assert.equal(emitted.length, 1);
+    assert.deepEqual(emitted[0].limits.map((b) => b.id), ['claude:session', 'claude:main']);
+  });
+});

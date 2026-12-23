@@ -68,6 +68,33 @@ export type RoadmapStartNowResult =
   | { readonly ok: false; readonly confirm: readonly string[] }
   | { readonly ok: false; readonly error: string };
 
+/** One design decision answered on the dashboard. */
+export interface RoadmapAnswerRequest {
+  readonly projectId: string;
+  readonly taskId: string;
+  readonly decisionId: string;
+  /** The question as the user saw it: the answer is refused when it says something else by now. */
+  readonly question: string;
+  readonly answer: string;
+  /** Written by the user, so the project's PM chat is told. False for a picked option. */
+  readonly typed: boolean;
+  /** For the approvals: a queued task has to be approved again after an answer. */
+  readonly settings: Omit<RoadmapStartsSettings, 'ids'>;
+}
+
+export interface RoadmapTaskRef {
+  readonly projectId: string;
+  readonly taskId: string;
+}
+
+/** A task waiting for the PM chat to work a typed answer into the plan. */
+export interface RoadmapPlanStatus extends RoadmapTaskRef {
+  /** The task may not start until the PM chat is done, or the user presses "Start anyway". */
+  readonly held: boolean;
+  /** Set when the PM chat could not be told, or did not finish. */
+  readonly reason?: string;
+}
+
 /** Live host status for the dashboard (scheduler state and the last PC sample). */
 export interface RoadmapHostStatus {
   readonly running: boolean;
@@ -90,6 +117,7 @@ export interface RoadmapHostStatus {
 const MAX_ROADMAP_BYTES = 8 * 1024 * 1024;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/;
+const MAX_ANSWER_CHARS = 20_000;
 const MODEL_KEY_RE = /^[a-z][a-z0-9-]{0,39}$/;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -233,4 +261,29 @@ export function validateRoadmapStartNow(raw: unknown): RoadmapStartNowRequest | 
   const settings = validateStarts(isRecord(raw.settings) ? { ...raw.settings, ids: [raw.taskId] } : null);
   if (typeof settings === 'string') return settings;
   return { projectId: raw.projectId, taskId: raw.taskId, confirmed: raw.confirmed, settings };
+}
+
+/** Roadmap ids as they stand in the file: any short text without control characters. */
+function isFileId(v: unknown): v is string {
+  return typeof v === 'string' && !!v.trim() && v.length <= 200 && !/[\u0000-\u001f\u007f]/.test(v);
+}
+
+export function validateRoadmapAnswer(raw: unknown): RoadmapAnswerRequest | string {
+  const ref = validateRoadmapTaskRef(raw);
+  if (typeof ref === 'string' || !isRecord(raw)) return typeof ref === 'string' ? ref : 'Invalid request';
+  if (!isFileId(raw.decisionId)) return 'Invalid decision';
+  if (typeof raw.question !== 'string' || !raw.question.trim() || raw.question.length > MAX_ANSWER_CHARS) return 'Invalid question';
+  if (typeof raw.answer !== 'string' || !raw.answer.trim()) return 'The answer is empty';
+  if (raw.answer.length > MAX_ANSWER_CHARS) return `The answer is longer than ${MAX_ANSWER_CHARS} characters`;
+  if (typeof raw.typed !== 'boolean') return 'typed must be a boolean';
+  const settings = validateStarts(isRecord(raw.settings) ? { ...raw.settings, ids: [] } : null);
+  if (typeof settings === 'string') return settings;
+  return { ...ref, decisionId: raw.decisionId, question: raw.question, answer: raw.answer.trim(), typed: raw.typed, settings };
+}
+
+export function validateRoadmapTaskRef(raw: unknown): RoadmapTaskRef | string {
+  if (!isRecord(raw)) return 'Invalid request';
+  if (typeof raw.projectId !== 'string' || !raw.projectId || raw.projectId.length > 200) return 'Invalid project';
+  if (!isFileId(raw.taskId)) return 'Invalid task';
+  return { projectId: raw.projectId, taskId: raw.taskId };
 }

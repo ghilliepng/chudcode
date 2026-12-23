@@ -6,6 +6,7 @@ import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { getClaudeUsage } from '../src/services/claudeUsage';
 import { codexWindowTokens } from '../shared/codex';
+import { getExplicitProjectDisplayName, getProjectDisplayName } from '../shared/projectName';
 import {
   deriveCalibrationFactor,
   estimateWindow,
@@ -15,6 +16,7 @@ import {
 } from '../shared/geminiCalibration';
 import type {
   ClaudeLimitWindow,
+  ClaudeUsageSnapshot,
   GeminiManualUsageInput,
   StreamEventPayload,
   UsageAnalyticsRequest,
@@ -368,14 +370,28 @@ export class UsageAnalyticsService {
     if (this.summaryCache) this.updateDefaultSummaryAndEmit(this.summaryCache.data);
   }
 
+  /** Accepts a live Claude usage reading (from background polling) and pushes updated bars. */
+  updateClaudeLive(snapshot: ClaudeUsageSnapshot): void {
+    if (snapshot.source !== 'live' || !snapshot.limits.length) return;
+    this.claudeCache = { fetchedAt: Date.now(), windows: snapshot.limits };
+    if (this.summaryCache) {
+      this.updateDefaultSummaryAndEmit(this.summaryCache.data);
+    } else {
+      this.savePersistedCache();
+    }
+  }
+
   private applyOfficialClaudeLimits(
     res: UsageAnalyticsResponse,
     live: OfficialClaudeUsageSnapshot
   ): void {
     const now = Date.now();
     if (now - live.fetchedAt > CLAUDE_LIVE_MAX_AGE_MS) return;
+    const matchedWindowIds = new Set<string>();
+    let hasClaudeBars = false;
     for (const bar of res.limits) {
       if (bar.provider !== 'claude') continue;
+      hasClaudeBars = true;
       const windowId =
         bar.id === 'claude:session'
           ? 'five_hour'
@@ -386,6 +402,7 @@ export class UsageAnalyticsService {
               : bar.id.replace(/^claude:/, '');
       const win = live.windows.find((w) => w.id === windowId);
       if (!win) continue;
+      matchedWindowIds.add(win.id);
       const resetMs = win.resetsAt ? Date.parse(win.resetsAt) : NaN;
       // The window rolled over since this reading was taken
       if (resetMs <= now) continue;
@@ -395,6 +412,43 @@ export class UsageAnalyticsService {
       bar.resetInMs = resetInMs;
       bar.resetAt = resetInMs > 0 ? resetMs : undefined;
       bar.paceLeftPct = resetInMs > 0 ? Math.min(100, (resetInMs / durationMs) * 100) : 100;
+    }
+
+    if (!hasClaudeBars) return;
+
+    if (!matchedWindowIds.has('seven_day_fable')) {
+      res.limits = res.limits.filter(
+        (b) => !(b.provider === 'claude' && b.id === 'claude:fable' && (b.usedTokens || 0) === 0)
+      );
+    }
+
+    // Insert any live model-scoped weekly windows (e.g. seven_day_fable) not yet present in res.limits
+    const additions: UsageLimitBar[] = [];
+    for (const win of live.windows) {
+      if (!win.id.startsWith('seven_day_') || matchedWindowIds.has(win.id)) continue;
+      const resetMs = win.resetsAt ? Date.parse(win.resetsAt) : NaN;
+      if (resetMs <= now) continue;
+      const resetInMs = Number.isFinite(resetMs) ? resetMs - now : 0;
+      const durationMs = SEVEN_DAYS_MS;
+      additions.push({
+        id: `claude:${win.id}`,
+        provider: 'claude',
+        label: win.label,
+        pctLeft: win.leftPct,
+        paceLeftPct: resetInMs > 0 ? Math.min(100, (resetInMs / durationMs) * 100) : 100,
+        usedUsd: 0,
+        capUsd: 0,
+        usedTokens: 0,
+        resetInMs,
+        resetAt: resetInMs > 0 ? resetMs : undefined,
+      });
+    }
+    if (additions.length > 0) {
+      let lastClaudeIdx = -1;
+      for (let i = 0; i < res.limits.length; i++) {
+        if (res.limits[i].provider === 'claude') lastClaudeIdx = i;
+      }
+      res.limits.splice(lastClaudeIdx + 1, 0, ...additions);
     }
   }
 
@@ -744,7 +798,7 @@ export class UsageAnalyticsService {
             model: e.model,
             sessionKey: `${e.provider}:${e.sessionId || e.id}`,
             projectKey: proj ? proj.path.toLowerCase() : 'unassigned',
-            projectName: proj ? proj.name : 'Workspace',
+            projectName: proj ? getProjectDisplayName(proj) : 'Workspace',
             inputTokens: e.inputTokens,
             outputTokens: e.outputTokens,
             cacheReadTokens: e.cacheReadTokens,
@@ -786,6 +840,12 @@ export class UsageAnalyticsService {
             pricing: snap.settings.pricing,
             budgets: snap.settings.budgets,
             agyMarks: this.geminiHistory.map((e) => e.at),
+            projectNames: Object.fromEntries(
+              snap.projects.flatMap((p) => {
+                const name = getExplicitProjectDisplayName(p);
+                return name ? [[p.path.toLowerCase(), name]] : [];
+              })
+            ),
             liveLedger,
           },
         });

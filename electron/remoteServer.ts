@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import { WebSocketServer, WebSocket } from 'ws';
 import QRCode from 'qrcode';
 import { safeStorage } from 'electron';
-import { DEFAULT_REMOTE_CONTROL, THEME_PRESETS } from '../shared/pricing';
+import { DEFAULT_REMOTE_CONTROL, resolveThemeColors } from '../shared/pricing';
 import { cleanSessionTitle } from '../shared/sessionTitle';
 import { sessionOrderKey } from '../shared/sessionOrder';
 import {
@@ -1150,11 +1150,7 @@ export class RemoteControlService {
           this.runner.getProviderStatuses().catch(() => []),
           this.runner.getOllamaModels().catch(() => []),
         ]);
-        const themeColors =
-          snap.settings.themePreset === 'custom'
-            ? snap.settings.customTheme
-            : THEME_PRESETS[snap.settings.themePreset]?.colors ||
-              THEME_PRESETS['midnight-cockpit'].colors;
+        const themeColors = resolveThemeColors(snap.settings);
         return json(200, {
           ok: true,
           projects: snap.projects,

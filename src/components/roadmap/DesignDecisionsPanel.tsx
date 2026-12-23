@@ -17,20 +17,31 @@ function DecisionRow({
   project,
   task,
   decision,
-  saving,
   onAnswer,
 }: {
   readonly project: EnvironmentProject;
   readonly task: RoadmapTask;
   readonly decision: DesignDecision;
-  readonly saving: boolean;
-  readonly onAnswer: (answer: string) => Promise<boolean>;
+  /** `typed`: the user's own words, not one of the offered answers. */
+  readonly onAnswer: (answer: string, typed: boolean) => Promise<boolean>;
 }) {
   const gt = useGT();
   const [customDraft, setCustomDraft] = useState(decision.answer ?? "");
   const [showCustom, setShowCustom] = useState(!decision.options?.length);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const isAnswered = Boolean(decision.answer?.trim());
+  // This row's own save. Others may be running: answers don't wait for each other.
+  const [saving, setSaving] = useState(false);
+
+  const save = async (answer: string, typed: boolean) => {
+    if (saving) return false;
+    setSaving(true);
+    try {
+      return await onAnswer(answer, typed);
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const speech = useTextFieldSpeech({
     environmentId: project.environmentId,
@@ -46,7 +57,7 @@ function DecisionRow({
   const submitCustom = async () => {
     const trimmed = customDraft.trim();
     if (!trimmed || saving) return;
-    if (await onAnswer(trimmed)) {
+    if (await save(trimmed, true)) {
       setShowCustom(false);
     }
   };
@@ -103,7 +114,7 @@ function DecisionRow({
                     size="xs"
                     variant={isSelected ? "default" : "outline"}
                     disabled={saving}
-                    onClick={() => void onAnswer(option)}
+                    onClick={() => void save(option, false)}
                     className="h-auto py-1 text-left whitespace-normal"
                   >
                     {isRec ? <SparklesIcon className="size-3 shrink-0 text-amber-500" /> : null}
@@ -135,7 +146,7 @@ function DecisionRow({
                 size="xs"
                 variant="ghost"
                 disabled={saving}
-                onClick={() => void onAnswer(decision.recommendation!)}
+                onClick={() => void save(decision.recommendation!, false)}
               >
                 <T>Use suggestion</T>
               </Button>
@@ -186,13 +197,15 @@ function DecisionRow({
 export function TaskDecisionsBlock({
   project,
   task,
-  saving,
   onAnswerDecision,
 }: {
   readonly project: EnvironmentProject;
   readonly task: RoadmapTask;
-  readonly saving: boolean;
-  readonly onAnswerDecision: (decisionId: string, answer: string) => Promise<boolean>;
+  readonly onAnswerDecision: (
+    decisionId: string,
+    answer: string,
+    typed: boolean,
+  ) => Promise<boolean>;
 }) {
   const decisions = task.decisions ?? [];
   if (decisions.length === 0) return null;
@@ -222,8 +235,7 @@ export function TaskDecisionsBlock({
             project={project}
             task={task}
             decision={decision}
-            saving={saving}
-            onAnswer={(answer) => onAnswerDecision(decision.id, answer)}
+            onAnswer={(answer, typed) => onAnswerDecision(decision.id, answer, typed)}
           />
         ))}
       </div>
@@ -241,17 +253,16 @@ export interface PendingDecisionEntry {
 /** Top-level inbox surfacing every unanswered creative decision across visible projects. */
 export function DesignDecisionsInbox({
   entries,
-  saving,
   onAnswer,
   onJumpToTask,
 }: {
   readonly entries: readonly PendingDecisionEntry[];
-  readonly saving: boolean;
   readonly onAnswer: (
     project: EnvironmentProject,
     task: RoadmapTask,
     decisionId: string,
     answer: string,
+    typed: boolean,
   ) => Promise<boolean>;
   readonly onJumpToTask: (project: EnvironmentProject, task: RoadmapTask) => void;
 }) {
@@ -312,9 +323,8 @@ export function DesignDecisionsInbox({
                   project={entry.project}
                   task={entry.task}
                   decision={entry.decision}
-                  saving={saving}
-                  onAnswer={(answer) =>
-                    onAnswer(entry.project, entry.task, entry.decision.id, answer)
+                  onAnswer={(answer, typed) =>
+                    onAnswer(entry.project, entry.task, entry.decision.id, answer, typed)
                   }
                 />
               </div>

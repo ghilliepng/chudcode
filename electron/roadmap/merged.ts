@@ -74,7 +74,8 @@ async function isLinkedWorktree(root: string, dir: string) {
 export async function workerLanding(
   root: string,
   refs: readonly MergeRef[],
-  work: { worktreePath?: string | undefined; branch?: string | undefined; base?: string | undefined }
+  work: { worktreePath?: string | undefined; branch?: string | undefined; base?: string | undefined },
+  allowCherryPick = true
 ): Promise<Landing | null | 'unknown'> {
   const { base, worktreePath } = work;
   if (!base || !/^[a-f0-9]{40}([a-f0-9]{24})?$/.test(base)) return 'unknown';
@@ -106,7 +107,9 @@ export async function workerLanding(
     for (const { name, ref } of refs) {
       const absent = new Set(await since('^' + ref));
       const missing = required.filter((sha) => absent.has(sha));
-      const picked = missing.length ? await picks(root, base, ref) : new Map<string, string>();
+      if (!missing.length) return { on: name, sha: own[0]! };
+      if (!allowCherryPick) continue;
+      const picked = await picks(root, base, ref);
       if (missing.every((sha) => picked.has(sha))) return { on: name, sha: picked.get(own[0]!) ?? own[0]! };
     }
     return null;

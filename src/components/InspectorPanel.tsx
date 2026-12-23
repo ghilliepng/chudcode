@@ -1,8 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  BarChart3,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
   FileCode2,
   FolderOpen,
@@ -10,6 +14,7 @@ import {
   GitBranch,
   GitCommit,
   Monitor,
+  Pencil,
   Plug,
   RefreshCw,
   SlidersHorizontal,
@@ -21,19 +26,25 @@ import type {
   ContextCategoryRow,
   GitInfo,
   Project,
-  ProviderId,
   Session,
   SessionContextBreakdown,
   UsageAnalyticsResponse,
   UsageLedgerEntry,
 } from '../../shared/types';
-import {
-  formatCountdown,
-  formatTokens,
-  getWindowStartAndNextReset,
-} from '../../shared/pricing';
+import { formatTokens } from '../../shared/pricing';
+import { getProjectDisplayName } from '../../shared/projectName';
 import { autoCompactWindow, modelContextWindow } from '../../shared/autoCompact';
+import type { UnreadBadgeState } from '../../shared/threadList';
+import { buildLineageTree } from '../../shared/lineage';
 import { IdleCompactControls, IdleCompactNotice } from './IdleCompactControls';
+import { LineageSection } from './LineageSection';
+import {
+  USAGE_BAR_CRITICAL_PCT,
+  buildProviderUsageBlocks,
+  formatCompactResetCountdown,
+  formatSlotPercent,
+  resolveUsageBarColor,
+} from './usage/statusCardUsage';
 
 export interface InspectorPanelProps {
   activeTab: 'overview' | 'git';
@@ -49,9 +60,11 @@ export interface InspectorPanelProps {
   settings: AppSettings;
   onRefreshGit: () => void;
   onRefreshContext: () => void;
+  onRefreshUsage?: () => void;
   onCompactSession: () => Promise<void>;
   onUpdateSettings?: (patch: Partial<AppSettings>) => void | Promise<void>;
   onOpenFolderInExplorer: (path: string) => void;
+  onRenameProject?: (project: Project) => void;
   fileBrowserOpen?: boolean;
   onToggleFileBrowser?: () => void;
   onAddWorktreeAsProject: (worktreePath: string) => void;
@@ -63,10 +76,19 @@ export interface InspectorPanelProps {
   onGetDiff: (filePath?: string) => Promise<string>;
   onCommit: (message: string) => Promise<{ ok: boolean; output: string }>;
   requestedDiffFile?: { path: string; nonce: number } | null;
+  /** Lineage data for the currently selected conversation (root + non-archived descendants). */
+  lineageSessions?: readonly Session[];
+  openLineageSessionId?: string | null;
+  pendingConfirmSessionIds?: ReadonlySet<string>;
+  unreadBySession?: Record<string, UnreadBadgeState>;
+  onOpenLineageAgent?: (sessionId: string, opts?: { fullSize?: boolean }) => void;
+  onStopLineageAgent?: (sessionId: string) => void;
+  onSelectParentSession?: (sessionId: string) => void;
+  onToggleLineagePanel?: () => void;
 }
 
 const CONTEXT_COLORS: Record<ContextCategoryRow['id'], string> = {
-  messages: '#3b82f6',
+  messages: 'var(--accent)',
   system_tools: '#f97316',
   mcp_tools: '#10b981',
   system_prompt: '#eab308',
@@ -81,6 +103,20 @@ const CONTEXT_COLORS: Record<ContextCategoryRow['id'], string> = {
   system_tools_deferred: '#64748b',
 };
 
+const COLLAPSED_STORAGE_KEY = 'chudcode.statusCardCollapsed';
+const NARROW_AUTO_COLLAPSE_WIDTH = 1320;
+
+function readInitialCollapsed(): boolean {
+  try {
+    const saved = localStorage.getItem(COLLAPSED_STORAGE_KEY);
+    if (saved === '1') return true;
+    if (saved === '0') return false;
+  } catch {
+    // ignore
+  }
+  return typeof window !== 'undefined' && window.innerWidth < NARROW_AUTO_COLLAPSE_WIDTH;
+}
+
 function formatCtxTokens(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0';
   if (n >= 1_000_000) {
@@ -93,6 +129,8 @@ function formatCtxTokens(n: number): string {
   }
   return String(Math.round(n));
 }
+
+type ExpandedDrawer = null | 'environment' | 'git';
 
 const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
   activeTab,
@@ -108,9 +146,11 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
   settings,
   onRefreshGit,
   onRefreshContext,
+  onRefreshUsage,
   onCompactSession,
   onUpdateSettings,
   onOpenFolderInExplorer,
+  onRenameProject,
   fileBrowserOpen,
   onToggleFileBrowser,
   onAddWorktreeAsProject,
@@ -122,19 +162,79 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
   onGetDiff,
   onCommit,
   requestedDiffFile,
+  lineageSessions,
+  openLineageSessionId,
+  pendingConfirmSessionIds,
+  unreadBySession,
+  onOpenLineageAgent,
+  onStopLineageAgent,
+  onSelectParentSession,
+  onToggleLineagePanel,
 }) => {
+  const [collapsed, setCollapsed] = useState<boolean>(readInitialCollapsed);
+  const manualCollapseOverrideRef = useRef<boolean>(false);
+
+  // On narrow windows (< 1180px), gracefully tuck into the compact pill unless the user manually toggled it
+  useEffect(() => {
+    const onResize = () => {
+      if (manualCollapseOverrideRef.current) return;
+      if (window.innerWidth < NARROW_AUTO_COLLAPSE_WIDTH) {
+        setCollapsed(true);
+      } else {
+        try {
+          if (localStorage.getItem(COLLAPSED_STORAGE_KEY) !== '1') setCollapsed(false);
+        } catch {
+          setCollapsed(false);
+        }
+      }
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const [openDrawer, setOpenDrawer] = useState<ExpandedDrawer>(
+    activeTab === 'git' ? 'git' : null
+  );
+  const [expandedProvider, setExpandedProvider] = useState<
+    'claude' | 'antigravity' | 'codex' | null
+  >(null);
   const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
   const [diffText, setDiffText] = useState<string>('');
   const [commitMsg, setCommitMsg] = useState('');
   const [commitStatus, setCommitStatus] = useState<string | null>(null);
   const [expandedCtxGroups, setExpandedCtxGroups] = useState<Record<string, boolean>>({});
+  const [contextBreakdownOpen, setContextBreakdownOpen] = useState(false);
   const [compacting, setCompacting] = useState(false);
   const [autoCompactEditorOpen, setAutoCompactEditorOpen] = useState(false);
   const [draftAutoCompactPct, setDraftAutoCompactPct] = useState<number | null | undefined>(undefined);
 
+  const toggleCollapsed = () => {
+    manualCollapseOverrideRef.current = true;
+    setCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(COLLAPSED_STORAGE_KEY, next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const toggleDrawer = (target: Exclude<ExpandedDrawer, null>) => {
+    setOpenDrawer((cur) => {
+      const next = cur === target ? null : target;
+      onTabChange(next === 'git' ? 'git' : 'overview');
+      return next;
+    });
+  };
+
+  // When a diff file is clicked from the chat transcript, ensure the card is visible and open Git diff
   useEffect(() => {
     if (!requestedDiffFile?.path) return;
     let active = true;
+    setCollapsed(false);
+    setOpenDrawer('git');
     setSelectedDiffFile(requestedDiffFile.path);
     setDiffText('Loading diff...');
     void onGetDiff(requestedDiffFile.path).then((txt) => {
@@ -161,7 +261,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
               : line.startsWith('-') && !line.startsWith('---')
                 ? 'text-rose-300 bg-rose-500/10'
                 : line.startsWith('@@')
-                  ? 'text-sky-300'
+                  ? 'text-brand-300'
                   : 'text-slate-400'
           }
         >
@@ -171,65 +271,38 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
     [diffText]
   );
 
-  // Use the deduplicated off-thread analytics limits when loaded, falling back to live ledger
-  // Live clock tick (every 30s) so budget reset countdowns tick down smoothly even while idle
+  // Live clock tick (every 15s while open) so reset countdowns stay fresh without unnecessary work when collapsed
   const [nowTick, setNowTick] = useState(() => Date.now());
   const usageCapturedAtRef = useRef<number>(Date.now());
+  const wasCollapsedRef = useRef<boolean>(collapsed);
   useEffect(() => {
     usageCapturedAtRef.current = Date.now();
     setNowTick(Date.now());
   }, [usageSummary]);
   useEffect(() => {
-    const id = window.setInterval(() => setNowTick(Date.now()), 30_000);
+    const justOpened = wasCollapsedRef.current && !collapsed;
+    wasCollapsedRef.current = collapsed;
+    if (collapsed) return;
+    setNowTick(Date.now());
+    if (justOpened && onRefreshUsage && Date.now() - usageCapturedAtRef.current >= 60_000) {
+      onRefreshUsage();
+    }
+    const id = window.setInterval(() => setNowTick(Date.now()), 15_000);
     return () => window.clearInterval(id);
-  }, []);
+  }, [collapsed, onRefreshUsage]);
 
-  const providerStats = useMemo(() => {
-    const now = new Date(nowTick);
-    const providers: ProviderId[] = ['claude', 'antigravity'];
-    if (settings.budgets.codex && usageSummary?.limits.some((l) => l.provider === 'codex')) providers.push('codex');
-    return providers.map((prov) => {
-      const cfg = settings.budgets[prov];
-      const { windowStart, nextReset } = getWindowStartAndNextReset(cfg, now);
-      const limitBar = usageSummary?.limits.find((l) => l.id === `${prov}:main`);
-
-      if (limitBar) {
-        const pct = Math.max(0, Math.min(100, 100 - limitBar.pctLeft));
-        const barResetAt =
-          typeof limitBar.resetAt === 'number' && limitBar.resetAt > 0
-            ? limitBar.resetAt
-            : limitBar.resetInMs > 0
-              ? usageCapturedAtRef.current + limitBar.resetInMs
-              : nextReset;
-        return {
-          provider: prov,
-          cfg,
-          windowStart,
-          nextReset: barResetAt,
-          windowUsd: limitBar.usedUsd,
-          windowTokens: limitBar.usedTokens,
-          pct,
-        };
-      }
-
-      const entries = ledger.filter((e) => e.provider === prov && e.timestamp >= windowStart);
-      const windowUsd = entries.reduce((sum, e) => sum + e.costUsd, 0);
-      const windowTokens = entries.reduce(
-        (sum, e) => sum + e.inputTokens + e.outputTokens + e.cacheReadTokens + e.cacheWriteTokens,
-        0
-      );
-      const pct = cfg.budgetCapUsd > 0 ? Math.min(100, (windowUsd / cfg.budgetCapUsd) * 100) : 0;
-      return {
-        provider: prov,
-        cfg,
-        windowStart,
-        nextReset,
-        windowUsd,
-        windowTokens,
-        pct,
-      };
-    });
-  }, [ledger, settings.budgets, usageSummary, nowTick]);
+  // Build real usage blocks for Claude (Session, Weekly, Fable), Gemini, and GPT (Codex) from live usageSummary/ledger
+  const providerUsageBlocks = useMemo(
+    () =>
+      buildProviderUsageBlocks({
+        usageSummary,
+        ledger,
+        settings,
+        nowTick,
+        usageCapturedAt: usageCapturedAtRef.current,
+      }),
+    [ledger, settings, usageSummary, nowTick]
+  );
 
   // Fallback instant context breakdown before live /context finishes
   const effectiveContext: SessionContextBreakdown = useMemo(() => {
@@ -411,703 +484,297 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
     }
   };
 
+  const ctxPct = displayContext.breakdown.usedPct;
+  const aheadCount = gitInfo?.ahead ?? 0;
+  const behindCount = gitInfo?.behind ?? 0;
+  const changedCount = gitInfo?.changedFiles.length ?? 0;
+  const isWideExpanded = openDrawer === 'git';
+  const isResting =
+    openDrawer === null &&
+    expandedProvider === null &&
+    !contextBreakdownOpen &&
+    !autoCompactEditorOpen;
+
+  const runningLineageCount = useMemo(() => {
+    if (!session || !lineageSessions?.length) return 0;
+    return buildLineageTree({
+      sessions: lineageSessions,
+      selectedSessionId: session.id,
+      pendingConfirmSessionIds,
+    }).runningCount;
+  }, [session, lineageSessions, pendingConfirmSessionIds]);
+
+  // Minimized floating pill (useful on narrow windows or when user collapses the card)
+  if (collapsed) {
+    return (
+      <div className="absolute top-3 right-4 z-30 select-none">
+        <button
+          type="button"
+          onClick={toggleCollapsed}
+          className="floating-theme-card flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-[12.5px] hover:brightness-110 transition-all"
+          title="Expand status card"
+        >
+          <span
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              runningLineageCount > 0 || session?.status === 'running'
+                ? 'bg-brand-400 animate-pulse'
+                : 'bg-emerald-400'
+            }`}
+          />
+          <span className="font-medium truncate max-w-[120px]">
+            {project ? getProjectDisplayName(project) : 'Environment'}
+          </span>
+          {runningLineageCount > 0 && (
+            <span className="text-brand-300 font-medium tabular-nums text-[11.5px] shrink-0">
+              {runningLineageCount} running
+            </span>
+          )}
+          {gitInfo?.isRepo && (
+            <span className="text-slate-400 font-mono text-[11.5px] truncate max-w-[85px]">
+              {gitInfo.branch}
+            </span>
+          )}
+          <span className="text-slate-300 tabular-nums text-[12px]">
+            {ctxPct}%
+          </span>
+          <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+        </button>
+      </div>
+    );
+  }
+
   return (
     <aside
-      style={{ backgroundColor: 'var(--sidebar-bg)' }}
-      className="w-[310px] shrink-0 h-full flex flex-col border-l border-white/[0.07] select-none"
+      aria-label="Workspace status"
+      className={`floating-theme-card absolute top-3 right-4 z-30 flex flex-col rounded-[16px] border overflow-hidden select-none max-w-[calc(100%-24px)] max-h-[calc(100%-24px)] ${
+        isWideExpanded ? 'w-[clamp(296px,17.5vw,396px)]' : 'w-[clamp(242px,15vw,362px)]'
+      }`}
     >
-      {/* Tabs */}
-      <div className="grid grid-cols-2 gap-1 p-2 border-b border-white/[0.07] text-[13px]">
-        {(['overview', 'git'] as const).map((tab) => (
-          <button
-            key={tab}
-            type="button"
-            onClick={() => onTabChange(tab)}
-            style={
-              activeTab === tab
-                ? {
-                    backgroundColor: 'rgba(255,255,255,0.09)',
-                    color: '#fff',
-                  }
-                : undefined
-            }
-            className={`py-1.5 rounded-md capitalize font-medium transition-colors ${
-              activeTab === tab ? '' : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]'
-            }`}
-          >
-            {tab === 'git' && gitInfo?.changedFiles.length
-              ? `Git (${gitInfo.changedFiles.length})`
-              : tab}
-          </button>
-        ))}
-      </div>
+      <div
+        className={`overflow-y-auto px-4 py-3 flex flex-col text-[13px] ${
+          isResting ? 'min-h-[min(39vh,420px)] justify-between gap-2' : 'space-y-2.5'
+        }`}
+      >
+        {/* Environment Header + Current Project & Branch */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => toggleDrawer('environment')}
+              className="flex items-center gap-2 min-w-0 text-left text-slate-200 hover:text-white transition-colors"
+              title="Toggle environment, remote control, connectors & tools"
+            >
+              <Monitor className="w-4 h-4 text-slate-400 shrink-0" />
+              <span className="text-[13.5px] font-medium truncate text-strong">Environment</span>
+              {settings.remoteControl?.enabled && (
+                <Smartphone
+                  className="w-3.5 h-3.5 text-emerald-400 shrink-0"
+                  aria-label="Remote Control active"
+                />
+              )}
+              {openDrawer === 'environment' && (
+                <ChevronUp className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              )}
+            </button>
 
-      {/* Tab Body */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-4 text-[13px]">
-        {activeTab === 'overview' && (
-          <>
-            {/* Environment Section (matches Claude Code Desktop right panel) */}
-            <section className="space-y-2">
-              <div className="text-[11.5px] uppercase tracking-wider text-slate-500 font-semibold">
-                Environment
-              </div>
-              <div className="rounded-lg bg-white/[0.03] border border-white/[0.07] p-2.5 space-y-2">
-                <div className="flex items-center justify-between text-slate-300">
-                  <span className="flex items-center gap-2">
-                    <Monitor className="w-3.5 h-3.5 text-slate-400" />
-                    <span>This computer</span>
-                  </span>
-                  <span className="w-2 h-2 rounded-full bg-emerald-400" title="Active" />
-                </div>
+            <button
+              type="button"
+              onClick={toggleCollapsed}
+              className="p-1 rounded-md hover:bg-white/10 text-slate-400 hover:text-white transition-colors shrink-0"
+              title="Collapse status card"
+              aria-label="Collapse status card"
+            >
+              <ChevronDown className="w-4 h-4" />
+            </button>
+          </div>
 
-                {project && (
-                  <div className="flex items-center justify-between gap-2 text-slate-300">
-                    <button
-                      type="button"
-                      onClick={() => onOpenFolderInExplorer(project.path)}
-                      className="flex items-center gap-2 truncate hover:text-white text-left min-w-0"
-                      title={`Open ${project.path} in Explorer`}
-                    >
-                      <FolderOpen className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span className="truncate">{project.name}</span>
-                    </button>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {gitInfo?.headShort && (
-                        <span className="text-[10.5px] font-mono text-slate-500">
-                          {gitInfo.headShort}
-                        </span>
-                      )}
-                      {onToggleFileBrowser && (
-                        <button
-                          type="button"
-                          onClick={onToggleFileBrowser}
-                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[11px] transition-colors ${
-                            fileBrowserOpen
-                              ? 'bg-amber-400/15 border-amber-300/35 text-amber-200'
-                              : 'bg-white/[0.05] hover:bg-white/[0.11] border-white/[0.1] text-slate-300 hover:text-white'
-                          }`}
-                          title={
-                            fileBrowserOpen
-                              ? 'Hide in-app file browser (Ctrl+Shift+E)'
-                              : 'Browse project files in-app (Ctrl+Shift+E)'
-                          }
-                        >
-                          <FolderTree className="w-3 h-3" />
-                          <span>Browse</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {gitInfo?.isRepo && (
-                  <div className="flex items-center justify-between text-slate-300">
-                    <span className="flex items-center gap-2 truncate">
-                      <GitBranch className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
-                      <span className="font-mono truncate">{gitInfo.branch}</span>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={onRefreshGit}
-                      className="p-1 rounded hover:bg-white/10 text-slate-400"
-                      title="Refresh Git state"
-                    >
-                      <RefreshCw className="w-3 h-3" />
-                    </button>
-                  </div>
-                )}
-
-                {onToggleRemoteControl && (
-                  <div className="flex items-center justify-between gap-2 pt-0.5 text-slate-300">
-                    <button
-                      type="button"
-                      onClick={onOpenRemoteSettings}
-                      className="flex items-center gap-2 truncate hover:text-white text-left"
-                      title="Open Remote Control QR code & settings"
-                    >
-                      <Smartphone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span className="truncate">Remote Control</span>
-                      {settings.remoteControl?.enabled && remoteClientCount > 0 && (
-                        <span className="text-[10.5px] font-mono text-emerald-300 shrink-0">
-                          · {remoteClientCount}
-                        </span>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={Boolean(settings.remoteControl?.enabled)}
-                      onClick={onToggleRemoteControl}
-                      style={
-                        settings.remoteControl?.enabled
-                          ? { backgroundColor: 'var(--accent)' }
-                          : undefined
-                      }
-                      className={`relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full transition-colors ${
-                        settings.remoteControl?.enabled ? '' : 'bg-white/[0.16]'
-                      }`}
-                      title={
-                        settings.remoteControl?.enabled
-                          ? 'Turn off Remote Control'
-                          : 'Enable Mobile Remote Control'
-                      }
-                    >
-                      <span
-                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
-                          settings.remoteControl?.enabled ? 'translate-x-[15px]' : 'translate-x-0.5'
-                        }`}
-                      />
-                    </button>
-                  </div>
-                )}
-              </div>
-            </section>
-
-            {/* Context Window Breakdown */}
-            <section className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11.5px] uppercase tracking-wider text-slate-500 font-semibold">
-                  Context
-                </span>
-                <div className="flex items-center gap-1">
-                  {onUpdateSettings && (
-                    <button
-                      type="button"
-                      onClick={() => setAutoCompactEditorOpen((o) => !o)}
-                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10.5px] font-medium transition-colors ${
-                        autoCompactEditorOpen
-                          ? 'bg-amber-400/15 border-amber-300/35 text-amber-200'
-                          : activeAutoCompactPct !== null
-                            ? 'bg-white/[0.07] border-white/[0.14] text-slate-200 hover:bg-white/[0.12]'
-                            : 'bg-white/[0.04] border-white/[0.08] text-slate-400 hover:text-slate-200 hover:bg-white/[0.09]'
-                      }`}
-                      title="Configure when auto-compact triggers"
-                    >
-                      <SlidersHorizontal className="w-2.5 h-2.5" />
-                      <span>
-                        {activeAutoCompactPct === null
-                          ? 'Auto'
-                          : activeAutoCompactPct === 0
-                            ? 'Auto off'
-                            : `Auto ${activeAutoCompactPct}%`}
-                      </span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={onRefreshContext}
-                    className="p-1 rounded hover:bg-white/10 text-slate-500 hover:text-slate-300"
-                    title="Refresh context breakdown"
-                  >
-                    <RefreshCw className={`w-3 h-3 ${contextLoading ? 'animate-spin text-slate-300' : ''}`} />
-                  </button>
-                </div>
-              </div>
-
-              <IdleCompactNotice settings={settings} onUpdateSettings={onUpdateSettings} />
-
-              {(() => {
-                const ctx = displayContext.breakdown;
-                const activeRows = ctx.categories.filter((c) => c.group === 'active');
-                const reserveRows = ctx.categories.filter((c) => c.group === 'reserve');
-                const deferredRows = ctx.categories.filter((c) => c.group === 'deferred');
-                const activeSegments = activeRows.filter((c) => c.tokens > 0);
-                const bufferRow = reserveRows.find((c) => c.id === 'autocompact_buffer');
-                const bufferWidthPct =
-                  bufferRow && bufferRow.tokens > 0
-                    ? Math.max(0.6, Math.min(80, (bufferRow.tokens / Math.max(1, ctx.maxTokens)) * 100))
-                    : 0;
-                const detailSections: {
-                  key: 'mcp_tools' | 'memory_files' | 'skills' | 'custom_agents';
-                  label: string;
-                  items: SessionContextBreakdown['details']['mcpTools'];
-                }[] = (
-                  [
-                    { key: 'mcp_tools' as const, label: 'MCP tools', items: ctx.details.mcpTools },
-                    { key: 'memory_files' as const, label: 'Memory files', items: ctx.details.memoryFiles },
-                    { key: 'custom_agents' as const, label: 'Custom agents', items: ctx.details.customAgents },
-                    { key: 'skills' as const, label: 'Skills', items: ctx.details.skills },
-                  ]
-                ).filter((s) => s.items.length > 0);
-
-                const detailCountMap: Record<string, number> = {
-                  mcp_tools: ctx.details.mcpTools.length,
-                  memory_files: ctx.details.memoryFiles.length,
-                  skills: ctx.details.skills.length,
-                  custom_agents: ctx.details.customAgents.length,
-                };
-                const sliderVal =
-                  typeof activeAutoCompactPct === 'number' && activeAutoCompactPct >= 20
-                    ? activeAutoCompactPct
-                    : Math.min(95, Math.max(20, displayContext.defaultTriggerPct));
-
-                return (
-                  <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3 space-y-2.5">
-                    {/* Top Summary Line */}
-                    <div className="flex items-baseline justify-between gap-2">
-                      <span className="font-semibold text-white text-[13px]">
-                        {ctx.usedPct}% used
-                      </span>
-                      <span className="font-mono text-[12px] text-slate-400">
-                        {formatCtxTokens(ctx.usedTokens)} /{' '}
-                        {formatCtxTokens(ctx.maxTokens)}
-                      </span>
-                    </div>
-
-                    {/* Multi-segment Context Bar + Right-Anchored Reserve + Threshold Marker */}
-                    <div className="relative py-0.5">
-                      <div className="relative h-1.5 rounded-full bg-white/[0.08] overflow-hidden flex gap-[1px]">
-                        {bufferWidthPct > 0 && (
-                          <div
-                            className="pointer-events-none absolute top-0 bottom-0 right-0 transition-all duration-150"
-                            style={{
-                              width: `${bufferWidthPct}%`,
-                              backgroundColor: 'rgba(113, 113, 122, 0.45)',
-                            }}
-                            title={
-                              bufferRow
-                                ? `${bufferRow.label}: ${formatCtxTokens(bufferRow.tokens)} (${bufferRow.pct ?? 0}%)`
-                                : undefined
-                            }
-                          />
-                        )}
-                        {activeSegments.map((seg) => {
-                          const widthPct = Math.max(
-                            0.6,
-                            Math.min(100, (seg.tokens / Math.max(1, ctx.maxTokens)) * 100)
-                          );
-                          return (
-                            <div
-                              key={seg.id}
-                              className="relative z-10 h-full transition-all duration-300"
-                              style={{
-                                width: `${widthPct}%`,
-                                backgroundColor: CONTEXT_COLORS[seg.id],
-                              }}
-                              title={`${seg.label}: ${formatCtxTokens(seg.tokens)} (${seg.pct ?? 0}%)`}
-                            />
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    {/* Active Category Rows */}
-                    <div className="space-y-1.5 text-[12.5px]">
-                      {activeRows.map((row) => {
-                        const canExpand =
-                          Boolean(row.expandableGroup) &&
-                          (detailCountMap[row.expandableGroup!] || 0) > 0;
-                        return (
-                          <div
-                            key={`${row.id}:${row.label}`}
-                            className="flex items-center justify-between gap-2"
-                          >
-                            <span className="flex items-center gap-2 min-w-0">
-                              <span
-                                className="w-2.5 h-2.5 rounded-[3px] shrink-0"
-                                style={{ backgroundColor: CONTEXT_COLORS[row.id] }}
-                              />
-                              {canExpand ? (
-                                <button
-                                  type="button"
-                                  onClick={() => toggleCtxGroup(row.expandableGroup!)}
-                                  className="text-slate-300 hover:text-white truncate underline decoration-dotted decoration-slate-500/80 underline-offset-[3px] text-left"
-                                >
-                                  {row.label}
-                                </button>
-                              ) : (
-                                <span className="text-slate-300 truncate">{row.label}</span>
-                              )}
-                            </span>
-                            <span className="flex items-center gap-2.5 shrink-0 font-mono tabular-nums">
-                              <span className="text-slate-400">{formatCtxTokens(row.tokens)}</span>
-                              <span className="text-white font-medium w-[38px] text-right">
-                                {row.pct === null ? '—' : `${row.pct.toFixed(1)}%`}
-                              </span>
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    {/* Autocompact Buffer, Free Space & Deferred Rows */}
-                    {(reserveRows.length > 0 || deferredRows.length > 0) && (
-                      <div className="pt-2 border-t border-white/[0.06] space-y-1.5 text-[12.5px]">
-                        {reserveRows.map((row) => (
-                          <div
-                            key={`${row.id}:${row.label}`}
-                            className="flex items-center justify-between gap-2"
-                          >
-                            <span className="flex items-center gap-2 min-w-0">
-                              <span
-                                className={`w-2.5 h-2.5 rounded-[3px] shrink-0 ${
-                                  row.id === 'free_space' ? 'border border-white/15' : ''
-                                }`}
-                                style={{ backgroundColor: CONTEXT_COLORS[row.id] }}
-                              />
-                              {row.id === 'autocompact_buffer' && onUpdateSettings ? (
-                                <button
-                                  type="button"
-                                  onClick={() => setAutoCompactEditorOpen((o) => !o)}
-                                  className="text-slate-400 hover:text-slate-200 truncate underline decoration-dotted decoration-slate-600 underline-offset-[3px] text-left"
-                                  title="Click to change auto-compact threshold"
-                                >
-                                  {row.label}
-                                </button>
-                              ) : (
-                                <span className="text-slate-400 truncate">{row.label}</span>
-                              )}
-                            </span>
-                            <span className="flex items-center gap-2.5 shrink-0 font-mono tabular-nums">
-                              <span className="text-slate-400">{formatCtxTokens(row.tokens)}</span>
-                              <span className="text-slate-200 font-medium w-[38px] text-right">
-                                {row.pct === null ? '—' : `${row.pct.toFixed(1)}%`}
-                              </span>
-                            </span>
-                          </div>
-                        ))}
-
-                        {deferredRows.map((row) => (
-                          <div
-                            key={`${row.id}:${row.label}`}
-                            className="flex items-center justify-between gap-2"
-                          >
-                            <span className="flex items-center gap-2 min-w-0">
-                              <span
-                                className="w-2.5 h-2.5 rounded-[3px] shrink-0"
-                                style={{ backgroundColor: CONTEXT_COLORS[row.id] }}
-                              />
-                              <span className="text-slate-400 truncate">{row.label}</span>
-                            </span>
-                            <span className="flex items-center gap-2.5 shrink-0 font-mono tabular-nums">
-                              <span className="text-slate-400">{formatCtxTokens(row.tokens)}</span>
-                              <span className="text-slate-500 w-[38px] text-right">—</span>
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    {/* Expandable Detail Lists (MCP tools, Memory files, Custom agents, Skills) */}
-                    {detailSections.length > 0 && (
-                      <div className="pt-1.5 space-y-1 text-[12.5px]">
-                        {detailSections.map((sec) => {
-                          const open = Boolean(expandedCtxGroups[sec.key]);
-                          return (
-                            <div key={sec.key}>
-                              <button
-                                type="button"
-                                onClick={() => toggleCtxGroup(sec.key)}
-                                className="w-full flex items-center justify-between gap-2 py-0.5 text-slate-300 hover:text-white transition-colors"
-                              >
-                                <span className="flex items-center gap-1.5">
-                                  {open ? (
-                                    <ChevronDown className="w-3 h-3 text-slate-500" />
-                                  ) : (
-                                    <ChevronRight className="w-3 h-3 text-slate-500" />
-                                  )}
-                                  <span>{sec.label}</span>
-                                </span>
-                                <span className="font-mono text-[12px] text-slate-400">
-                                  {sec.items.length}
-                                </span>
-                              </button>
-                              {open && (
-                                <div className="mt-1 ml-4 pl-2 border-l border-white/[0.08] max-h-36 overflow-y-auto space-y-1 py-0.5">
-                                  {sec.items.map((item, idx) => (
-                                    <div
-                                      key={`${item.name}:${idx}`}
-                                      className="flex items-center justify-between gap-2 text-[11.5px]"
-                                    >
-                                      <span className="truncate text-slate-300" title={item.detail ? `${item.name} (${item.detail})` : item.name}>
-                                        {item.name}
-                                      </span>
-                                      <span className="font-mono text-slate-500 shrink-0">
-                                        {item.tokens > 0 ? formatCtxTokens(item.tokens) : item.detail || ''}
-                                      </span>
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {/* Inline Auto-Compact Threshold Controls */}
-                    {autoCompactEditorOpen && onUpdateSettings && (
-                      <div className="rounded-lg bg-black/25 border border-white/[0.09] p-2.5 space-y-2">
-                        <div className="flex items-center justify-between gap-2 text-[11.5px]">
-                          <span className="text-slate-300 font-medium">Max context</span>
-                          <span className="font-mono text-amber-200 font-semibold">
-                            {activeAutoCompactPct === null
-                              ? `Default (~${displayContext.defaultTriggerPct}%)`
-                              : activeAutoCompactPct === 0
-                                ? 'Off'
-                                : `${activeAutoCompactPct}% · ${formatCtxTokens(displayContext.triggerTokens)}`}
-                          </span>
-                        </div>
-
-                        <div className="flex items-center gap-2">
-                          <span className="text-[10px] font-mono text-slate-500">20%</span>
-                          <input
-                            type="range"
-                            min={20}
-                            max={95}
-                            step={1}
-                            value={sliderVal}
-                            onChange={(e) => setDraftAutoCompactPct(Number(e.target.value))}
-                            onPointerUp={(e) =>
-                              commitAutoCompactPct(Number((e.target as HTMLInputElement).value))
-                            }
-                            onKeyUp={(e) =>
-                              commitAutoCompactPct(Number((e.target as HTMLInputElement).value))
-                            }
-                            onBlur={() => {
-                              if (draftAutoCompactPct !== undefined) {
-                                commitAutoCompactPct(draftAutoCompactPct);
-                              }
-                            }}
-                            style={{ accentColor: 'var(--accent)' }}
-                            className="flex-1 h-1.5 cursor-pointer"
-                            aria-label="Auto-compact threshold percentage"
-                          />
-                          <span className="text-[10px] font-mono text-slate-500">95%</span>
-                        </div>
-
-                        <div className="flex flex-wrap gap-1">
-                          {[50, 65, 75, 85].map((preset) => {
-                            const selected = activeAutoCompactPct === preset;
-                            return (
-                              <button
-                                key={preset}
-                                type="button"
-                                onClick={() => commitAutoCompactPct(preset)}
-                                className={`px-1.5 py-0.5 rounded text-[11px] font-mono border transition-colors ${
-                                  selected
-                                    ? 'bg-amber-400/20 border-amber-300/40 text-amber-100'
-                                    : 'bg-white/[0.04] hover:bg-white/[0.1] border-white/[0.08] text-slate-300'
-                                }`}
-                              >
-                                {preset}%
-                              </button>
-                            );
-                          })}
-                          <button
-                            type="button"
-                            onClick={() => commitAutoCompactPct(null)}
-                            className={`px-1.5 py-0.5 rounded text-[11px] border transition-colors ${
-                              activeAutoCompactPct === null
-                                ? 'bg-amber-400/20 border-amber-300/40 text-amber-100'
-                                : 'bg-white/[0.04] hover:bg-white/[0.1] border-white/[0.08] text-slate-300'
-                            }`}
-                          >
-                            Default
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => commitAutoCompactPct(0)}
-                            className={`px-1.5 py-0.5 rounded text-[11px] border transition-colors ${
-                              activeAutoCompactPct === 0
-                                ? 'bg-rose-500/20 border-rose-400/40 text-rose-200'
-                                : 'bg-white/[0.04] hover:bg-white/[0.1] border-white/[0.08] text-slate-400 hover:text-slate-200'
-                            }`}
-                          >
-                            Off
-                          </button>
-                        </div>
-
-                        <div className="text-[10.5px] text-slate-400 leading-snug">
-                          {activeAutoCompactPct === 0
-                            ? 'Auto-compact disabled. Use "Compact session" or /compact manually.'
-                            : activeAutoCompactPct === null
-                              ? `Uses CLI default (~${displayContext.defaultTriggerPct}%, ${formatCtxTokens(displayContext.defaultBufferTokens)} reserve).`
-                              : `Context is capped at ${formatCtxTokens(displayContext.triggerTokens)} (${activeAutoCompactPct}% of the model's window). Claude compacts just before that, and first compacts a large chat resumed after an hour idle.`}
-                        </div>
-                        <IdleCompactControls settings={settings} session={session} onUpdateSettings={onUpdateSettings} />
-                      </div>
-                    )}
-
-                    {/* Footer: Remaining Until Auto-Compact + Compact Session Button */}
-                    <div className="pt-2 border-t border-white/[0.06] flex items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => onUpdateSettings && setAutoCompactEditorOpen((o) => !o)}
-                        className={`text-[12px] truncate text-left transition-colors ${
-                          displayContext.overThreshold
-                            ? 'text-amber-300 hover:text-amber-200'
-                            : 'text-slate-400 hover:text-slate-200'
-                        }`}
-                        title="Click to adjust auto-compact threshold"
-                      >
-                        {activeAutoCompactPct === 0
-                          ? 'Auto-compact off'
-                          : displayContext.overThreshold && typeof activeAutoCompactPct === 'number'
-                            ? `Over ${activeAutoCompactPct}% threshold`
-                            : `${formatCtxTokens(ctx.untilAutoCompactTokens)} until auto-compact`}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!session || session.status === 'running' || compacting}
-                        onClick={async () => {
-                          setCompacting(true);
-                          try {
-                            await onCompactSession();
-                          } finally {
-                            setCompacting(false);
-                          }
-                        }}
-                        className="px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-[12px] font-medium text-slate-200 transition-colors shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
-                      >
-                        {compacting ? 'Compacting...' : 'Compact session'}
-                      </button>
-                    </div>
-                  </div>
-                );
-              })()}
-            </section>
-
-            {/* Usage & Limits (unified per-provider multi-window cards) */}
-            <section className="space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-[11.5px] uppercase tracking-wider text-slate-500 font-semibold">
-                  Usage &amp; Limits
-                </span>
+          <div className="flex items-center justify-between gap-2 text-[13px]">
+            {project ? (
+              <div className="group/envproj flex items-center gap-1 min-w-0">
                 <button
                   type="button"
-                  onClick={onOpenUsageDashboard}
-                  style={{ color: 'var(--accent)' }}
-                  className="text-[12px] hover:underline"
+                  onClick={() => onOpenFolderInExplorer(project.path)}
+                  className="flex items-center gap-2 min-w-0 text-slate-100 hover:text-white text-left transition-colors"
+                  title={`Open ${project.path} in Explorer`}
                 >
-                  Full Usage &amp; Limits →
+                  <FolderOpen className="w-4 h-4 text-slate-400 shrink-0" />
+                  <span className="truncate font-medium">{getProjectDisplayName(project)}</span>
+                </button>
+                {onRenameProject && (
+                  <button
+                    type="button"
+                    onClick={() => onRenameProject(project)}
+                    className="opacity-0 group-hover/envproj:opacity-100 focus:opacity-100 p-1 rounded hover:bg-white/10 text-slate-400 hover:text-white transition-opacity shrink-0"
+                    title="Rename project (display only)"
+                    aria-label="Rename project"
+                  >
+                    <Pencil className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            ) : (
+              <span className="flex items-center gap-2 min-w-0 text-slate-400">
+                <FolderOpen className="w-4 h-4 text-slate-500 shrink-0" />
+                <span className="truncate">No folder</span>
+              </span>
+            )}
+
+            <div className="flex items-center gap-2 shrink-0">
+              {gitInfo?.isRepo && (
+                <button
+                  type="button"
+                  onClick={() => toggleDrawer('git')}
+                  className="flex items-center gap-1.5 text-slate-200 hover:text-white transition-colors max-w-[116px]"
+                  title={`Branch: ${gitInfo.branch}${gitInfo.headShort ? ` (${gitInfo.headShort})` : ''} — click for Git actions`}
+                >
+                  <GitBranch className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+                  <span className="font-mono text-[12px] truncate">{gitInfo.branch}</span>
+                </button>
+              )}
+              <span
+                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                  session?.status === 'running'
+                    ? 'bg-brand-400 animate-pulse'
+                    : 'bg-emerald-400'
+                }`}
+                title={session?.status === 'running' ? 'Session running' : 'Local environment active'}
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Expandable Environment Drawer (This computer, Browse files, Remote Control, Connectors, Whiplash) */}
+        {openDrawer === 'environment' && (
+          <div className="rounded-lg bg-black/25 border border-white/[0.08] p-2.5 space-y-2.5 text-[12px]">
+            <div className="flex items-center justify-between text-slate-300">
+              <span className="flex items-center gap-1.5">
+                <Monitor className="w-3.5 h-3.5 text-slate-400" />
+                <span>This computer</span>
+              </span>
+              <span className="text-[11px] text-emerald-400">Active</span>
+            </div>
+
+            {project && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-slate-300">
+                  <button
+                    type="button"
+                    onClick={() => onOpenFolderInExplorer(project.path)}
+                    className="truncate text-[11.5px] text-slate-400 hover:text-white text-left min-w-0"
+                    title={project.path}
+                  >
+                    {project.path}
+                  </button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {onRenameProject && (
+                      <button
+                        type="button"
+                        onClick={() => onRenameProject(project)}
+                        className="px-1.5 py-0.5 rounded bg-white/[0.06] hover:bg-white/[0.12] text-[11px] text-slate-200 inline-flex items-center gap-1"
+                        title="Rename project (display only)"
+                      >
+                        <Pencil className="w-2.5 h-2.5" />
+                        <span>Rename</span>
+                      </button>
+                    )}
+                    {onToggleFileBrowser && (
+                      <button
+                        type="button"
+                        onClick={onToggleFileBrowser}
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[11px] shrink-0 transition-colors ${
+                          fileBrowserOpen
+                            ? 'bg-amber-400/15 border-amber-300/35 text-amber-200'
+                            : 'bg-white/[0.05] hover:bg-white/[0.11] border-white/[0.1] text-slate-300 hover:text-white'
+                        }`}
+                        title={
+                          fileBrowserOpen
+                            ? 'Hide in-app file browser (Ctrl+Shift+E)'
+                            : 'Browse project files in-app (Ctrl+Shift+E)'
+                        }
+                      >
+                        <FolderTree className="w-3 h-3" />
+                        <span>Browse</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {onToggleRemoteControl && (
+              <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/[0.06] text-slate-300">
+                <button
+                  type="button"
+                  onClick={onOpenRemoteSettings}
+                  className="flex items-center gap-1.5 truncate hover:text-white text-left"
+                  title="Open Remote Control QR code & settings"
+                >
+                  <Smartphone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span className="truncate">Remote Control</span>
+                  {settings.remoteControl?.enabled && remoteClientCount > 0 && (
+                    <span className="text-[10.5px] font-mono text-emerald-300 shrink-0">
+                      · {remoteClientCount}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={Boolean(settings.remoteControl?.enabled)}
+                  onClick={onToggleRemoteControl}
+                  style={
+                    settings.remoteControl?.enabled
+                      ? { backgroundColor: 'var(--accent)' }
+                      : undefined
+                  }
+                  className={`relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full transition-colors ${
+                    settings.remoteControl?.enabled ? '' : 'bg-white/[0.16]'
+                  }`}
+                  title={
+                    settings.remoteControl?.enabled
+                      ? 'Turn off Remote Control'
+                      : 'Enable Mobile Remote Control'
+                  }
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                      settings.remoteControl?.enabled ? 'translate-x-[15px]' : 'translate-x-0.5'
+                    }`}
+                  />
                 </button>
               </div>
-              <div className="space-y-2.5">
-                {providerStats.map((ps) => {
-                  const providerBars = (usageSummary?.limits || []).filter(
-                    (b) =>
-                      b.provider === ps.provider &&
-                      (!b.id.includes(':3p-') || 100 - b.pctLeft > 0)
-                  );
-                  const fallbackBar = {
-                    id: `${ps.provider}:fallback`,
-                    label: ps.cfg.windowType === 'monthly' ? 'Monthly' : 'Weekly',
-                    pctLeft: Math.max(0, 100 - ps.pct),
-                    usedTokens: ps.windowTokens,
-                    resetInMs: Math.max(0, ps.nextReset - nowTick),
-                    resetAt: ps.nextReset,
-                  };
-                  const barsToRender = providerBars.length > 0 ? providerBars : [fallbackBar];
-
-                  return (
-                    <div
-                      key={ps.provider}
-                      className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3 space-y-3"
-                    >
-                      <div className="flex items-baseline justify-between gap-2">
-                        <div className="font-semibold text-white text-[13.5px]">{ps.cfg.label}</div>
-                        <div className="text-[11.5px] text-slate-400">
-                          {ps.cfg.planName} · ${ps.cfg.monthlyFeeUsd}/mo
-                        </div>
-                      </div>
-
-                      {ps.cfg.rateLimitMessage && !(ps.cfg.rateLimitUntil && ps.cfg.rateLimitUntil <= Date.now()) && (
-                        <div className="p-2 rounded-md bg-amber-500/15 border border-amber-400/30 text-[12px] text-amber-200 flex items-start gap-1.5">
-                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-400" />
-                          <span className="break-words">{ps.cfg.rateLimitMessage}</span>
-                        </div>
-                      )}
-
-                      <div className="space-y-2.5">
-                        {barsToRender.map((bar) => {
-                          const pctUsed = Math.max(0, Math.min(100, 100 - bar.pctLeft));
-                          const shortLabel = bar.label.replace(/^(Gemini|GPT)\s*·\s*/i, '');
-                          const barResetAt =
-                            typeof bar.resetAt === 'number' && bar.resetAt > 0
-                              ? bar.resetAt
-                              : bar.resetInMs > 0
-                                ? usageCapturedAtRef.current + bar.resetInMs
-                                : 0;
-                          const remainingMs = barResetAt > 0 ? Math.max(0, barResetAt - nowTick) : 0;
-                          const justReset = barResetAt > 0 && remainingMs === 0;
-                          return (
-                            <div key={bar.id} className="space-y-1">
-                              <div className="flex items-center justify-between text-[12.5px]">
-                                <span className="text-slate-300 font-medium">{shortLabel}</span>
-                                <span className="font-mono text-white font-semibold">
-                                  {Math.round(pctUsed)}% used
-                                </span>
-                              </div>
-                              <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
-                                <div
-                                  className="h-full rounded-full transition-all duration-300"
-                                  style={{
-                                    width: `${pctUsed}%`,
-                                    backgroundColor:
-                                      pctUsed >= 95
-                                        ? '#f43f5e'
-                                        : ps.provider === 'claude'
-                                          ? '#f59e0b'
-                                          : 'var(--accent)',
-                                  }}
-                                />
-                              </div>
-                              <div className="flex items-center justify-between text-[11.5px] text-slate-400">
-                                <span className="font-mono">
-                                  {bar.usedTokens > 0 ? `${formatTokens(bar.usedTokens)} tok` : ''}
-                                </span>
-                                {remainingMs > 0 ? (
-                                  <span className="flex items-center gap-1">
-                                    <Clock className="w-2.5 h-2.5 text-slate-500" />
-                                    <span>Resets in {formatCountdown(barResetAt, nowTick)}</span>
-                                  </span>
-                                ) : justReset ? (
-                                  <span className="text-emerald-400">Resetting…</span>
-                                ) : (
-                                  <span className="text-slate-500">Idle</span>
-                                )}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
+            )}
 
             {/* Connectors / MCPs */}
-            <section className="space-y-2">
-              <div className="text-[11.5px] uppercase tracking-wider text-slate-500 font-semibold">
+            <div className="pt-1 border-t border-white/[0.06] space-y-1.5">
+              <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">
                 Connectors ({connectors.length})
               </div>
-              <div className="rounded-lg bg-white/[0.03] border border-white/[0.07] p-2.5 space-y-1.5">
-                {connectors.length === 0 ? (
-                  <div className="text-[12.5px] text-slate-500">
-                    No local MCP servers found in ~/.claude.json or ~/.gemini/config
-                  </div>
-                ) : (
-                  connectors.map((c) => (
-                    <div key={`${c.source}:${c.name}`} className="flex items-center justify-between text-slate-300">
-                      <span className="flex items-center gap-2 truncate">
+              {connectors.length === 0 ? (
+                <div className="text-[11.5px] text-slate-500">
+                  No local MCP servers found
+                </div>
+              ) : (
+                <div className="space-y-1 max-h-32 overflow-y-auto">
+                  {connectors.map((c) => (
+                    <div key={`${c.source}:${c.name}`} className="flex items-center justify-between gap-2 text-slate-300">
+                      <span className="flex items-center gap-1.5 truncate">
                         <Plug className="w-3 h-3 text-slate-500 shrink-0" />
-                        <span className="truncate">{c.name}</span>
+                        <span className="truncate text-[11.5px]">{c.name}</span>
                       </span>
-                      <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-400">
+                      <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-400 shrink-0">
                         {c.source}
                       </span>
                     </div>
-                  ))
-                )}
-              </div>
-            </section>
+                  ))}
+                </div>
+              )}
+            </div>
 
-            {/* Tempo Monitor */}
-            <section className="space-y-2">
+            {/* Whiplash Clip */}
+            <div className="pt-1 border-t border-white/[0.06] space-y-1.5">
               <div className="flex items-center justify-between">
-                <span className="text-[11.5px] uppercase tracking-wider text-slate-500 font-semibold">
+                <span className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">
                   Whiplash
                 </span>
                 <button
@@ -1133,7 +800,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                 </button>
               </div>
               {settings.showWhiplashClip !== false && (
-                <div className="rounded-lg overflow-hidden border border-white/[0.08] bg-black/40 shadow-md">
+                <div className="rounded-lg overflow-hidden border border-white/[0.08] bg-black/40">
                   <video
                     src="./whiplash.mp4"
                     autoPlay
@@ -1144,51 +811,94 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                   />
                 </div>
               )}
-            </section>
-          </>
+            </div>
+          </div>
         )}
 
-        {activeTab === 'git' && (
-          <>
+        {/* Git State Row */}
+        <div className="pt-2 border-t border-white/[0.08] flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => toggleDrawer('git')}
+            className={`flex items-center gap-1.5 min-w-0 rounded-lg px-1.5 py-1 -ml-1.5 transition-colors ${
+              openDrawer === 'git'
+                ? 'bg-white/[0.11] text-white'
+                : 'text-slate-200 hover:bg-white/[0.06] hover:text-white'
+            }`}
+            title={
+              gitInfo?.isRepo
+                ? `Git: ${gitInfo.branch} · ${changedCount} changed file${changedCount === 1 ? '' : 's'} — click to inspect & commit`
+                : 'Git status'
+            }
+          >
+            <GitCommit className="w-4 h-4 text-slate-400 shrink-0" />
+            <span className="font-medium text-[13px] text-strong">Git</span>
+            {gitInfo?.isRepo ? (
+              <span className="flex items-center gap-1 font-mono text-[12px] text-slate-300 tabular-nums">
+                <span className="inline-flex items-center gap-0.5" style={{ color: aheadCount > 0 ? 'var(--accent-secondary)' : undefined }}>
+                  <ArrowUp className="w-3 h-3" />
+                  {aheadCount}
+                </span>
+                <span className="inline-flex items-center gap-0.5" style={{ color: behindCount > 0 ? 'var(--accent-secondary)' : undefined }}>
+                  <ArrowDown className="w-3 h-3" />
+                  {behindCount}
+                </span>
+                {changedCount > 0 && (
+                  <span className="ml-0.5 px-1 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10.5px] leading-none">
+                    {changedCount}
+                  </span>
+                )}
+              </span>
+            ) : (
+              <span className="text-[12px] text-slate-500">—</span>
+            )}
+          </button>
+        </div>
+
+        {/* Expandable Git Drawer */}
+        {openDrawer === 'git' && (
+          <div className="rounded-xl bg-black/25 border border-white/[0.09] p-2.5 space-y-3 text-[12px]">
             {!project ? (
-              <div className="text-slate-500 text-center py-8">Select a project to inspect Git state.</div>
+              <div className="text-slate-500 text-center py-3">Select a project to inspect Git state.</div>
             ) : !gitInfo?.isRepo ? (
-              <div className="text-slate-500 text-center py-8">
-                {project.name} is not a Git repository.
+              <div className="text-slate-500 text-center py-3">
+                {getProjectDisplayName(project)} is not a Git repository.
               </div>
             ) : (
               <>
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 font-mono text-white">
-                    <GitBranch className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
-                    <span>{gitInfo.branch}</span>
-                    <span className="text-slate-500">{gitInfo.headShort}</span>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-mono text-white min-w-0">
+                    <GitBranch className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+                    <span className="truncate">{gitInfo.branch}</span>
+                    {gitInfo.headShort && (
+                      <span className="text-slate-500 shrink-0">{gitInfo.headShort}</span>
+                    )}
                   </div>
                   <button
                     type="button"
                     onClick={onRefreshGit}
-                    className="p-1 rounded hover:bg-white/10 text-slate-400"
+                    className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-white shrink-0"
                     title="Refresh Git"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
+                    <RefreshCw className="w-3 h-3" />
                   </button>
                 </div>
 
-                {/* Worktrees (super handy for Claude Code Desktop worktrees!) */}
                 {gitInfo.worktrees.length > 1 && (
-                  <section className="space-y-1.5">
-                    <div className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
+                  <div className="space-y-1">
+                    <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">
                       Git Worktrees ({gitInfo.worktrees.length})
                     </div>
                     <div className="space-y-1">
                       {gitInfo.worktrees.map((wt) => (
                         <div
                           key={wt.path}
-                          className="p-2 rounded-md bg-white/[0.03] border border-white/[0.07] flex items-center justify-between gap-2"
+                          className="p-1.5 rounded-md bg-white/[0.03] border border-white/[0.07] flex items-center justify-between gap-2"
                         >
                           <div className="min-w-0">
-                            <div className="font-mono text-[11.5px] text-slate-200 truncate">
-                              {wt.branch} {wt.isCurrent && <span className="text-emerald-400">(active)</span>}
+                            <div className="font-mono text-[11px] text-slate-200 truncate">
+                              {wt.branch}{' '}
+                              {wt.isCurrent && <span className="text-emerald-400">(active)</span>}
                             </div>
                             <div className="text-[10px] text-slate-500 truncate" title={wt.path}>
                               {wt.path}
@@ -1207,102 +917,725 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                         </div>
                       ))}
                     </div>
-                  </section>
+                  </div>
                 )}
 
-                {/* Changed Files */}
-                <section className="space-y-1.5">
-                  <div className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
+                <div className="space-y-1">
+                  <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">
                     Changed Files ({gitInfo.changedFiles.length})
                   </div>
                   {gitInfo.changedFiles.length === 0 ? (
-                    <div className="p-2.5 rounded-lg bg-white/[0.03] border border-white/[0.06] text-slate-400">
+                    <div className="p-2 rounded-md bg-white/[0.03] border border-white/[0.06] text-slate-400 text-[11.5px]">
                       Working tree clean.
                     </div>
                   ) : (
-                    <div className="space-y-1 max-h-48 overflow-y-auto">
+                    <div className="space-y-1 max-h-40 overflow-y-auto">
                       {gitInfo.changedFiles.map((f) => (
                         <button
                           key={f.path}
                           type="button"
                           onClick={() => void handleViewDiff(f.path)}
-                          className={`w-full flex items-center gap-2 px-2 py-1.5 rounded text-left text-[11.5px] font-mono transition-colors ${
+                          className={`w-full flex items-center gap-1.5 px-2 py-1 rounded text-left text-[11px] font-mono transition-colors ${
                             selectedDiffFile === f.path
                               ? 'bg-white/[0.12] text-white'
                               : 'bg-white/[0.03] hover:bg-white/[0.07] text-slate-300'
                           }`}
                         >
-                          <FileCode2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <FileCode2 className="w-3 h-3 text-slate-400 shrink-0" />
                           <span className="text-amber-300 w-3 shrink-0">{f.status}</span>
                           <span className="truncate">{f.path}</span>
                         </button>
                       ))}
                     </div>
                   )}
-                </section>
+                </div>
 
-                {/* Inline Diff Viewer */}
                 {selectedDiffFile && (
-                  <section className="space-y-1">
+                  <div className="space-y-1">
                     <div className="text-[10.5px] font-mono text-slate-400 truncate">
                       Diff: {selectedDiffFile}
                     </div>
-                    <pre className="p-2 rounded-lg bg-black/50 border border-white/10 text-[10.5px] font-mono overflow-x-auto max-h-56 overflow-y-auto whitespace-pre">
+                    <pre className="p-2 rounded-lg bg-black/50 border border-white/10 text-[10.5px] font-mono overflow-x-auto max-h-48 overflow-y-auto whitespace-pre">
                       {diffRows}
                     </pre>
-                  </section>
+                  </div>
                 )}
 
-                {/* Quick Commit */}
                 {gitInfo.changedFiles.length > 0 && (
-                  <section className="space-y-1.5">
+                  <div className="space-y-1">
                     <div className="flex gap-1.5">
                       <input
                         value={commitMsg}
                         onChange={(e) => setCommitMsg(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') void handleCommit();
+                        }}
                         placeholder="Quick commit message..."
-                        className="flex-1 bg-white/[0.05] border border-white/[0.1] rounded-md px-2.5 py-1.5 text-[12px] text-white placeholder:text-slate-500 focus:outline-none"
+                        className="flex-1 min-w-0 bg-white/[0.05] border border-white/[0.1] rounded-md px-2 py-1 text-[11.5px] text-white placeholder:text-slate-500 focus:outline-none"
                       />
                       <button
                         type="button"
                         onClick={() => void handleCommit()}
                         style={{ backgroundColor: 'var(--accent)' }}
-                        className="px-2.5 py-1.5 rounded-md text-slate-950 font-semibold text-[11.5px]"
+                        className="px-2.5 py-1 rounded-md text-primary-foreground font-semibold text-[11px] shrink-0"
                       >
                         Commit
                       </button>
                     </div>
                     {commitStatus && <div className="text-[11px] text-slate-400">{commitStatus}</div>}
-                  </section>
+                  </div>
                 )}
 
-                {/* Recent Commits */}
-                <section className="space-y-1.5">
-                  <div className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
-                    Recent Commits
-                  </div>
+                {gitInfo.recentCommits.length > 0 && (
                   <div className="space-y-1">
-                    {gitInfo.recentCommits.map((c) => (
-                      <div
-                        key={c.hash}
-                        className="p-2 rounded-md bg-white/[0.03] border border-white/[0.06] space-y-0.5"
-                      >
-                        <div className="flex items-center gap-1.5 text-[11.5px] text-slate-200">
-                          <GitCommit className="w-3 h-3 text-slate-500 shrink-0" />
-                          <span className="truncate">{c.subject}</span>
+                    <div className="text-[10.5px] uppercase tracking-wider text-slate-500 font-semibold">
+                      Recent Commits
+                    </div>
+                    <div className="space-y-1 max-h-40 overflow-y-auto">
+                      {gitInfo.recentCommits.map((c) => (
+                        <div
+                          key={c.hash}
+                          className="p-1.5 rounded-md bg-white/[0.03] border border-white/[0.06] space-y-0.5"
+                        >
+                          <div className="flex items-center gap-1.5 text-[11px] text-slate-200">
+                            <GitCommit className="w-3 h-3 text-slate-500 shrink-0" />
+                            <span className="truncate">{c.subject}</span>
+                          </div>
+                          <div className="flex items-center justify-between text-[10px] text-slate-500 font-mono pl-4">
+                            <span>{c.hash}</span>
+                            <span>{c.relativeTime}</span>
+                          </div>
                         </div>
-                        <div className="flex items-center justify-between text-[10.5px] text-slate-500 font-mono pl-4">
-                          <span>{c.hash}</span>
-                          <span>{c.relativeTime}</span>
-                        </div>
-                      </div>
-                    ))}
+                      ))}
+                    </div>
                   </div>
-                </section>
+                )}
               </>
             )}
-          </>
+          </div>
         )}
+
+        {/* Lineage Section: running & previous subagents for the selected parent thread */}
+        {session && lineageSessions && lineageSessions.length > 0 && onOpenLineageAgent && (
+          <LineageSection
+            sessions={lineageSessions}
+            selectedSessionId={session.id}
+            openPanelSessionId={openLineageSessionId}
+            pendingConfirmSessionIds={pendingConfirmSessionIds}
+            unreadBySession={unreadBySession}
+            onOpenAgent={onOpenLineageAgent}
+            onStopAgent={onStopLineageAgent}
+            onSelectParentSession={onSelectParentSession}
+            onTogglePanel={onToggleLineagePanel}
+          />
+        )}
+
+        {/* Always-Visible Context Section (compact by default; inline breakdown toggle) */}
+        <div className="pt-2 border-t border-white/[0.08] space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[13px] font-semibold text-strong">
+              Context
+            </span>
+            <div className="flex items-center gap-1 shrink-0">
+              {onUpdateSettings && (
+                <button
+                  type="button"
+                  onClick={() => setAutoCompactEditorOpen((o) => !o)}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10.5px] font-medium transition-colors ${
+                    autoCompactEditorOpen
+                      ? 'bg-amber-400/15 border-amber-300/35 text-amber-200'
+                      : activeAutoCompactPct !== null
+                        ? 'bg-white/[0.07] border-white/[0.14] text-slate-200 hover:bg-white/[0.12]'
+                        : 'bg-white/[0.04] border-white/[0.08] text-slate-400 hover:text-slate-200 hover:bg-white/[0.09]'
+                  }`}
+                  title="Configure when auto-compact triggers"
+                >
+                  <SlidersHorizontal className="w-2.5 h-2.5 shrink-0" />
+                  <span>
+                    {activeAutoCompactPct === null
+                      ? 'Auto'
+                      : activeAutoCompactPct === 0
+                        ? 'Auto off'
+                        : `Auto ${activeAutoCompactPct}%`}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onRefreshContext}
+                className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-slate-200 transition-colors"
+                title="Refresh context breakdown"
+                aria-label="Refresh context breakdown"
+              >
+                <RefreshCw className={`w-3 h-3 ${contextLoading ? 'animate-spin text-slate-300' : ''}`} />
+              </button>
+            </div>
+          </div>
+
+          <IdleCompactNotice settings={settings} onUpdateSettings={onUpdateSettings} />
+
+          {(() => {
+            const ctx = displayContext.breakdown;
+            const activeRows = ctx.categories.filter((c) => c.group === 'active');
+            const reserveRows = ctx.categories.filter((c) => c.group === 'reserve');
+            const deferredRows = ctx.categories.filter((c) => c.group === 'deferred');
+            const activeSegments = activeRows.filter((c) => c.tokens > 0);
+            const bufferRow = reserveRows.find((c) => c.id === 'autocompact_buffer');
+            const bufferWidthPct =
+              bufferRow && bufferRow.tokens > 0
+                ? Math.max(0.6, Math.min(80, (bufferRow.tokens / Math.max(1, ctx.maxTokens)) * 100))
+                : 0;
+            const detailSections: {
+              key: 'mcp_tools' | 'memory_files' | 'skills' | 'custom_agents';
+              label: string;
+              items: SessionContextBreakdown['details']['mcpTools'];
+            }[] = (
+              [
+                { key: 'mcp_tools' as const, label: 'MCP tools', items: ctx.details.mcpTools },
+                { key: 'memory_files' as const, label: 'Memory files', items: ctx.details.memoryFiles },
+                { key: 'custom_agents' as const, label: 'Custom agents', items: ctx.details.customAgents },
+                { key: 'skills' as const, label: 'Skills', items: ctx.details.skills },
+              ]
+            ).filter((s) => s.items.length > 0);
+
+            const detailCountMap: Record<string, number> = {
+              mcp_tools: ctx.details.mcpTools.length,
+              memory_files: ctx.details.memoryFiles.length,
+              skills: ctx.details.skills.length,
+              custom_agents: ctx.details.customAgents.length,
+            };
+            const sliderVal =
+              typeof activeAutoCompactPct === 'number' && activeAutoCompactPct >= 20
+                ? activeAutoCompactPct
+                : Math.min(95, Math.max(20, displayContext.defaultTriggerPct));
+
+            return (
+              <div className="space-y-1.5">
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="font-semibold text-white text-[12.5px] tabular-nums shrink-0">
+                    {ctx.usedPct}% used
+                  </span>
+                  <span className="font-mono text-[11.5px] text-slate-400 tabular-nums truncate">
+                    {formatCtxTokens(ctx.usedTokens)} / {formatCtxTokens(ctx.maxTokens)}
+                  </span>
+                </div>
+
+                <div className="relative py-0.5">
+                  <div className="relative h-1.5 rounded-full bg-white/[0.11] overflow-hidden flex gap-[1px]">
+                    {bufferWidthPct > 0 && (
+                      <div
+                        className="pointer-events-none absolute top-0 bottom-0 right-0 transition-all duration-150"
+                        style={{
+                          width: `${bufferWidthPct}%`,
+                          backgroundColor: 'rgba(113, 113, 122, 0.45)',
+                        }}
+                        title={
+                          bufferRow
+                            ? `${bufferRow.label}: ${formatCtxTokens(bufferRow.tokens)} (${bufferRow.pct ?? 0}%)`
+                            : undefined
+                        }
+                      />
+                    )}
+                    {activeSegments.map((seg) => {
+                      const widthPct = Math.max(
+                        0.6,
+                        Math.min(100, (seg.tokens / Math.max(1, ctx.maxTokens)) * 100)
+                      );
+                      return (
+                        <div
+                          key={seg.id}
+                          className="relative z-10 h-full transition-all duration-300"
+                          style={{
+                            width: `${widthPct}%`,
+                            backgroundColor: CONTEXT_COLORS[seg.id],
+                          }}
+                          title={`${seg.label}: ${formatCtxTokens(seg.tokens)} (${seg.pct ?? 0}%)`}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setContextBreakdownOpen((o) => !o)}
+                  aria-expanded={contextBreakdownOpen}
+                  className="w-full flex items-center justify-between gap-2 py-0.5 rounded-md text-[11px] text-slate-400 hover:text-slate-200 transition-colors"
+                  title={contextBreakdownOpen ? 'Hide context breakdown' : 'Show context breakdown'}
+                >
+                  <span>Context breakdown</span>
+                  {contextBreakdownOpen ? (
+                    <ChevronUp className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  )}
+                </button>
+
+                {contextBreakdownOpen && (
+                  <div className="rounded-lg bg-black/25 border border-white/[0.08] p-2 space-y-2">
+                    <div className="space-y-1 text-[11.5px]">
+                      {activeRows.map((row) => {
+                        const canExpand =
+                          Boolean(row.expandableGroup) &&
+                          (detailCountMap[row.expandableGroup!] || 0) > 0;
+                        return (
+                          <div
+                            key={`${row.id}:${row.label}`}
+                            className="flex items-center justify-between gap-2"
+                          >
+                            <span className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className="w-2 h-2 rounded-[2px] shrink-0"
+                                style={{ backgroundColor: CONTEXT_COLORS[row.id] }}
+                              />
+                              {canExpand ? (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleCtxGroup(row.expandableGroup!)}
+                                  className="text-slate-300 hover:text-white truncate underline decoration-dotted decoration-slate-500/80 underline-offset-[3px] text-left"
+                                  title={row.label}
+                                >
+                                  {row.label}
+                                </button>
+                              ) : (
+                                <span className="text-slate-300 truncate" title={row.label}>
+                                  {row.label}
+                                </span>
+                              )}
+                            </span>
+                            <span className="flex items-center gap-2 shrink-0 font-mono tabular-nums">
+                              <span className="text-slate-400">{formatCtxTokens(row.tokens)}</span>
+                              <span className="text-white font-medium w-[36px] text-right">
+                                {row.pct === null ? '—' : `${row.pct.toFixed(1)}%`}
+                              </span>
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {(reserveRows.length > 0 || deferredRows.length > 0) && (
+                      <div className="pt-1.5 border-t border-white/[0.06] space-y-1 text-[11.5px]">
+                        {reserveRows.map((row) => (
+                          <div
+                            key={`${row.id}:${row.label}`}
+                            className="flex items-center justify-between gap-2"
+                          >
+                            <span className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className={`w-2 h-2 rounded-[2px] shrink-0 ${
+                                  row.id === 'free_space' ? 'border border-white/15' : ''
+                                }`}
+                                style={{ backgroundColor: CONTEXT_COLORS[row.id] }}
+                              />
+                              {row.id === 'autocompact_buffer' && onUpdateSettings ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setAutoCompactEditorOpen((o) => !o)}
+                                  className="text-slate-400 hover:text-slate-200 truncate underline decoration-dotted decoration-slate-600 underline-offset-[3px] text-left"
+                                  title="Click to change auto-compact threshold"
+                                >
+                                  {row.label}
+                                </button>
+                              ) : (
+                                <span className="text-slate-400 truncate" title={row.label}>
+                                  {row.label}
+                                </span>
+                              )}
+                            </span>
+                            <span className="flex items-center gap-2 shrink-0 font-mono tabular-nums">
+                              <span className="text-slate-400">{formatCtxTokens(row.tokens)}</span>
+                              <span className="text-slate-200 font-medium w-[36px] text-right">
+                                {row.pct === null ? '—' : `${row.pct.toFixed(1)}%`}
+                              </span>
+                            </span>
+                          </div>
+                        ))}
+
+                        {deferredRows.map((row) => (
+                          <div
+                            key={`${row.id}:${row.label}`}
+                            className="flex items-center justify-between gap-2"
+                          >
+                            <span className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className="w-2 h-2 rounded-[2px] shrink-0"
+                                style={{ backgroundColor: CONTEXT_COLORS[row.id] }}
+                              />
+                              <span className="text-slate-400 truncate" title={row.label}>
+                                {row.label}
+                              </span>
+                            </span>
+                            <span className="flex items-center gap-2 shrink-0 font-mono tabular-nums">
+                              <span className="text-slate-400">{formatCtxTokens(row.tokens)}</span>
+                              <span className="text-slate-500 w-[36px] text-right">—</span>
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {detailSections.length > 0 && (
+                      <div className="pt-1 border-t border-white/[0.06] space-y-1 text-[11.5px]">
+                        {detailSections.map((sec) => {
+                          const open = Boolean(expandedCtxGroups[sec.key]);
+                          return (
+                            <div key={sec.key}>
+                              <button
+                                type="button"
+                                onClick={() => toggleCtxGroup(sec.key)}
+                                className="w-full flex items-center justify-between gap-2 py-0.5 text-slate-300 hover:text-white transition-colors"
+                              >
+                                <span className="flex items-center gap-1.5">
+                                  {open ? (
+                                    <ChevronDown className="w-3 h-3 text-slate-500" />
+                                  ) : (
+                                    <ChevronRight className="w-3 h-3 text-slate-500" />
+                                  )}
+                                  <span>{sec.label}</span>
+                                </span>
+                                <span className="font-mono text-[11px] text-slate-400">
+                                  {sec.items.length}
+                                </span>
+                              </button>
+                              {open && (
+                                <div className="mt-1 ml-3.5 pl-2 border-l border-white/[0.08] max-h-32 overflow-y-auto space-y-1 py-0.5">
+                                  {sec.items.map((item, idx) => (
+                                    <div
+                                      key={`${item.name}:${idx}`}
+                                      className="flex items-center justify-between gap-2 text-[11px]"
+                                    >
+                                      <span
+                                        className="truncate text-slate-300"
+                                        title={item.detail ? `${item.name} (${item.detail})` : item.name}
+                                      >
+                                        {item.name}
+                                      </span>
+                                      <span className="font-mono text-slate-500 shrink-0">
+                                        {item.tokens > 0 ? formatCtxTokens(item.tokens) : item.detail || ''}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {autoCompactEditorOpen && onUpdateSettings && (
+                  <div className="rounded-lg bg-black/30 border border-white/[0.09] p-2 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="text-slate-300 font-medium">Max context</span>
+                      <span className="font-mono text-amber-200 font-semibold">
+                        {activeAutoCompactPct === null
+                          ? `Default (~${displayContext.defaultTriggerPct}%)`
+                          : activeAutoCompactPct === 0
+                            ? 'Off'
+                            : `${activeAutoCompactPct}% · ${formatCtxTokens(displayContext.triggerTokens)}`}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] font-mono text-slate-500">20%</span>
+                      <input
+                        type="range"
+                        min={20}
+                        max={95}
+                        step={1}
+                        value={sliderVal}
+                        onChange={(e) => setDraftAutoCompactPct(Number(e.target.value))}
+                        onPointerUp={(e) =>
+                          commitAutoCompactPct(Number((e.target as HTMLInputElement).value))
+                        }
+                        onKeyUp={(e) =>
+                          commitAutoCompactPct(Number((e.target as HTMLInputElement).value))
+                        }
+                        onBlur={() => {
+                          if (draftAutoCompactPct !== undefined) {
+                            commitAutoCompactPct(draftAutoCompactPct);
+                          }
+                        }}
+                        style={{ accentColor: 'var(--accent)' }}
+                        className="flex-1 h-1.5 cursor-pointer"
+                        aria-label="Auto-compact threshold percentage"
+                      />
+                      <span className="text-[10px] font-mono text-slate-500">95%</span>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1">
+                      {[50, 65, 75, 85].map((preset) => {
+                        const selected = activeAutoCompactPct === preset;
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => commitAutoCompactPct(preset)}
+                            className={`px-1.5 py-0.5 rounded text-[10.5px] font-mono border transition-colors ${
+                              selected
+                                ? 'bg-amber-400/20 border-amber-300/40 text-amber-100'
+                                : 'bg-white/[0.04] hover:bg-white/[0.1] border-white/[0.08] text-slate-300'
+                            }`}
+                          >
+                            {preset}%
+                          </button>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        onClick={() => commitAutoCompactPct(null)}
+                        className={`px-1.5 py-0.5 rounded text-[10.5px] border transition-colors ${
+                          activeAutoCompactPct === null
+                            ? 'bg-amber-400/20 border-amber-300/40 text-amber-100'
+                            : 'bg-white/[0.04] hover:bg-white/[0.1] border-white/[0.08] text-slate-300'
+                        }`}
+                      >
+                        Default
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => commitAutoCompactPct(0)}
+                        className={`px-1.5 py-0.5 rounded text-[10.5px] border transition-colors ${
+                          activeAutoCompactPct === 0
+                            ? 'bg-rose-500/20 border-rose-400/40 text-rose-200'
+                            : 'bg-white/[0.04] hover:bg-white/[0.1] border-white/[0.08] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        Off
+                      </button>
+                    </div>
+
+                    <div className="text-[10.5px] text-slate-400 leading-snug">
+                      {activeAutoCompactPct === 0
+                        ? 'Auto-compact disabled. Use "Compact session" or /compact manually.'
+                        : activeAutoCompactPct === null
+                          ? `Uses CLI default (~${displayContext.defaultTriggerPct}%, ${formatCtxTokens(displayContext.defaultBufferTokens)} reserve).`
+                          : `Context is capped at ${formatCtxTokens(displayContext.triggerTokens)} (${activeAutoCompactPct}% of the model's window).`}
+                    </div>
+                    <IdleCompactControls settings={settings} session={session} onUpdateSettings={onUpdateSettings} />
+                  </div>
+                )}
+
+                <div className="pt-0.5 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onUpdateSettings && setAutoCompactEditorOpen((o) => !o)}
+                    className={`min-w-0 text-[11px] truncate text-left transition-colors ${
+                      displayContext.overThreshold
+                        ? 'text-amber-300 hover:text-amber-200'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                    title="Click to adjust auto-compact threshold"
+                  >
+                    {activeAutoCompactPct === 0
+                      ? 'Auto-compact off'
+                      : displayContext.overThreshold && typeof activeAutoCompactPct === 'number'
+                        ? `Over ${activeAutoCompactPct}% threshold`
+                        : `${formatCtxTokens(ctx.untilAutoCompactTokens)} until auto-compact`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!session || session.status === 'running' || compacting}
+                    onClick={async () => {
+                      setCompacting(true);
+                      try {
+                        await onCompactSession();
+                      } finally {
+                        setCompacting(false);
+                      }
+                    }}
+                    className="px-2 py-0.5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-[11px] font-medium text-slate-200 transition-colors shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    {compacting ? 'Compacting...' : 'Compact'}
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+        </div>
+
+        {/* Provider Usage Bars: Claude (Session, Weekly, Fable), Gemini, GPT (Codex) */}
+        <div className="pt-2 border-t border-white/[0.08] space-y-2">
+          {providerUsageBlocks.map((block, blockIdx) => {
+            const isExpanded = expandedProvider === block.provider;
+            const detailSlots = [...block.primarySlots, ...block.extraSlots];
+            return (
+              <div
+                key={block.provider}
+                className={
+                  blockIdx > 0
+                    ? 'pt-2 border-t border-white/[0.06] space-y-1.5'
+                    : 'space-y-1.5'
+                }
+              >
+                <button
+                  type="button"
+                  onClick={() =>
+                    setExpandedProvider((cur) => (cur === block.provider ? null : block.provider))
+                  }
+                  className="group w-full text-left space-y-1 rounded-lg px-1 py-0.5 hover:bg-white/[0.04] transition-colors"
+                  title={`Click for ${block.title} reset times, token counts & additional limits`}
+                >
+                  <div className="flex items-center justify-between gap-2 leading-tight">
+                    <span className="flex items-center gap-1.5 text-[13px] font-semibold text-strong">
+                      <span>{block.title}</span>
+                      {block.rateLimitMessage && (
+                        <AlertTriangle
+                          className="w-3.5 h-3.5 text-amber-400 shrink-0"
+                          aria-label={block.rateLimitMessage}
+                        />
+                      )}
+                    </span>
+                    <span className="text-[11px] text-slate-400 opacity-0 group-hover:opacity-100 transition-opacity">
+                      {isExpanded ? 'Hide' : 'Details'}
+                    </span>
+                  </div>
+
+                  <div className="space-y-1">
+                    {block.primarySlots.map((slot) => {
+                      const pctText = formatSlotPercent(slot.pctUsed);
+                      const countdownText = formatCompactResetCountdown(slot, nowTick);
+                      const resetText =
+                        slot.remainingMs > 0
+                          ? `Resets in ${countdownText}`
+                          : slot.justReset
+                            ? 'Resetting…'
+                            : slot.pctUsed === null
+                              ? 'No live usage data yet'
+                              : slot.label === 'Session' || slot.label === '5-hour'
+                                ? 'Idle'
+                                : 'Reset time unavailable';
+                      const tooltip = `${block.title} · ${slot.label}: ${
+                        slot.pctUsed !== null ? `${pctText} used` : 'unavailable'
+                      }${slot.usedTokens > 0 ? ` (${formatTokens(slot.usedTokens)} tok)` : ''} · ${resetText}`;
+                      const isCritical = slot.pctUsed !== null && slot.pctUsed >= USAGE_BAR_CRITICAL_PCT;
+                      const barColor = resolveUsageBarColor(block.provider, slot.pctUsed);
+                      return (
+                        <div
+                          key={slot.id}
+                          className="grid grid-cols-[50px_minmax(32px,1fr)_46px_34px] items-center gap-x-2 text-[12.5px] leading-tight"
+                          title={tooltip}
+                        >
+                          <span className="truncate text-slate-300/90 text-[12.5px]">
+                            {slot.label}
+                          </span>
+                          <div className="h-[6px] rounded-full bg-white/[0.11] overflow-hidden">
+                            <div
+                              className="h-full rounded-full transition-all duration-300"
+                              style={{
+                                width:
+                                  slot.pctUsed !== null
+                                    ? `${Math.max(slot.pctUsed > 0 ? 2 : 0, Math.min(100, slot.pctUsed))}%`
+                                    : '0%',
+                                backgroundColor: barColor,
+                              }}
+                            />
+                          </div>
+                          <span
+                            className={`text-left tabular-nums text-[11px] whitespace-nowrap leading-none ${
+                              slot.justReset
+                                ? 'text-emerald-400/90'
+                                : countdownText === '—'
+                                  ? 'text-slate-500'
+                                  : 'text-slate-400/90'
+                            }`}
+                          >
+                            {countdownText}
+                          </span>
+                          <span
+                            className={`text-right font-mono tabular-nums text-[12.5px] font-medium ${
+                              isCritical ? 'text-[#ff3b5c]' : 'text-slate-100'
+                            }`}
+                          >
+                            {pctText}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </button>
+
+                {/* Expanded Provider Details: reset times, tokens, extra limits & rate limits */}
+                {isExpanded && (
+                  <div className="rounded-lg bg-black/25 border border-white/[0.08] p-2.5 space-y-2 text-[11.5px]">
+                    {block.planSubtitle && (
+                      <div className="text-slate-400 truncate">{block.planSubtitle}</div>
+                    )}
+
+                    {block.rateLimitMessage && (
+                      <div className="p-1.5 rounded-md bg-amber-500/15 border border-amber-400/30 text-[11px] text-amber-200 flex items-start gap-1.5">
+                        <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 text-amber-400" />
+                        <span className="break-words">{block.rateLimitMessage}</span>
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      {detailSlots.map((slot) => {
+                        const isCritical =
+                          slot.pctUsed !== null && slot.pctUsed >= USAGE_BAR_CRITICAL_PCT;
+                        const detailCountdown = formatCompactResetCountdown(slot, nowTick);
+                        return (
+                        <div key={`detail:${slot.id}`} className="space-y-0.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-300 truncate">{slot.label}</span>
+                            <span
+                              className={`font-mono tabular-nums shrink-0 ${
+                                isCritical ? 'text-[#ff3b5c] font-medium' : 'text-slate-200'
+                              }`}
+                            >
+                              {slot.pctUsed !== null ? `${formatSlotPercent(slot.pctUsed)} used` : '—'}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 text-[10.5px] text-slate-400">
+                            <span className="font-mono">
+                              {slot.usedTokens > 0 ? `${formatTokens(slot.usedTokens)} tok` : ''}
+                            </span>
+                            {slot.remainingMs > 0 ? (
+                              <span className="inline-flex items-center gap-1">
+                                <Clock className="w-2.5 h-2.5 text-slate-500" />
+                                <span>Resets in {detailCountdown}</span>
+                              </span>
+                            ) : slot.justReset ? (
+                              <span className="text-emerald-400">Resetting…</span>
+                            ) : (
+                              <span className="text-slate-500">
+                                {slot.pctUsed === null
+                                  ? 'No live data'
+                                  : slot.label === 'Session' || slot.label === '5-hour'
+                                    ? 'Idle'
+                                    : 'Reset unavailable'}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Full Usage & Limits Dashboard Link */}
+        <div className="pt-2 border-t border-white/[0.08]">
+          <button
+            type="button"
+            onClick={onOpenUsageDashboard}
+            className="group w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.07] hover:border-white/[0.14] text-[12.5px] font-medium text-slate-200 hover:text-white transition-colors"
+            title="Open full Usage & Limits view (reset times, token counts & extra limits)"
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <BarChart3 className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+              <span className="truncate">View Full Usage &amp; Limits</span>
+            </span>
+            <ChevronRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-white transition-colors shrink-0" />
+          </button>
+        </div>
       </div>
     </aside>
   );

@@ -59,12 +59,16 @@ describe('idle compaction rules', () => {
     assert.equal(idleForkDue(base({ lastContextTokens: 90_000 }), at, cfg), false, 'below the floor');
     assert.equal(idleForkDue(base({ startedBy: 'local_parent' }), at, cfg), false, 'sub-sessions are never resumed');
     assert.equal(idleForkDue(base({ startedBy: 'local_parent', detached: true }), at, cfg), true, 'a detached one counts as top-level');
+    assert.equal(idleForkDue(base({ settledOverride: 'settled' }), at, cfg), false, 'settled: left alone');
+    assert.equal(idleForkDue(base({ settledOverride: 'unsettled' }), at, cfg), true, 'un-settled again');
   });
 
   test('decision on send', () => {
     const at = (min: number) => 1000 + min * MIN;
     assert.equal(idleForkDecision(base(), at(70), cfg, true, 'claude'), 'none');
     assert.equal(idleForkDecision(base({ idleFork: fork }), at(58), cfg, true, 'claude'), 'drop', 'back within the hour');
+    assert.equal(idleForkDecision(base({ idleFork: fork }), at(58), cfg, true, 'claude', true), 'adopt', 'over the threshold');
+    assert.equal(idleForkDecision(base({ idleFork: fork, lastClaudeCallAt: 5000 }), at(58), cfg, true, 'claude', true), 'drop', 'stale');
     assert.equal(idleForkDecision(base({ idleFork: fork }), at(60), cfg, true, 'claude'), 'adopt');
     assert.equal(idleForkDecision(base({ idleFork: fork }), at(300), cfg, true, 'claude'), 'adopt');
     assert.equal(idleForkDecision(base({ idleFork: fork }), at(70), cfg, false, 'claude'), 'drop', 'slider off');
@@ -224,7 +228,7 @@ describe('with a fake CLI and a fake clock', () => {
   const runners: CliRunner[] = [];
   after(() => runners.forEach((r) => r.stopAll()));
 
-  function app(opts: { tokens?: number; dir?: string } = {}) {
+  function app(opts: { tokens?: number; dir?: string; pct?: number } = {}) {
     clearResolveBinaryCache();
     const dir = opts.dir || tempDir('idle');
     const script = path.join(dir, 'fake-cli.js');
@@ -239,9 +243,10 @@ describe('with a fake CLI and a fake clock', () => {
     runner.setClaudeProjectsRoot(() => path.join(dir, 'projects'));
     let s = store.getSnapshot().sessions[0];
     if (!opts.dir) {
-      store.updateSettings({ customCliPaths: { claude: script }, autoCompactPct: 50 } as never);
+      store.updateSettings({ customCliPaths: { claude: script }, autoCompactPct: opts.pct ?? 50 } as never);
       const project = store.addProject(tempDir('proj'));
-      s = store.createSession({ projectId: project.id, provider: 'claude', model: 'haiku' });
+      // A 1M window: 300K is under the 50% threshold.
+      s = store.createSession({ projectId: project.id, provider: 'claude', model: 'claude-opus-5-6' });
       s.cliSessionId = 'base-1';
       s.lastContextTokens = opts.tokens ?? 300_000;
       s.lastClaudeCallAt = T0;
@@ -328,7 +333,7 @@ describe('with a fake CLI and a fake clock', () => {
     const [f, chat] = a.starts();
     for (const k of ['model', 'effort', 'perm', 'mcp', 'cwd', 'window', 'off', 'chud']) assert.equal(f[k], chat[k], k);
     assert.equal(chat.resume, 'base-1');
-    assert.deepEqual([f.model, f.effort, f.perm, f.chud], ['haiku', 'low', 'acceptEdits', a.s.id]);
+    assert.deepEqual([f.model, f.effort, f.perm, f.chud], ['claude-opus-5-6', 'low', 'acceptEdits', a.s.id]);
   });
 
   test('back within the hour: the original continues and the fork is dropped (its transcript deleted)', async () => {
@@ -614,6 +619,7 @@ describe('with a fake CLI and a fake clock', () => {
       ['past the hour', () => {}, 61],
       ['other provider', (a) => (a.s.provider = 'ollama'), 56],
       ['archived', (a) => (a.s.archived = true), 56],
+      ['settled', (a) => a.store.updateSessionTriage([{ sessionId: a.s.id, patch: { settledOverride: 'settled' } }]), 56],
     ];
     for (const [name, setup, minutes] of cases) {
       const a = app();
@@ -641,6 +647,105 @@ describe('with a fake CLI and a fake clock', () => {
     a.at(7.5);
     await a.send('hello');
     assert.deepEqual(a.prompts(), ['fork-1:/compact', 'fork-1:hello']);
+  });
+
+  const settle = (a: ReturnType<typeof app>, on = true) =>
+    a.runner.cancelParkedCompactions(
+      a.store.updateSessionTriage([
+        { sessionId: a.s.id, patch: { settledOverride: on ? 'settled' : 'unsettled', settledAt: on ? a.clock.now : null } },
+      ])
+    );
+
+  test('over the threshold and idle: nothing until the cache is about to expire, then one proactive compaction', async () => {
+    const a = app({ tokens: 420_000, pct: 40 });
+    for (const m of [0, 1, 30, 54]) await a.tickAt(m);
+    assert.equal(a.starts().length, 0, 'the turn ending over the threshold compacts nothing');
+    await a.tickAt(55.25);
+    assert.deepEqual(a.prompts(), ['fork-1:/compact']);
+  });
+
+  test('over the threshold, back while the cache is hot: the CLI gets the message as it is (it compacts natively)', async () => {
+    const a = app({ tokens: 420_000, pct: 40 });
+    a.at(20);
+    await a.send('hello');
+    assert.deepEqual(a.prompts(), ['base-1:hello'], 'no /compact of ours on top of the CLI one');
+    assert.equal(a.starts()[0].window, '400000');
+  });
+
+  test('over the threshold, back within the hour after the proactive compaction: its fork is used, not a second compaction', async () => {
+    const a = app({ tokens: 420_000, pct: 40 });
+    await a.tickAt(56);
+    a.at(58);
+    await a.send('hello');
+    assert.deepEqual(a.prompts(), ['fork-1:/compact', 'fork-1:hello']);
+  });
+
+  test('over the threshold, message sent while the proactive compaction runs: waits for it, then goes out once', async () => {
+    const a = app({ tokens: 420_000, pct: 40 });
+    a.mode('slow');
+    a.at(56);
+    a.runner.idleCompactTick();
+    assert.ok(await waitFor(() => a.prompts().length === 1, 15000));
+    await a.send('hello');
+    assert.deepEqual(a.prompts(), ['fork-1:/compact', 'fork-1:hello']);
+  });
+
+  test('settling before the timer: never compacts; settling while it compacts: stopped at once', async () => {
+    const a = app();
+    a.at(50);
+    settle(a);
+    for (const m of [55.25, 57, 59]) await a.tickAt(m);
+    assert.equal(a.starts().length, 0);
+
+    const b = app();
+    b.mode('hang');
+    b.at(56);
+    b.runner.idleCompactTick();
+    assert.ok(await waitFor(() => b.prompts().length === 1, 15000));
+    settle(b);
+    await b.runner.whenIdleCompactionsSettled();
+    assert.equal(b.s.idleFork, undefined);
+    assert.match(b.store.getSettings().idleCompactStatus?.last?.error || '', /settled/);
+    await b.tickAt(57);
+    assert.equal(b.starts().length, 1, 'not started again while settled');
+    // Undo within the hour: eligible again.
+    settle(b, false);
+    b.mode('ok');
+    await b.tickAt(58);
+    assert.equal(b.s.idleFork?.cliSessionId, 'fork-2');
+  });
+
+  test('settling in the instant between the tick and the CLI starting: the CLI never starts', async () => {
+    const a = app();
+    a.at(56);
+    a.runner.idleCompactTick();
+    assert.ok(a.runner.hasIdleCompaction(a.s.id));
+    settle(a);
+    await a.runner.whenIdleCompactionsSettled();
+    assert.equal(a.prompts().length, 0);
+    assert.equal(a.s.idleFork, undefined);
+  });
+
+  test('a settled chat that gets a message is judged afresh', async () => {
+    // Cold by then: compacts once, then answers, and is no longer settled.
+    const a = app();
+    settle(a);
+    await a.tickAt(56);
+    a.at(200);
+    await a.send('hello');
+    assert.deepEqual(a.prompts(), ['base-1:/compact', 'base-1:hello']);
+    assert.notEqual(a.s.settledOverride, 'settled');
+    // Still warm: the message goes straight out, and the proactive compaction is back on.
+    const b = app();
+    settle(b);
+    b.at(10);
+    await b.send('hello');
+    assert.deepEqual(b.prompts(), ['base-1:hello']);
+    b.s.lastContextTokens = 300_000;
+    b.clock.now = b.s.lastClaudeCallAt! + 56 * MIN;
+    b.runner.idleCompactTick();
+    await b.runner.whenIdleCompactionsSettled();
+    assert.ok(b.s.idleFork);
   });
 
   test('a prepared fork survives a relaunch', async () => {

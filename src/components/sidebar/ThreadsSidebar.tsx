@@ -1,13 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AlarmClockOff,
+  Cat,
   Check,
   ChevronDown,
   CircleDashed,
   Clock,
   Columns2,
   Folder,
-  FolderTree,
   GitBranch,
   MailOpen,
   Pencil,
@@ -21,7 +21,9 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import type { Project, Session, SessionTriagePatch } from '../../../shared/types';
+import type { DotsState, Project, Session, SessionTriagePatch } from '../../../shared/types';
+import { getProjectDisplayName } from '../../../shared/projectName';
+import { countRunningSubagentsByThread } from '../../../shared/lineage';
 import {
   activeOrderKeyAt,
   canSnooze,
@@ -43,6 +45,7 @@ import { createInboxReturnTracker } from '../../utils/inboxReturnTracker';
 import { ProjectScopeMenu } from './ProjectScopeMenu';
 import { ProjectAvatar } from './ProjectAvatar';
 import { ProviderIcon } from '../ProviderIcon';
+import { SubagentCountBadge } from '../SubagentCountBadge';
 import {
   ThreadRow,
   type ThreadDropVerb,
@@ -103,6 +106,14 @@ export interface ThreadsSidebarProps {
   /** Opens the Home (Roadmap) dashboard. */
   onOpenHome?: () => void;
   homeActive?: boolean;
+  /** Toggles the floating Raiden companion widget. */
+  onToggleRaiden?: () => void;
+  dotsOpen?: boolean;
+  dotsCallStatus?: DotsState['callStatus'];
+  dotsMounted?: boolean;
+  dotsEmbedFailed?: boolean;
+  dotsDotName?: string;
+  dotsTimerText?: string;
   onNewSession: (projectId: string, parentId?: string) => void;
   onDeleteSession: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, title: string) => void;
@@ -111,7 +122,7 @@ export interface ThreadsSidebarProps {
   onMarkSessionUnread?: (sessionId: string) => void;
   onAddProject: () => void;
   onNewProject?: () => void;
-  onSwitchToProjectsMode: () => void;
+  onRenameProject?: (project: Project) => void;
 }
 
 const CollapsibleShelfHeader: React.FC<{
@@ -148,18 +159,18 @@ const CollapsibleShelfHeader: React.FC<{
       onClick={onToggle}
       className={`flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-[12px] font-medium transition-colors hover:bg-white/[0.04] ${
         isDropTarget
-          ? 'text-sky-300 bg-sky-500/10'
+          ? 'text-brand-300 bg-brand-500/10'
           : dragging
             ? 'text-slate-200'
             : working
-              ? 'text-sky-300 hover:text-sky-200'
+              ? 'text-brand-300 hover:text-brand-200'
               : 'text-slate-400/90 hover:text-slate-200'
       }`}
     >
-      {working && <CircleDashed className="w-3 h-3 shrink-0 animate-spin text-sky-300" />}
+      {working && <CircleDashed className="w-3 h-3 shrink-0 animate-spin text-brand-300" />}
       <span className={`min-w-0 truncate ${working ? 'session-title-working' : ''}`}>{label}</span>
       <span className="flex-1" />
-      <span className={`font-normal tabular-nums ${working ? 'text-sky-300/90' : 'text-slate-500'}`}>
+      <span className={`font-normal tabular-nums ${working ? 'text-brand-300/90' : 'text-slate-500'}`}>
         {count}
       </span>
       <ChevronDown
@@ -184,14 +195,14 @@ const DragBoundaryLabel: React.FC<{
   >
     <span
       className={`shrink-0 text-[11px] font-medium ${
-        isDropTarget ? 'text-sky-300' : 'text-slate-400'
+        isDropTarget ? 'text-brand-300' : 'text-slate-400'
       }`}
     >
       {label}
     </span>
     <span
       aria-hidden
-      className={`h-px flex-1 ${isDropTarget ? 'bg-sky-400/60' : 'bg-white/[0.14]'}`}
+      className={`h-px flex-1 ${isDropTarget ? 'bg-brand-400/60' : 'bg-white/[0.14]'}`}
     />
   </li>
 );
@@ -206,7 +217,7 @@ const SectionDropPlaceholder: React.FC<{
     <div
       className={`flex h-9 items-center justify-center rounded-md border border-dashed text-[12px] transition-colors ${
         isDropTarget
-          ? 'border-sky-400/70 bg-sky-500/10 text-sky-300'
+          ? 'border-brand-400/70 bg-brand-500/10 text-brand-300'
           : 'border-white/20 text-slate-400'
       }`}
     >
@@ -231,6 +242,13 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
   onOpenNewSessionScreen,
   onOpenHome,
   homeActive,
+  onToggleRaiden,
+  dotsOpen,
+  dotsCallStatus,
+  dotsMounted,
+  dotsEmbedFailed,
+  dotsDotName,
+  dotsTimerText,
   onNewSession,
   onDeleteSession,
   onRenameSession,
@@ -239,7 +257,7 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
   onMarkSessionUnread,
   onAddProject,
   onNewProject,
-  onSwitchToProjectsMode,
+  onRenameProject,
 }) => {
   const [query, setQuery] = useState('');
   const [searchHighlightIdx, setSearchHighlightIdx] = useState(0);
@@ -301,7 +319,7 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
   const projectNameOf = useCallback(
     (projectId: string) => {
       if (projectId === '__no_folder__') return 'General';
-      return projectById.get(projectId)?.name || 'Project';
+      return getProjectDisplayName(projectById.get(projectId)) || 'Project';
     },
     [projectById]
   );
@@ -361,6 +379,12 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
 
   // Aggregated descendant run metadata (keeps parent in Working while any sub-session is running)
   const descendantRuns = useMemo(() => computeDescendantRunSummary(sessions), [sessions]);
+
+  // Same count the Subagents panel shows, for every thread at once
+  const runningSubagentsByThread = useMemo(
+    () => countRunningSubagentsByThread(sessions, pendingConfirmSessionIds),
+    [sessions, pendingConfirmSessionIds]
+  );
 
   // Valid scoped project ids (drop any removed project)
   const activeScopedIds = useMemo(
@@ -1138,55 +1162,6 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
     onOpenNewSessionScreen();
   };
 
-  const renderNestedKids = (parent: Session) => {
-    const kids = childrenByParent.get(parent.id);
-    if (!kids || kids.length === 0 || parent.collapsed) return null;
-    return (
-      <div className="ml-4 pl-2 border-l border-white/[0.10] mt-0.5 mb-1 space-y-0.5">
-        {kids.map((child) => {
-          const active = child.id === activeSessionId;
-          const confirm = Boolean(pendingConfirmSessionIds?.has(child.id));
-          const unread = unreadBySession[child.id];
-          const childTitleClass = confirm
-            ? 'session-title-confirm'
-            : isSessionActivelyWorking(child)
-              ? 'session-title-working'
-              : child.status === 'rate_limited'
-                ? 'text-amber-300 font-medium'
-                : unread === 'needs_input'
-                  ? 'text-indigo-300 font-medium'
-                  : unread === 'finished'
-                    ? 'text-emerald-300 font-medium'
-                    : child.status === 'error'
-                      ? 'text-rose-300'
-                      : '';
-          return (
-            <button
-              key={child.id}
-              type="button"
-              onClick={() => onSelectSession(child.id)}
-              className={`w-full flex items-center gap-1.5 px-2 py-1 rounded text-[12px] text-left transition-colors ${
-                active
-                  ? 'bg-white/[0.10] text-white font-medium'
-                  : confirm
-                    ? 'bg-amber-500/10 text-amber-100 hover:bg-amber-500/15'
-                    : 'text-slate-400 hover:bg-white/[0.05] hover:text-slate-100'
-              }`}
-            >
-              <GitBranch className="w-3 h-3 shrink-0 text-slate-500" />
-              <span className="flex-1 min-w-0 flex items-center">
-                <span className={`max-w-full truncate ${childTitleClass}`}>
-                  {child.title}
-                </span>
-              </span>
-              <ProviderIcon provider={child.provider} className="w-3 h-3 shrink-0 opacity-65" />
-            </button>
-          );
-        })}
-      </div>
-    );
-  };
-
   const renderRow = (s: Session, section: ThreadListSection, showTopSeparator = false) => {
     const variant: 'card' | 'slim' =
       section === 'pinned' || section === 'active' || section === 'working' ? 'card' : 'slim';
@@ -1196,6 +1171,8 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
         ? dragState.position
         : null;
     const kids = childrenByParent.get(s.id);
+    const hasRunningDesc =
+      (runningKidsByParent.get(s.id) ?? 0) > 0 || descendantRuns.runningAncestors.has(s.id);
     return (
       <React.Fragment key={s.id}>
         {showTopSeparator && (
@@ -1211,14 +1188,15 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
           variant={variant}
           section={section}
           nowMs={nowMs}
-          isActive={s.id === activeSessionId}
+          isActive={s.id === activeRootSessionId}
           isSplit={Boolean(splitSessionId && s.id === splitSessionId)}
           hasPendingConfirm={Boolean(pendingConfirmSessionIds?.has(s.id))}
           pendingConfirmKind={pendingConfirmKindBySession?.[s.id] ?? null}
           unreadState={unreadBySession[s.id]}
           descendantAttn={descendantAttnByParent.get(s.id) ?? null}
           kidsCount={kids?.length ?? 0}
-          runningKidsCount={runningKidsByParent.get(s.id) ?? 0}
+          runningKidsCount={hasRunningDesc ? Math.max(1, runningKidsByParent.get(s.id) ?? 0) : 0}
+          runningSubagentCount={runningSubagentsByThread.get(s.id) ?? 0}
           runningDescendantStartedAt={descendantRuns.earliestRunningStartedAtByParent.get(s.id) ?? null}
           isRenaming={renamingId === s.id}
           canRename={canRename}
@@ -1249,7 +1227,6 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
           onDropRow={handleDropRow}
           onDragEndRow={handleDragEndRow}
         />
-        {variant === 'card' && renderNestedKids(s)}
       </React.Fragment>
     );
   };
@@ -1263,10 +1240,22 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
     partition.activeThreads.length === 0 &&
     !dragState;
 
+  const raidenName = dotsDotName || 'Raiden';
+  const raidenCallActive = dotsCallStatus === 'active';
+  const raidenTitle = dotsEmbedFailed
+    ? `${raidenName} (ChatGPT Dots) — opens in browser app window (Ctrl+Shift+D)`
+    : raidenCallActive
+      ? dotsOpen
+        ? `${raidenName} · Call active${dotsTimerText ? ` (${dotsTimerText})` : ''} — click to hide floating widget (Ctrl+Shift+D)`
+        : `${raidenName} · Call active in background${dotsTimerText ? ` (${dotsTimerText})` : ''} — click to show floating widget (Ctrl+Shift+D)`
+      : dotsOpen
+        ? `Hide floating ${raidenName} widget (keeps session alive, Ctrl+Shift+D)`
+        : `Open floating ${raidenName} widget (Ctrl+Shift+D)`;
+
   return (
     <div className="flex-1 flex flex-col min-h-0">
-      {/* Header bar (1:1 with t3code SidebarThreadHeader) */}
-      <div className="px-2 pt-2.5 pb-2 border-b border-white/[0.06]">
+      {/* Header bar: Search + 4 action slots (Project picker, Home, New thread, Raiden shortcut) */}
+      <div className="px-2.5 pt-1 pb-2 border-b border-white/[0.06]">
         <div className="flex items-center gap-1">
           <div className="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-md bg-white/[0.04] border border-white/[0.07] px-2 text-slate-300 focus-within:border-white/20 focus-within:bg-white/[0.06]">
             <Search className="w-3.5 h-3.5 shrink-0 text-slate-500" />
@@ -1312,21 +1301,20 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5">
-            {projects.length > 0 && (
-              <ProjectScopeMenu
-                projects={projects}
-                scopedProjectIds={activeScopedIds}
-                onSetScopeIds={onSetScopedProjectIds}
-                onToggleScopeId={(id) => {
-                  const has = activeScopedIds.includes(id);
-                  onSetScopedProjectIds(
-                    has ? activeScopedIds.filter((x) => x !== id) : [...activeScopedIds, id]
-                  );
-                }}
-                onAddProject={onAddProject}
-                onNewProject={onNewProject}
-              />
-            )}
+            <ProjectScopeMenu
+              projects={projects}
+              scopedProjectIds={activeScopedIds}
+              onSetScopeIds={onSetScopedProjectIds}
+              onToggleScopeId={(id) => {
+                const has = activeScopedIds.includes(id);
+                onSetScopedProjectIds(
+                  has ? activeScopedIds.filter((x) => x !== id) : [...activeScopedIds, id]
+                );
+              }}
+              onAddProject={onAddProject}
+              onNewProject={onNewProject}
+              onRenameProject={onRenameProject}
+            />
 
             {onOpenHome && (
               <button
@@ -1352,15 +1340,36 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
               <SquarePen className="w-4 h-4" />
             </button>
 
-            <button
-              type="button"
-              onClick={onSwitchToProjectsMode}
-              title="Switch to Projects folder view"
-              aria-label="Switch to Projects folder view"
-              className="h-7 w-7 inline-flex items-center justify-center rounded-md text-slate-400 hover:bg-white/[0.08] hover:text-white transition-colors"
-            >
-              <FolderTree className="w-3.5 h-3.5" />
-            </button>
+            {onToggleRaiden && (
+              <button
+                type="button"
+                onClick={onToggleRaiden}
+                title={raidenTitle}
+                aria-label={raidenName}
+                aria-pressed={Boolean(dotsOpen)}
+                className={`relative h-7 w-7 inline-flex items-center justify-center rounded-md transition-colors ${
+                  dotsOpen
+                    ? 'bg-white/[0.12] text-white'
+                    : raidenCallActive
+                      ? 'bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                      : 'text-slate-300 hover:bg-white/[0.08] hover:text-white'
+                }`}
+              >
+                <Cat className="w-4 h-4" />
+                {raidenCallActive ? (
+                  <span
+                    className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-emerald-400"
+                    title="Call active"
+                  />
+                ) : dotsMounted && !dotsOpen && !dotsEmbedFailed ? (
+                  <span
+                    style={{ backgroundColor: 'var(--accent)' }}
+                    className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full opacity-85"
+                    title={`${raidenName} session active in background`}
+                  />
+                ) : null}
+              </button>
+            )}
           </div>
         </div>
 
@@ -1455,6 +1464,7 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
                             {isSettled ? ' · Settled' : ''}
                           </div>
                         </div>
+                        <SubagentCountBadge count={runningSubagentsByThread.get(s.id) ?? 0} />
                         <ProviderIcon provider={s.provider} className="w-3.5 h-3.5 shrink-0 opacity-65" />
                       </button>
                     </li>
@@ -1475,7 +1485,7 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
               type="button"
               onClick={onAddProject}
               style={{ backgroundColor: 'var(--accent)' }}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md text-[12.5px] font-medium text-slate-950 hover:opacity-90 transition-opacity"
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md text-[12.5px] font-medium text-primary-foreground hover:opacity-90 transition-opacity"
             >
               <Plus className="w-3.5 h-3.5" />
               Add project
@@ -1658,7 +1668,7 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
           <button
             type="button"
             onClick={performUndo}
-            className="inline-flex items-center gap-1 font-medium text-sky-300 hover:text-sky-200 cursor-pointer"
+            className="inline-flex items-center gap-1 font-medium text-brand-300 hover:text-brand-200 cursor-pointer"
           >
             <Undo2 className="w-3 h-3" />
             <span>Undo</span>
@@ -1855,6 +1865,21 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
             >
               <Pencil className="w-3.5 h-3.5 text-slate-400" />
               <span>Rename</span>
+            </button>
+          )}
+
+          {onRenameProject && projectById.get(contextMenu.session.projectId) && (
+            <button
+              type="button"
+              onClick={() => {
+                const proj = projectById.get(contextMenu.session.projectId);
+                setContextMenu(null);
+                if (proj) onRenameProject(proj);
+              }}
+              className="w-full flex items-center gap-2 px-2.5 py-1.5 hover:bg-white/[0.08] text-left"
+            >
+              <Folder className="w-3.5 h-3.5 text-slate-400" />
+              <span>Rename project…</span>
             </button>
           )}
 

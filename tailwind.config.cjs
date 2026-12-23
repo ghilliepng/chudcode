@@ -3,6 +3,25 @@
 // theme (--accent, --surface-bg, --text-primary), so the dashboard picks up the user's theme.
 const token = (name) => `rgb(var(--rm-${name}) / <alpha-value>)`;
 
+// Shades built from the active theme (src/utils/themeTokens.ts): `brand` follows the accent, `slate` keeps
+// Tailwind's lightness and takes the text colour's tint. The mobile app doesn't set these, so slate falls back.
+const brand = Object.fromEntries([100, 200, 300, 400, 500].map((n) => [n, `rgb(var(--brand-${n}) / <alpha-value>)`]));
+const slate = Object.fromEntries(
+  Object.entries({
+    50: '248 250 252',
+    100: '241 245 249',
+    200: '226 232 240',
+    300: '203 213 225',
+    400: '148 163 184',
+    500: '100 116 139',
+    600: '71 85 105',
+    700: '51 65 85',
+    800: '30 41 59',
+    900: '15 23 42',
+    950: '2 6 23',
+  }).map(([n, rgb]) => [n, `rgb(var(--slate-${n}, ${rgb}) / <alpha-value>)`])
+);
+
 module.exports = {
   content: ['./index.html', './src/**/*.{ts,tsx}', './mobile/index.html', './mobile/src/**/*.{ts,tsx}'],
   theme: {
@@ -19,6 +38,10 @@ module.exports = {
       // Any whole-number opacity (bg-card/35, border-border/64, ...), as the ported dashboard uses.
       opacity: Object.fromEntries(Array.from({ length: 101 }, (_, i) => [String(i), String(i / 100)])),
       colors: {
+        brand,
+        slate,
+        strong: 'var(--text-strong)',
+        sidebar: token('sidebar'),
         border: token('border'),
         input: token('input'),
         ring: token('ring'),

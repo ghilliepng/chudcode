@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Folder, FolderPlus, Plus, Search } from 'lucide-react';
+import { Check, Folder, FolderPlus, Pencil, Plus, Search } from 'lucide-react';
 import type { Project } from '../../../shared/types';
+import { getProjectDisplayName } from '../../../shared/projectName';
 import { ProjectAvatar } from './ProjectAvatar';
 
 interface ProjectScopeMenuProps {
@@ -10,6 +11,7 @@ interface ProjectScopeMenuProps {
   onToggleScopeId: (id: string) => void;
   onAddProject: () => void;
   onNewProject?: () => void;
+  onRenameProject?: (project: Project) => void;
 }
 
 /**
@@ -27,10 +29,12 @@ export const ProjectScopeMenu: React.FC<ProjectScopeMenuProps> = ({
   onToggleScopeId,
   onAddProject,
   onNewProject,
+  onRenameProject,
 }) => {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [popupPos, setPopupPos] = useState<{ left: number; top: number } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; project: Project } | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -48,18 +52,26 @@ export const ProjectScopeMenu: React.FC<ProjectScopeMenuProps> = ({
     if (!open) {
       setQuery('');
       setPopupPos(null);
+      setContextMenu(null);
       return;
     }
     setPopupPos(computePopupPos());
     requestAnimationFrame(() => inputRef.current?.focus());
     const onDown = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setContextMenu(null);
+        setOpen(false);
+      }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') {
+        if (contextMenu) setContextMenu(null);
+        else setOpen(false);
+      }
     };
     const onResize = () => {
       setPopupPos(computePopupPos());
+      setContextMenu(null);
     };
     window.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onKey);
@@ -69,7 +81,7 @@ export const ProjectScopeMenu: React.FC<ProjectScopeMenuProps> = ({
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('resize', onResize);
     };
-  }, [open]);
+  }, [open, contextMenu]);
 
   const scopedSet = useMemo(() => new Set(scopedProjectIds), [scopedProjectIds]);
   const scopedProjects = useMemo(
@@ -79,13 +91,16 @@ export const ProjectScopeMenu: React.FC<ProjectScopeMenuProps> = ({
 
   const lower = query.trim().toLowerCase();
   const filteredProjects = useMemo(
-    () => (lower ? projects.filter((p) => p.name.toLowerCase().includes(lower)) : projects),
+    () =>
+      lower
+        ? projects.filter((p) => getProjectDisplayName(p).toLowerCase().includes(lower))
+        : projects,
     [projects, lower]
   );
 
   const tooltip =
     scopedProjects.length > 0
-      ? `Projects: ${scopedProjects.map((p) => p.name).join(', ')} (Shift+click to multi-select)`
+      ? `Projects: ${scopedProjects.map((p) => getProjectDisplayName(p)).join(', ')} (Shift+click to multi-select)`
       : 'Filter by project (Shift+click to multi-select)';
 
   return (
@@ -114,16 +129,16 @@ export const ProjectScopeMenu: React.FC<ProjectScopeMenuProps> = ({
             {scopedProjects.slice(0, 2).map((p, idx) => (
               <span
                 key={p.id}
-                className={idx === 0 ? 'flex' : '-ml-1 flex rounded-[4px] ring-2 ring-[#0f131c]'}
+                className={idx === 0 ? 'flex' : '-ml-1 flex rounded-[4px] ring-2 ring-sidebar'}
               >
-                <ProjectAvatar projectId={p.id} name={p.name} className="w-3.5 h-3.5" />
+                <ProjectAvatar projectId={p.id} name={getProjectDisplayName(p)} className="w-3.5 h-3.5" />
               </span>
             ))}
           </span>
         ) : scopedProjects[0] ? (
           <ProjectAvatar
             projectId={scopedProjects[0].id}
-            name={scopedProjects[0].name}
+            name={getProjectDisplayName(scopedProjects[0])}
             className="w-4 h-4"
           />
         ) : (
@@ -194,9 +209,9 @@ export const ProjectScopeMenu: React.FC<ProjectScopeMenuProps> = ({
                     {scopedProjectIds.length === 0 && (
                       <span
                         style={{ backgroundColor: 'var(--accent)' }}
-                        className="absolute -right-1 -bottom-1 grid w-3 h-3 place-items-center rounded-full ring-2 ring-[#0f131c]"
+                        className="absolute -right-1 -bottom-1 grid w-3 h-3 place-items-center rounded-full ring-2 ring-sidebar"
                       >
-                        <Check className="w-2 h-2 text-slate-950" strokeWidth={3.5} />
+                        <Check className="w-2 h-2 text-primary-foreground" strokeWidth={3.5} />
                       </span>
                     )}
                   </span>
@@ -212,43 +227,102 @@ export const ProjectScopeMenu: React.FC<ProjectScopeMenuProps> = ({
             ) : (
               filteredProjects.map((p) => {
                 const selected = scopedSet.has(p.id);
+                const label = getProjectDisplayName(p);
                 return (
-                  <button
+                  <div
                     key={p.id}
-                    type="button"
-                    onClick={(e) => {
-                      if (e.shiftKey) {
-                        onToggleScopeId(p.id);
-                      } else {
-                        onSetScopeIds([p.id]);
-                        setOpen(false);
-                      }
+                    onContextMenu={(e) => {
+                      if (!onRenameProject) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const menuW = 168;
+                      const menuH = 44;
+                      setContextMenu({
+                        x: Math.min(e.clientX, window.innerWidth - menuW - 8),
+                        y: Math.min(e.clientY, window.innerHeight - menuH - 8),
+                        project: p,
+                      });
                     }}
-                    className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-slate-200 hover:bg-white/[0.07]"
-                    title={`${p.path}\nClick to filter, Shift+click to toggle`}
+                    className="group flex items-center gap-1 pr-1.5 hover:bg-white/[0.07]"
                   >
-                    <span className="relative flex shrink-0">
-                      <ProjectAvatar projectId={p.id} name={p.name} className="w-4 h-4" />
-                      {selected && (
-                        <span
-                          style={{ backgroundColor: 'var(--accent)' }}
-                          className="absolute -right-1 -bottom-1 grid w-3 h-3 place-items-center rounded-full ring-2 ring-[#0f131c]"
-                        >
-                          <Check className="w-2 h-2 text-slate-950" strokeWidth={3.5} />
-                        </span>
-                      )}
-                    </span>
-                    <span className="truncate flex-1">{p.name}</span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        setContextMenu(null);
+                        if (e.shiftKey) {
+                          onToggleScopeId(p.id);
+                        } else {
+                          onSetScopeIds([p.id]);
+                          setOpen(false);
+                        }
+                      }}
+                      className="flex-1 min-w-0 flex items-center gap-2 pl-2.5 pr-1 py-1.5 text-left text-slate-200"
+                      title={`${p.path}\nClick to filter, Shift+click to toggle`}
+                    >
+                      <span className="relative flex shrink-0">
+                        <ProjectAvatar projectId={p.id} name={label} className="w-4 h-4" />
+                        {selected && (
+                          <span
+                            style={{ backgroundColor: 'var(--accent)' }}
+                            className="absolute -right-1 -bottom-1 grid w-3 h-3 place-items-center rounded-full ring-2 ring-sidebar"
+                          >
+                            <Check className="w-2 h-2 text-primary-foreground" strokeWidth={3.5} />
+                          </span>
+                        )}
+                      </span>
+                      <span className="truncate flex-1">{label}</span>
+                    </button>
+                    {onRenameProject && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setContextMenu(null);
+                          setOpen(false);
+                          onRenameProject(p);
+                        }}
+                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded hover:bg-white/10 text-slate-400 hover:text-white shrink-0 transition-opacity"
+                        title="Rename project"
+                        aria-label={`Rename ${label}`}
+                      >
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
                 );
               })
             )}
           </div>
           {projects.length > 1 && (
             <div className="px-2.5 py-1 border-t border-white/[0.07] text-[10.5px] text-slate-500">
-              Shift+click to filter multiple projects
+              Shift+click to filter multiple · right-click to rename
             </div>
           )}
+        </div>
+      )}
+
+      {contextMenu && onRenameProject && (
+        <div
+          style={{
+            left: contextMenu.x,
+            top: contextMenu.y,
+            backgroundColor: 'var(--sidebar-bg)',
+          }}
+          className="fixed z-[60] w-44 rounded-lg border border-white/15 shadow-2xl py-1 text-[12.5px] text-slate-200"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              const target = contextMenu.project;
+              setContextMenu(null);
+              setOpen(false);
+              onRenameProject(target);
+            }}
+            className="w-full flex items-center gap-2 px-2.5 py-1.5 hover:bg-white/[0.08] text-left"
+          >
+            <Pencil className="w-3.5 h-3.5 text-slate-400" />
+            <span>Rename project</span>
+          </button>
         </div>
       )}
     </div>

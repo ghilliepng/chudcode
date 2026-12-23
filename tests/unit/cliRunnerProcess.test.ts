@@ -166,6 +166,12 @@ process.stdin.on('data', (d) => {
     } else if (word === 'bg') {
       say({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 't1', description: 'bg job' }] });
       result('done');
+    } else if (word === 'bgtypes') {
+      say({ type: 'system', subtype: 'background_tasks_changed', tasks: [
+        { task_id: 'a1', task_type: 'local_agent', subagent_type: 'general-purpose', description: 'npm run dev' },
+        { task_id: 'b1', task_type: 'local_bash', description: 'Agent: subagent watcher' },
+      ] });
+      result('done');
     } else if (word === 'closestdin') {
       result('done');
       process.stdin.destroy();
@@ -367,6 +373,18 @@ describe('with a fake CLI', () => {
     assert.deepEqual(a.starts(), ['100000|', '140000|', '|1']);
   });
 
+  test('background tasks keep the task type the CLI reports', async () => {
+    const a = app();
+    await a.send('bgtypes');
+    assert.deepEqual(
+      a.s.activeBackgroundTasks?.map((t) => [t.id, t.taskType, t.subagentType]),
+      [
+        ['a1', 'local_agent', 'general-purpose'],
+        ['b1', 'local_bash', undefined],
+      ]
+    );
+  });
+
   test('an auto-compact change does not restart a process running background tasks', async () => {
     const a = app();
     a.store.updateSettings({ autoCompactPct: 50 } as never);
@@ -465,7 +483,8 @@ describe('with a fake CLI', () => {
       assert.match(r.error || '', /Stopped/);
       await sleep(300);
       assert.deepEqual(a.prompts(), ['/compact']);
-      assert.equal(a.runner.isSessionBusy(a.s.id), false);
+      // The chat is free once Windows has ended the process, which can take a moment on a busy PC.
+      assert.ok(await waitFor(() => !a.runner.isSessionBusy(a.s.id), 5000));
     });
   });
 

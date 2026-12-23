@@ -7,7 +7,7 @@ import {
   startable,
   type Job,
 } from "../../../shared/roadmap";
-import type { RoadmapStartsSettings } from "../../../shared/roadmapIpc";
+import type { RoadmapPlanStatus, RoadmapStartsSettings } from "../../../shared/roadmapIpc";
 import { ramPercent, runningWork, type LoadWindow } from "../../../shared/roadmapLoad";
 import { T, useGT, useMessages, Var } from "./i18n";
 import {
@@ -51,6 +51,12 @@ import {
 import type { EnvironmentProject } from "./roadmapHost";
 import { useRoadmapHost } from "./roadmapHost";
 import { CompactBurndownHeader } from "./CompactBurndownHeader";
+import {
+  PlanUpdatesProvider,
+  planHoldText,
+  planStatusOf,
+  type PlanUpdates,
+} from "./PlanUpdateNotice";
 import { DesignDecisionsInbox, type PendingDecisionEntry } from "./DesignDecisionsPanel";
 import { LiveQueueWidget, type QueueTaskEntry } from "./LiveQueueWidget";
 import { PcResourceBudgetPanel } from "./PcResourceBudgetPanel";
@@ -60,6 +66,7 @@ import {
   roadmapEffortLabel,
   ROADMAP_MODELS,
   ROADMAP_MODEL_ORDER,
+  RoadmapReadOrder,
   TASK_SORT_OPTIONS,
   autoStartIssue,
   buildModelPaceDeltaMap,
@@ -68,6 +75,7 @@ import {
   buildTaskKickoffPrompt,
   countDocumentTasks,
   createEmptyRoadmapDocument,
+  documentAfterRead,
   effortLevelsForModel,
   findPaceSeriesForModel,
   formatPriority,
@@ -82,12 +90,14 @@ import {
   parseRoadmapDocument,
   quickActionInstruction,
   readQueuePreferences,
+  readSelectedProjectKey,
   resolveAvailableModels,
+  resolveSelectedProjectKey,
   saveQueuePreferences,
+  saveSelectedProjectKey,
   scheduled,
   serializeRoadmapDocument,
   sortRoadmapTasks,
-  withDecisionAnswer,
   withStartAgain,
   withStartDecision,
   withTaskSettings,
@@ -149,7 +159,7 @@ export function RoadmapPage() {
   const projects = host.projects;
   const threadShells = host.threadShells;
   const snapshots = useRef(new WeakMap<ProjectRoadmapDocument, string | null>());
-  const generation = useRef(0);
+  const [readOrder] = useState(() => new RoadmapReadOrder());
   const usage = useUsage();
 
   const [view, setView] = useState<"tasks" | "inbox" | "burndown">("tasks");
@@ -217,10 +227,26 @@ export function RoadmapPage() {
   const [docsByProject, setDocsByProject] = useState<
     Readonly<Record<string, ProjectRoadmapDocument>>
   >({});
+  /** What is on screen, also between a change and its render. */
+  const shownDocs = useRef(docsByProject);
+  const showDocs = (docs: Readonly<Record<string, ProjectRoadmapDocument>>) => {
+    shownDocs.current = docs;
+    setDocsByProject(docs);
+  };
+  const [planStatuses, setPlanStatuses] = useState<readonly RoadmapPlanStatus[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [syncTick, setSyncTick] = useState(0);
 
-  const [selectedProjectKey, setSelectedProjectKey] = useState<string>("all");
+  // The saved key is kept even while its project is missing: projects arrive after the page at startup.
+  const [savedProjectKey, setSavedProjectKey] = useState<string>(readSelectedProjectKey);
+  const selectedProjectKey = resolveSelectedProjectKey(
+    savedProjectKey,
+    liveProjects.map(projectKeyOf),
+  );
+  const setSelectedProjectKey = (key: string) => {
+    setSavedProjectKey(key);
+    saveSelectedProjectKey(key);
+  };
   const [modelFilter, setModelFilter] = useState<RoadmapModelKey | "all">("all");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("active");
   const [fitsBudgetOnly, setFitsBudgetOnly] = useState(false);
@@ -262,31 +288,40 @@ export function RoadmapPage() {
   const [draftVerifier, setDraftVerifier] = useState<RoadmapVerifierKey | null>(null);
   const [draftQuota, setDraftQuota] = useState(8);
 
-  const loadRoadmapsImpl = async (_signature: string, _tick: number) => {
-    const ticket = ++generation.current;
-    if (liveProjects.length === 0) return;
-    const entries = await Promise.all(
-      liveProjects.map(async (project) => {
+  /** Reads these projects' roadmaps again and shows what changed. */
+  const readRoadmaps = async (list: readonly EnvironmentProject[]) => {
+    const reads = await Promise.all(
+      list.map(async (project) => {
         const key = projectKeyOf(project);
-        let result: { exists: boolean; contents: string | null } | null;
-        try {
-          result = await window.commandDeck.roadmapRead(project.id);
-        } catch {
-          result = null;
-        }
-        if (result !== null && result.exists !== false && result.contents) {
-          const parsed = parseRoadmapDocument(result.contents, project.title);
-          if (parsed) {
-            snapshots.current.set(parsed, result.contents);
-            return [key, parsed] as const;
-          }
-        }
-        const empty = createEmptyRoadmapDocument(project.title);
-        if (result !== null && result.exists === false) snapshots.current.set(empty, null);
-        return [key, empty] as const;
+        const ticket = readOrder.begin(key);
+        const result = await window.commandDeck.roadmapRead(project.id).catch(() => null);
+        return { project, key, ticket, result };
       }),
     );
-    if (ticket === generation.current) setDocsByProject(Object.fromEntries(entries));
+    const docs = { ...shownDocs.current };
+    let changed = false;
+    for (const { project, key, ticket, result } of reads) {
+      const shown = docs[key];
+      const next = documentAfterRead(
+        shown ? { raw: snapshots.current.get(shown) } : null,
+        result,
+        project.title,
+      );
+      // An unchanged file counts too: an older read that comes in later is still older.
+      const readable = next ? next.raw !== undefined : !!result?.contents;
+      if ((readable && !readOrder.accept(key, ticket)) || !next) continue;
+      if (next.raw !== undefined) snapshots.current.set(next.doc, next.raw);
+      docs[key] = next.doc;
+      changed = true;
+    }
+    if (changed) showDocs(docs);
+  };
+  const loadRoadmapsImpl = async (_signature: string, _tick: number) => {
+    if (liveProjects.length === 0) return;
+    await readRoadmaps(liveProjects);
+    const keys = new Set(liveProjects.map(projectKeyOf));
+    const kept = Object.entries(shownDocs.current).filter(([key]) => keys.has(key));
+    if (kept.length < Object.keys(shownDocs.current).length) showDocs(Object.fromEntries(kept));
     setSyncing(false);
   };
   const loadRoadmapsRef = useRef(loadRoadmapsImpl);
@@ -294,6 +329,29 @@ export function RoadmapPage() {
   useEffect(() => {
     void Promise.resolve().then(() => loadRoadmapsRef.current(projectsSignature, syncTick));
   }, [projectsSignature, syncTick]);
+
+  // A change to ROADMAP.json shows at once; the 5 s poll below covers a folder that can't be watched.
+  const onRoadmapChanged = useRef<(projectId: string) => void>(() => {});
+  onRoadmapChanged.current = (projectId) =>
+    void readRoadmaps(liveProjects.filter((p) => p.id === projectId));
+  useEffect(() => {
+    let news = false;
+    const unsubscribe = window.commandDeck.onStreamEvent((event) => {
+      if (event.type === "roadmap-changed" && event.projectId) {
+        onRoadmapChanged.current(event.projectId);
+      } else if (event.type === "roadmap-plan-status") {
+        news = true;
+        setPlanStatuses(event.roadmapPlan ?? []);
+      }
+    });
+    window.commandDeck.roadmapPlanStatus().then(
+      (statuses) => {
+        if (!news) setPlanStatuses(statuses);
+      },
+      () => {},
+    );
+    return unsubscribe;
+  }, []);
 
   /** The limits the scheduler works with, as the dashboard has them now. */
   const hostSettings = (
@@ -406,9 +464,11 @@ export function RoadmapPage() {
           result = { ok: false };
         }
         if (result.ok) {
-          generation.current++;
+          readOrder.supersede(key);
           snapshots.current.set(nextDoc, contents);
-          setDocsByProject((prev) => ({ ...prev, [key]: nextDoc }));
+          showDocs({ ...shownDocs.current, [key]: nextDoc });
+          // The PM chat may have changed the file again since.
+          void readRoadmaps([project]);
           return { ok: true as const, retry: false };
         }
         return { ok: false as const, retry: true };
@@ -430,7 +490,9 @@ export function RoadmapPage() {
           const freshRaw = freshResult.exists !== false ? freshResult.contents : null;
           const freshDoc = freshRaw
             ? parseRoadmapDocument(freshRaw, project.title)
-            : createEmptyRoadmapDocument(project.title);
+            : expectedRoadmap
+              ? null // gone for a moment: not to be replaced with an empty one
+              : createEmptyRoadmapDocument(project.title);
           if (freshDoc) {
             snapshots.current.set(freshDoc, freshRaw ?? null);
             const second = await attemptWrite(freshDoc, freshRaw ?? null);
@@ -675,7 +737,7 @@ export function RoadmapPage() {
     setShowPmPane(true);
     setPendingPmPrompt(
       [
-        `Sync with my latest dashboard triage for ${doc.projectName} (ROADMAP.json is already updated):`,
+        `Sync with my latest dashboard triage for ${project.title} (ROADMAP.json is already updated):`,
         approvedList.length ? `- Approved queue: ${approvedList.join(", ")}` : null,
         prioritized.length ? `- Priority overrides: ${prioritized.join(", ")}` : null,
         deferredList.length ? `- Deferred: ${deferredList.join(", ")}` : null,
@@ -782,7 +844,9 @@ export function RoadmapPage() {
     task: RoadmapTask,
   ) => {
     if (launchingId !== null) return;
-    const hold = holdReason(task, jobs(project), busy);
+    const hold =
+      planHoldText(planStatusOf(planStatuses, project, task)) ??
+      holdReason(task, jobs(project), busy);
     if (
       savingRef.current ||
       hold ||
@@ -887,6 +951,22 @@ export function RoadmapPage() {
     }
   };
 
+  const planUpdates: PlanUpdates = {
+    statuses: planStatuses,
+    launching: launchingId !== null,
+    canStart: (project, task) => startable(task, chatActivity(project, task)) !== null,
+    startAnyway: (project, task) => {
+      if (launchingId !== null) return;
+      const ref = { projectId: project.id, taskId: task.id };
+      void window.commandDeck.roadmapPlanRelease(ref).then(async (res) => {
+        if (!res.ok) toastManager.add({ type: "error", title: res.error });
+        // A queued task starts by itself now; any other one the user wants started here.
+        else if (!scheduled(task, Date.now())) await startNow(project, task);
+      });
+    },
+    tryAgain: (project) => void window.commandDeck.roadmapPlanRetry(project.id),
+  };
+
   /** Back into the queue in one step, for a task whose chat was stopped, archived or deleted. */
   const queueAgain = async (project: EnvironmentProject, task: RoadmapTask) => {
     if (startable(task, chatActivity(project, task)) !== "again") return;
@@ -921,23 +1001,34 @@ export function RoadmapPage() {
     task: RoadmapTask,
     decisionId: string,
     answer: string,
+    typed: boolean,
   ) => {
-    const ok = await writeProjectDocument(project, (latestDoc) => ({
-      ...latestDoc,
-      milestones: latestDoc.milestones.map((ms) => ({
-        ...ms,
-        tasks: ms.tasks.map((t) =>
-          t.id === task.id ? withDecisionAnswer(t, decisionId, answer, Date.now()) : t,
-        ),
-      })),
-    }));
-    if (ok) {
-      toastManager.add({
-        type: "success",
-        title: gt`Decision saved for ${task.id}`,
-      });
-    }
-    return ok;
+    // Main puts it into the file as it is by then, so this doesn't wait for another save or read.
+    const result = await window.commandDeck
+      .roadmapAnswer({
+        projectId: project.id,
+        taskId: task.id,
+        decisionId,
+        question: task.decisions?.find((d) => d.id === decisionId)?.question ?? "",
+        answer,
+        typed,
+        settings: hostSettings(queuePrefs, pcSettings),
+      })
+      .catch((error: unknown) => ({
+        ok: false as const,
+        error: error instanceof Error ? error.message : String(error),
+      }));
+    await readRoadmaps([project]);
+    toastManager.add(
+      result.ok
+        ? { type: "success", title: gt`Decision saved for ${task.id}` }
+        : {
+            type: "error",
+            title: gt`Decision not saved for ${task.id}`,
+            description: result.error,
+          },
+    );
+    return result.ok;
   };
 
   const handlePlaytestCreateTasks = ({
@@ -1441,6 +1532,7 @@ export function RoadmapPage() {
   const heroSideBySide = hasLivePace && !burndownCollapsed && !queueExpanded;
 
   return (
+    <PlanUpdatesProvider value={planUpdates}>
     <div className="roadmap-root flex h-full min-h-0 min-w-0 flex-1 flex-col bg-transparent text-foreground">
       <RoadmapToaster />
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -1693,7 +1785,6 @@ export function RoadmapPage() {
                 {/* Creative Design Decisions Inbox (only shown when decisions are open) */}
                 <DesignDecisionsInbox
                   entries={pendingDecisionEntries}
-                  saving={saving}
                   onAnswer={answerTaskDecision}
                   onJumpToTask={openTaskInspector}
                 />
@@ -2406,9 +2497,15 @@ export function RoadmapPage() {
             ? changeTask(inspectedEntry.project, inspectedEntry.task, fn)
             : Promise.resolve()
         }
-        onAnswerDecision={(decisionId, answer) =>
+        onAnswerDecision={(decisionId, answer, typed) =>
           inspectedEntry
-            ? answerTaskDecision(inspectedEntry.project, inspectedEntry.task, decisionId, answer)
+            ? answerTaskDecision(
+                inspectedEntry.project,
+                inspectedEntry.task,
+                decisionId,
+                answer,
+                typed,
+              )
             : Promise.resolve(false)
         }
         onUpdateSettings={(patch) =>
@@ -2458,5 +2555,6 @@ export function RoadmapPage() {
         />
       ) : null}
     </div>
+    </PlanUpdatesProvider>
   );
 }

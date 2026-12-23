@@ -84,18 +84,18 @@ export const SessionApprovalCard: React.FC<Props> = ({ onOpenSession, onlySessio
         return (
           <div
             key={req.id}
-            className="rounded-2xl border border-white/[0.12] bg-[#141824]/95 p-4 shadow-2xl backdrop-blur-md space-y-3"
+            className="rounded-2xl border border-white/[0.12] bg-card/95 p-4 shadow-2xl backdrop-blur-md space-y-3"
           >
             <div className="flex items-start gap-2.5">
               <div
                 className={`mt-0.5 rounded-xl border p-1.5 ${
-                  danger ? 'border-rose-400/30 bg-rose-500/15' : 'border-sky-400/30 bg-sky-500/15'
+                  danger ? 'border-rose-400/30 bg-rose-500/15' : 'border-brand-400/30 bg-brand-500/15'
                 }`}
               >
                 {req.kind === 'offer' || req.kind === 'proposal' ? (
-                  <GitBranch className="h-4 w-4 text-sky-300" />
+                  <GitBranch className="h-4 w-4 text-brand-300" />
                 ) : (
-                  <ShieldQuestion className={`h-4 w-4 ${danger ? 'text-rose-300' : 'text-sky-300'}`} />
+                  <ShieldQuestion className={`h-4 w-4 ${danger ? 'text-rose-300' : 'text-brand-300'}`} />
                 )}
               </div>
               <div className="min-w-0 flex-1">
@@ -159,7 +159,7 @@ export const SessionApprovalCard: React.FC<Props> = ({ onOpenSession, onlySessio
                 className={`flex-1 rounded-xl border py-2 text-[12.5px] font-semibold disabled:opacity-50 ${
                   danger
                     ? 'border-rose-400/40 bg-rose-500/25 text-rose-100 hover:bg-rose-500/35'
-                    : 'border-sky-400/40 bg-sky-500/25 text-sky-100 hover:bg-sky-500/35'
+                    : 'border-brand-400/40 bg-brand-500/25 text-brand-100 hover:bg-brand-500/35'
                 }`}
               >
                 {req.approveLabel}

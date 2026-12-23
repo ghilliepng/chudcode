@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { detach } from '../shared/detach';
 import { effortFor, ultracodeFor } from '../shared/effort';
+import { normalizeProjectDisplayName, projectFolderBasename } from '../shared/projectName';
 import { cleanSessionTitle } from '../shared/sessionTitle';
 import {
   computeDescendantRunSummary,
@@ -66,6 +67,14 @@ const SAVE_INTERVAL_FACTOR = 8;
 const RUNNING_MIN_SAVE_INTERVAL_MS = 3000;
 /** Deleted sessions' CLI ids kept so an import never brings them back (newest kept). */
 const MAX_IMPORT_TOMBSTONES = 20_000;
+/** Removed legacy appearance keys safely ignored and stripped when loading or updating settings. */
+const LEGACY_SETTING_KEYS = ['glassBlur', 'glassDarkness'] as const;
+
+function stripLegacySettings(settings: Record<string, unknown>): void {
+  for (const key of LEGACY_SETTING_KEYS) {
+    delete settings[key];
+  }
+}
 
 const STORAGE_VERSION = 2;
 
@@ -282,6 +291,7 @@ export class LocalStore {
     this.sessionsDir = path.join(this.dataDir, 'sessions');
     this.startupBackup = new Promise<void>((resolve) => (this.startupBackupDone = resolve));
     this.state = this.load();
+    this.applyPendingProjectRenames();
     this.startupSessionFiles = null;
     // A background save cut short by quitting leaves its partial temp file behind.
     fs.rm(`${this.statePath}.bg.tmp`, { force: true }, () => {});
@@ -598,6 +608,7 @@ export class LocalStore {
         ...DEFAULT_PRICING,
       },
     };
+    stripLegacySettings(mergedSettings as unknown as Record<string, unknown>);
 
     const savedSessions = (parsed.sessions || []).filter((s): s is Session => Boolean(s && typeof s === 'object'));
     this.runningOnDisk = savedSessions.filter((s) => isSessionActivelyWorking(s)).map((s) => s.id);
@@ -636,11 +647,23 @@ export class LocalStore {
 
     // Keep only live Chud Code runs in state.json; historical Claude JSONL is scanned & cached off-thread
     const liveLedger = (parsed.ledger || []).filter((e) => e.source === 'live');
+    const projects: Project[] = (Array.isArray(parsed.projects) ? parsed.projects : [])
+      .filter((p): p is Project => Boolean(p && typeof p === 'object' && typeof p.id === 'string' && typeof p.path === 'string'))
+      .map((p) => {
+        const explicit = typeof p.displayName === 'string' ? normalizeProjectDisplayName(p.displayName) : '';
+        const folderName = projectFolderBasename(p.path) || p.path;
+        if (explicit) {
+          return { ...p, displayName: explicit, name: explicit };
+        }
+        const cleaned: Project = { ...p, name: (typeof p.name === 'string' && p.name.trim()) || folderName };
+        delete cleaned.displayName;
+        return cleaned;
+      });
 
     return {
       isLegacyV1,
       snap: {
-        projects: parsed.projects || [],
+        projects,
         sessions,
         ledger: liveLedger,
         settings: mergedSettings,
@@ -1123,9 +1146,11 @@ export class LocalStore {
   }
 
   updateSettings(patch: Partial<AppSettings>): AppSettings {
+    const cleanPatch = { ...(patch as Record<string, unknown>) };
+    stripLegacySettings(cleanPatch);
     this.state.settings = {
       ...this.state.settings,
-      ...patch,
+      ...(cleanPatch as Partial<AppSettings>),
       customTheme: patch.customTheme
         ? { ...this.state.settings.customTheme, ...patch.customTheme }
         : this.state.settings.customTheme,
@@ -1161,6 +1186,7 @@ export class LocalStore {
         : this.state.settings.budgets,
       pricing: patch.pricing ? { ...this.state.settings.pricing, ...patch.pricing } : this.state.settings.pricing,
     };
+    stripLegacySettings(this.state.settings as unknown as Record<string, unknown>);
     this.scheduleSave();
     return this.state.settings;
   }
@@ -1189,6 +1215,73 @@ export class LocalStore {
     // Not tombstoned: removing a project is not deleting its chats, and a later import may bring them back.
     for (const s of removed) this.forgetSession(s, false);
     this.scheduleSave();
+  }
+
+  /**
+   * Display-only rename stored against the existing project id without altering `path`,
+   * sessions, git repositories, branches, or worktrees.
+   */
+  renameProject(projectId: string, displayName: string): Project | null {
+    const proj = this.state.projects.find((p) => p.id === projectId);
+    if (!proj) return null;
+    const clean = normalizeProjectDisplayName(displayName);
+    if (!clean) return null;
+    proj.displayName = clean;
+    proj.name = clean;
+    this.scheduleSave();
+    return { ...proj };
+  }
+
+  /**
+   * Consumes an optional one-shot `<dataDir>/pending-project-renames.json` map
+   * (`{ [projectId]: displayName }`) at startup, persists the updated display names into
+   * `state.json`, and removes the pending file so future UI renames always win.
+   */
+  private applyPendingProjectRenames(): void {
+    const pendingPath = path.join(this.dataDir, 'pending-project-renames.json');
+    if (!fs.existsSync(pendingPath)) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(pendingPath, 'utf8'));
+    } catch {
+      try {
+        fs.rmSync(pendingPath, { force: true });
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      try {
+        fs.rmSync(pendingPath, { force: true });
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    let changed = false;
+    for (const [projectId, rawName] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof rawName !== 'string') continue;
+      const clean = normalizeProjectDisplayName(rawName);
+      if (!clean) continue;
+      const proj = this.state.projects.find((p) => p.id === projectId);
+      if (!proj) continue;
+      if (proj.displayName !== clean || proj.name !== clean) {
+        proj.displayName = clean;
+        proj.name = clean;
+        changed = true;
+      }
+    }
+    const consume = () => fs.rm(pendingPath, { force: true }, () => {});
+    if (!changed) {
+      consume();
+      return;
+    }
+    // Consumed only once saved, so a crash in between just applies it again.
+    void this.startupBackup.then(() => {
+      this.saveNow();
+      consume();
+    });
   }
 
   /** Drops a removed session's bookkeeping and file (and, for a delete, tombstones it against re-import). */

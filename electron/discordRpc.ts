@@ -3,6 +3,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { estimateCostUsd, formatTokens, formatUsd } from '../shared/pricing';
+import { getDiscordProjectLabel } from '../shared/projectName';
 import type {
   DiscordRpcActivityState,
   DiscordRpcSettings,
@@ -70,8 +71,8 @@ function prettifyModel(provider: ProviderId, model: string): string {
     if (lower.includes('helium')) return 'Gemini Helium';
     return model || 'Gemini';
   }
-  // Ollama / Local Qwen — strip hf.co/author/ prefix if long
-  const short = (model || 'Local Qwen').split('/').pop() || 'Local Qwen';
+  // Ollama / Local Qwen — strip hf.co/author/ and any local folder path
+  const short = (model || 'Local Qwen').split(/[\\/]/).pop() || 'Local Qwen';
   return `${short.slice(0, 28)} (Local)`;
 }
 
@@ -92,7 +93,7 @@ function classifyToolAction(toolName: string): { label: string; activityState: D
   if (n === 'agent' || n === 'task' || n.includes('subagent')) {
     return { label: 'Orchestrating subagents', activityState: 'subagents' };
   }
-  return { label: `Using ${toolName.slice(0, 28)}`, activityState: 'running' };
+  return { label: 'Using tools', activityState: 'running' };
 }
 
 function getLatestRunningAction(
@@ -169,6 +170,10 @@ export class DiscordRpcService {
     this.schedulePresenceUpdate(false);
   }
 
+  notifyProjectRenamed(): void {
+    this.schedulePresenceUpdate(true);
+  }
+
   syncConfig(): void {
     const cfg = this.getConfig();
     if (!cfg.enabled || !cfg.clientId) {
@@ -221,6 +226,8 @@ export class DiscordRpcService {
     const project = focusSession
       ? snap.projects.find((p) => p.id === focusSession.projectId) || null
       : null;
+    // Privacy: only ever expose the user's explicit Chud Code display name (never folder basename, path, branch, or title).
+    const projectLabel = project ? getDiscordProjectLabel(project) : null;
 
     let activityState: DiscordRpcActivityState = 'idle';
     let details = 'Idle in Chud Code';
@@ -240,16 +247,16 @@ export class DiscordRpcService {
         activityState = action.activityState;
         if (cfg.showLiveActivity) {
           details =
-            cfg.showProjectName && project
-              ? `${action.label} · ${project.name}`
+            cfg.showProjectName && projectLabel
+              ? `${action.label} · ${projectLabel}`
               : action.label;
-        } else if (cfg.showProjectName && project) {
-          details = `Working on ${project.name}`;
+        } else if (cfg.showProjectName && projectLabel) {
+          details = `Working on ${projectLabel}`;
         } else {
           details = 'Coding in Chud Code';
         }
-      } else if (cfg.showProjectName && project) {
-        details = `Idle · ${project.name}`;
+      } else if (cfg.showProjectName && projectLabel) {
+        details = `Idle · ${projectLabel}`;
       } else {
         details = 'Idle in Chud Code';
       }
@@ -273,8 +280,8 @@ export class DiscordRpcService {
           stateParts.push(formatUsd(costUsd));
         }
       }
-      if (runningSessions.length >= 2 && cfg.showProjectName && project) {
-        stateParts.push(project.name);
+      if (runningSessions.length >= 2 && cfg.showProjectName && projectLabel) {
+        stateParts.push(projectLabel);
       }
     }
 

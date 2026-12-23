@@ -11,6 +11,7 @@ test('parseStatusV2 reads the branch, changes, renames, unmerged and untracked e
   const out = [
     '# branch.oid 0123456789abcdef',
     '# branch.head main',
+    '# branch.ab +3 -1',
     '1 .M N... 100644 100644 100644 aaa bbb src/a b.ts', // work-tree modification, path with a space
     '1 A. N... 000000 100644 100644 000 bbb new.ts', // staged add
     '1 MM N... 100644 100644 100644 aaa bbb both.ts', // staged + modified
@@ -24,6 +25,8 @@ test('parseStatusV2 reads the branch, changes, renames, unmerged and untracked e
   const r = parseStatusV2(out);
   assert.equal(r.branch, 'main');
   assert.equal(r.oid, '0123456789abcdef');
+  assert.equal(r.ahead, 3);
+  assert.equal(r.behind, 1);
   assert.deepEqual(
     r.changedFiles.map((f) => [f.path, f.status, f.staged]),
     [

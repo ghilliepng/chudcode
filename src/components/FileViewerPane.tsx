@@ -139,7 +139,7 @@ export const FileViewerPane: React.FC<Props> = ({
             key={lineNo}
             ref={isHighlighted ? highlightRowRef : undefined}
             className={`flex px-3 hover:bg-white/[0.03] ${
-              isHighlighted ? 'bg-sky-500/20 border-l-2 border-sky-400' : ''
+              isHighlighted ? 'bg-brand-500/20 border-l-2 border-brand-400' : ''
             }`}
           >
             <span className="w-11 shrink-0 pr-3 text-right select-none text-slate-600">
@@ -195,7 +195,7 @@ export const FileViewerPane: React.FC<Props> = ({
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
       {/* Header */}
-      <div className="px-3.5 py-2 border-b border-white/[0.08] bg-black/35 flex items-center justify-between gap-2 shrink-0">
+      <div className="px-3.5 py-2 border-b border-white/[0.08] bg-black/20 flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <Icon className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
           <div className="min-w-0">
@@ -392,14 +392,14 @@ export const FileViewerPane: React.FC<Props> = ({
             />
           </Suspense>
         ) : isHtmlFile && !htmlSourceMode ? (
-          <div className="h-full w-full bg-white">
+          <div className="h-full w-full bg-white relative overflow-hidden rounded-b-[15px]">
             <webview
               ref={(el) => {
                 htmlPreviewRef.current = el as unknown as { reload?: () => void } | null;
               }}
               src={localFileUrl(data.path)}
               partition="chudhtmlpreview"
-              className="w-full h-full"
+              className="w-full h-full rounded-b-[15px]"
             />
           </div>
         ) : data.kind === 'markdown' && !mdRawMode ? (
@@ -492,7 +492,7 @@ export const FileViewerPane: React.FC<Props> = ({
               type="button"
               onClick={() => void window.commandDeck.openPathInExplorer(data.path)}
               style={{ backgroundColor: 'var(--accent)' }}
-              className="px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-slate-950 hover:opacity-90"
+              className="px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-primary-foreground hover:opacity-90"
             >
               Open in Default App
             </button>

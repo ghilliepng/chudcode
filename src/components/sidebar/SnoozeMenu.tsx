@@ -100,7 +100,7 @@ export const SnoozeMenuButton: React.FC<SnoozeMenuButtonProps> = ({
         onPointerDown={(e) => e.stopPropagation()}
         className={`inline-flex h-full cursor-pointer items-center gap-0.5 rounded px-1.5 text-[11.5px] transition-colors ${
           onDismissWoke
-            ? 'text-sky-300 hover:bg-sky-500/15'
+            ? 'text-brand-300 hover:bg-brand-500/15'
             : 'text-slate-400 hover:text-white hover:bg-white/10'
         }`}
       >
@@ -129,7 +129,7 @@ export const SnoozeMenuButton: React.FC<SnoozeMenuButtonProps> = ({
                       onDismissWoke();
                       onOpenChange(false);
                     }}
-                    className="w-full text-left px-2.5 py-1.5 hover:bg-white/[0.08] text-sky-300 flex items-center justify-between"
+                    className="w-full text-left px-2.5 py-1.5 hover:bg-white/[0.08] text-brand-300 flex items-center justify-between"
                   >
                     <span>Dismiss Woke notification</span>
                   </button>
@@ -196,12 +196,12 @@ export const SnoozeMenuButton: React.FC<SnoozeMenuButtonProps> = ({
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') applyCustom();
                     }}
-                    className="w-16 bg-white/[0.06] border border-white/15 rounded px-2 py-1 text-[12px] text-white focus:outline-none focus:border-sky-400/60"
+                    className="w-16 bg-white/[0.06] border border-white/15 rounded px-2 py-1 text-[12px] text-white focus:outline-none focus:border-brand-400/60"
                   />
                   <select
                     value={durationUnit}
                     onChange={(e) => setDurationUnit(e.target.value as 'minutes' | 'hours' | 'days')}
-                    className="flex-1 bg-[#141a26] border border-white/15 rounded px-2 py-1 text-[12px] text-white focus:outline-none"
+                    className="flex-1 bg-popover border border-white/15 rounded px-2 py-1 text-[12px] text-white focus:outline-none"
                   >
                     <option value="minutes">minutes</option>
                     <option value="hours">hours</option>
@@ -236,7 +236,7 @@ export const SnoozeMenuButton: React.FC<SnoozeMenuButtonProps> = ({
                   type="button"
                   onClick={applyCustom}
                   style={{ backgroundColor: 'var(--accent)' }}
-                  className="px-2.5 py-1 rounded text-[11px] font-medium text-slate-950 hover:opacity-90"
+                  className="px-2.5 py-1 rounded text-[11px] font-medium text-primary-foreground hover:opacity-90"
                 >
                   Snooze
                 </button>

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { RotateCw, X } from 'lucide-react';
 import type { InterruptedChats, Project } from '../../shared/types';
+import { getProjectDisplayName } from '../../shared/projectName';
 
 const count = (n: number) => (n === 1 ? '1 chat' : `${n} chats`);
 
@@ -45,14 +46,15 @@ export const InterruptedChatsCard: React.FC<{
 
   return (
     <div
-      className="fixed left-1/2 top-12 z-[140] flex w-[420px] max-w-[92vw] -translate-x-1/2 flex-col gap-3 rounded-2xl border border-white/[0.12] bg-[#141824]/95 p-4 shadow-2xl backdrop-blur-md"
+      className="fixed left-1/2 top-12 z-[140] flex w-[420px] max-w-[92vw] -translate-x-1/2 flex-col gap-3 rounded-2xl border border-white/[0.12] bg-card/95 p-4 shadow-2xl backdrop-blur-md"
       role="region"
       aria-label="Chats cut off by the restart"
     >
       <div className="text-[13.5px] font-semibold text-white">{title}</div>
       <ul className="-mx-1 max-h-[45vh] overflow-y-auto">
         {chats.map((c) => {
-          const project = projects.find((p) => p.id === c.projectId)?.name;
+          const proj = projects.find((p) => p.id === c.projectId);
+          const project = proj ? getProjectDisplayName(proj) : undefined;
           const subs = c.subSessions.length;
           const detail = [project, subs ? `${subs} sub-session${subs === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · ');
           return (
@@ -100,7 +102,7 @@ export const InterruptedChatsCard: React.FC<{
             <button
               type="button"
               onClick={() => resume(waiting)}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-500/25 py-2 text-[12.5px] font-semibold text-sky-100 hover:bg-sky-500/35"
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-brand-400/40 bg-brand-500/25 py-2 text-[12.5px] font-semibold text-brand-100 hover:bg-brand-500/35"
             >
               <RotateCw className="h-3.5 w-3.5" />
               {failed ? 'Try again' : waiting.length === 1 ? 'Resume' : 'Resume all'}

@@ -1,6 +1,6 @@
 // Pure helpers for the chat transcript: grouping messages into turns with stable arrays, and
 // matching Agent-tool subagent sessions to the turn whose tool calls spawned them.
-import type { ChatMessage, Session } from '../../shared/types';
+import type { BackgroundTaskInfo, ChatMessage, Session, ToolActivity } from '../../shared/types';
 
 export type ChatGroup =
   | { kind: 'single'; msg: ChatMessage }
@@ -44,6 +44,26 @@ export function groupMessages(
     i = j;
   }
   return { groups, turns };
+}
+
+/**
+ * A tool call that spawned a subagent. The runner links the call to the child session it created, so
+ * this goes by that link; the main chat leaves these to the Subagents panel.
+ */
+export function isSubagentSpawn(tool: Pick<ToolActivity, 'childSessionId'>): boolean {
+  return Boolean(tool.childSessionId);
+}
+
+/** Claude CLI task types that are agents. Shell commands, monitors and workflows have their own types. */
+const AGENT_TASK_TYPES: ReadonlySet<string> = new Set(['local_agent', 'remote_agent', 'in_process_teammate']);
+
+/**
+ * Whether a background task is a subagent, by the CLI's task type (never its label). A task without
+ * a type stays an ordinary background task, and so does a backgrounded main session, which the CLI
+ * also types "local_agent".
+ */
+export function isSubagentTask(task: Pick<BackgroundTaskInfo, 'taskType' | 'subagentType'>): boolean {
+  return Boolean(task.taskType && AGENT_TASK_TYPES.has(task.taskType)) && task.subagentType !== 'main-session';
 }
 
 export interface SubagentIndex {

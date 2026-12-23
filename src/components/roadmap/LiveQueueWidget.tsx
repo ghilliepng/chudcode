@@ -28,6 +28,7 @@ import {
   ZapIcon,
 } from "lucide-react";
 import { useState } from "react";
+import { PlanUpdateNotice, planHoldText, usePlanStatusOf } from "./PlanUpdateNotice";
 import {
   Button,
   ProviderInstanceIcon,
@@ -156,6 +157,7 @@ function CompactQueueRow({
   const savedPrompt = task.prompt || originalPrompt;
   const [editingPrompt, setEditingPrompt] = useState<string | null>(null);
   const pending = saving || launching;
+  const planHold = planHoldText(usePlanStatusOf()(entry.project, task));
 
   const saveQuickPrompt = async () => {
     if (editingPrompt === null || !editingPrompt.trim() || pending) return;
@@ -208,7 +210,7 @@ function CompactQueueRow({
           <span className="shrink-0 rounded border border-success/35 bg-success/12 px-1 py-0.5 text-4xs font-medium leading-none text-success">
             <T>Next</T>
           </span>
-        ) : holdText ? (
+        ) : holdText && !planHold ? (
           <span
             title={holdText}
             className="max-w-24 shrink-0 truncate rounded border border-warning/35 bg-warning-surface px-1 py-0.5 text-4xs font-medium leading-none text-warning"
@@ -282,10 +284,10 @@ function CompactQueueRow({
           <Button
             size="icon-micro"
             variant="ghost"
-            disabled={pending || !!startNowIssue(task)}
+            disabled={pending || !!startNowIssue(task) || !!planHold}
             onClick={onStartNow}
             aria-label={gt`Start ${{ title: task.title }} now`}
-            title={startNowIssue(task) ?? gt`Start now, even if the queue is paused or full`}
+            title={planHold ?? startNowIssue(task) ?? gt`Start now, even if the queue is paused or full`}
           >
             <PlayIcon className="size-3" />
           </Button>
@@ -339,6 +341,8 @@ function CompactQueueRow({
           </Button>
         </div>
       </div>
+
+      <PlanUpdateNotice project={entry.project} task={task} className="mt-1.5" />
 
       {editingPrompt !== null ? (
         <div className="mt-2 space-y-1.5 border-t border-border/60 pt-2">
@@ -523,6 +527,7 @@ function ExpandedQueueCard({
 
   const pending = saving || launching;
   const issue = autoStartIssue(task);
+  const planHold = planHoldText(usePlanStatusOf()(project, task));
 
   return (
     <div
@@ -582,7 +587,7 @@ function ExpandedQueueCard({
                   <span className="rounded border border-success/40 bg-success/15 px-1.5 py-0.5 text-4xs font-medium text-success">
                     <T>Next up</T>
                   </span>
-                ) : holdText ? (
+                ) : holdText && !planHold ? (
                   <span className="rounded border border-warning/35 bg-warning-surface px-1.5 py-0.5 text-4xs font-medium text-warning">
                     {holdText}
                   </span>
@@ -662,6 +667,8 @@ function ExpandedQueueCard({
           </Button>
         </div>
       </div>
+
+      <PlanUpdateNotice project={project} task={task} className="mt-2" />
 
       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -848,8 +855,8 @@ function ExpandedQueueCard({
           <Button
             size="xs"
             variant="outline"
-            disabled={pending || anyChanged || !!startNowIssue(task)}
-            title={startNowIssue(task) ?? gt`Start it at once, even if the queue is paused or full`}
+            disabled={pending || anyChanged || !!startNowIssue(task) || !!planHold}
+            title={planHold ?? startNowIssue(task) ?? gt`Start it at once, even if the queue is paused or full`}
             onClick={onStartNow}
           >
             <PlayIcon className="size-3" />
@@ -1169,7 +1176,10 @@ export function LiveQueueWidget({
     openThreadById(threadId);
   };
 
+  const planStatusOf = usePlanStatusOf();
   const computeHoldText = (entry: QueueTaskEntry): string | null => {
+    const planHold = planHoldText(planStatusOf(entry.project, entry.task));
+    if (planHold) return planHold;
     const pKey = `${entry.project.environmentId}:${entry.project.id}`;
     const localTasks = allTasksByProject.get(pKey) ?? [];
     const depOrConflict = holdReason(entry.task, localTasks, busyTasks);
@@ -1912,6 +1922,7 @@ export function LiveQueueWidget({
               const { project, task } = entry;
               const spec = ROADMAP_MODELS[task.model];
               const issue = autoStartIssue(task);
+              const planHold = planHoldText(planStatusOf(project, task));
               return (
                 <div
                   key={entryKey(entry)}
@@ -1939,13 +1950,14 @@ export function LiveQueueWidget({
                       <span>~{task.estimatedQuotaPercent}%</span>
                       {issue ? <span className="text-warning">{issue}</span> : null}
                     </div>
+                    <PlanUpdateNotice project={project} task={task} />
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
                     <Button
                       size="xs"
                       variant="ghost"
-                      disabled={saving || launching || !!issue}
-                      title={gt`Start it at once, even if the queue is paused or full`}
+                      disabled={saving || launching || !!issue || !!planHold}
+                      title={planHold ?? gt`Start it at once, even if the queue is paused or full`}
                       onClick={() => onStartNow(project, task)}
                     >
                       <PlayIcon className="size-3" />

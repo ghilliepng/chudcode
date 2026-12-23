@@ -21,6 +21,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createProjectFolder, defaultProjectParent } from './projectCreate';
+import { WALLPAPER_SCHEME, WALLPAPER_VIDEO_EXTENSIONS, isWallpaperFile } from '../shared/wallpaper';
+import { createWallpaperRequestHandler } from './wallpaperProtocol';
 import { sanitizeProjectGroups } from '../shared/projectGroups';
 import { sanitizeIdleCompactTest } from '../shared/idleCompact';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -38,7 +40,13 @@ import { RemoteControlService } from './remoteServer';
 import { SessionMgmtService } from './sessionMgmt';
 import { RoadmapService } from './roadmap/service';
 import { publishDryRun, type PublishRequest } from './roadmap/pullRequest';
-import { validateRoadmapKickoff, validateRoadmapStartNow, validateRoadmapWrite } from '../shared/roadmapIpc';
+import {
+  validateRoadmapAnswer,
+  validateRoadmapKickoff,
+  validateRoadmapStartNow,
+  validateRoadmapTaskRef,
+  validateRoadmapWrite,
+} from '../shared/roadmapIpc';
 import { AutoResumeService } from './autoResume';
 import { RestartResumeService } from './restartResume';
 import {
@@ -91,7 +99,7 @@ import {
   normFsPath,
   safeExternalUrl,
 } from './mainSecurity';
-import { THEME_PRESETS } from '../shared/pricing';
+import { resolveThemeColors } from '../shared/pricing';
 import { sanitizeVoiceSettings } from '../shared/voice';
 import {
   VOICE_SCHEME,
@@ -178,6 +186,7 @@ const voiceModelsDir = path.join(store.getDataDir(), 'voice-models');
 // Privileged schemes must be registered before the app is ready.
 protocol.registerSchemesAsPrivileged([
   { scheme: VOICE_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
+  { scheme: WALLPAPER_SCHEME, privileges: { standard: true, secure: true, corsEnabled: true, stream: true } },
 ]);
 const thumbnails = new ThumbnailService({ dir: path.join(store.getDataDir(), 'thumbs') });
 const discordRpc = new DiscordRpcService(store);
@@ -274,10 +283,12 @@ function refreshGeminiUsageAfterTurn(sessionId: string | undefined): void {
   }, GEMINI_AFTER_TURN_DELAY_MS).unref?.();
 }
 
-/** While a Gemini session is working, its usage is read every minute so long turns show up as they go. */
+/** Gemini usage: every minute while a Gemini session works, every 10 minutes otherwise while visible. */
 function refreshGeminiUsageWhileRunning(): void {
   const busy = store.getSnapshot().sessions.some((s) => s.provider === 'antigravity' && s.status === 'running');
-  if (busy) void analytics.refreshGeminiLive(AGY_USAGE_WHILE_RUNNING_MIN_INTERVAL_MS).catch(() => {});
+  void analytics
+    .refreshGeminiLive(busy ? AGY_USAGE_WHILE_RUNNING_MIN_INTERVAL_MS : 10 * 60_000)
+    .catch(() => {});
 }
 
 function broadcast(event: StreamEventPayload): void {
@@ -306,6 +317,7 @@ function broadcast(event: StreamEventPayload): void {
   sessionMgmt?.observe(event);
   autoResume?.observe(event);
   restartResume?.observe(event);
+  roadmap?.observe(event);
 }
 
 initCrashLogger(() => ({
@@ -350,7 +362,10 @@ const limitLog = new LimitLog(() => store.getDataDir());
 /** Also catches what other apps spend while Chud Code is open, for `npm run limit:report`. */
 const logClaudeLimits = (): void => {
   getClaudeUsage().then(
-    (snapshot) => limitLog.poll(snapshot),
+    (snapshot) => {
+      limitLog.poll(snapshot);
+      analytics.updateClaudeLive(snapshot);
+    },
     () => {} // signed out or offline: nothing to record
   );
 };
@@ -376,6 +391,12 @@ roadmap = new RoadmapService({
   runner,
   worktrees: sessionMgmt,
   emit: broadcast,
+  notify: (event) => rendererEvents.push(event),
+  interrupted: (sessionId) => {
+    const { chats, auto } = restartResume?.state() ?? { chats: [], auto: false };
+    const chat = chats.find((c) => c.sessionId === sessionId);
+    return chat ? (auto || chat.resuming ? 'resuming' : 'offered') : null;
+  },
   stateDir: store.getDataDir(),
   policyPath: process.env.CHUD_ROADMAP_CONFIG?.trim() || undefined,
   log: (line) => logEvent('roadmap', line),
@@ -399,7 +420,14 @@ autoResume = new AutoResumeService({
       : (await getClaudeUsage()).limits,
   emit: broadcast,
 });
-runner.setAutoResumeHooks(autoResume);
+runner.setAutoResumeHooks({
+  onRateLimited: (hit) => autoResume?.onRateLimited(hit),
+  onUserMessage: (sessionId) => autoResume?.onUserMessage(sessionId),
+  onUserStop: (sessionId) => {
+    roadmap?.noteStop(sessionId);
+    autoResume?.onUserStop(sessionId);
+  },
+});
 // Chats the last close cut off: resumed once the window is up (InterruptedChatsCard shows them).
 restartResume = new RestartResumeService({
   store,
@@ -620,13 +648,13 @@ function readImageAsDataUrl(filePath?: string): string | null {
 function resolveWallpaperUrl(filePath?: string): string | null {
   if (!filePath) return null;
   // In packaged builds (file:// renderer origin), Chromium loads local file:// images natively in <5ms
-  // without base64-encoding megabytes across IPC. Keep data URLs in dev mode (http:// origin).
+  // without base64-encoding megabytes across IPC, and streams videos from disk. Dev mode (http:// origin)
+  // can't load file://, so it gets data URLs, images only.
   if (!process.env.VITE_DEV_SERVER_URL) {
     try {
       const cleanPath = filePath.replace(/^file:\/\//i, '').replace(/^\/([a-zA-Z]:)/, '$1').trim();
       if (!isAllowedLocalReadPath(cleanPath)) return null;
-      const ext = path.extname(cleanPath).toLowerCase();
-      if (!['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg'].includes(ext)) return null;
+      if (!isWallpaperFile(cleanPath)) return null;
       if (!fs.existsSync(cleanPath)) return null;
       const stat = fs.statSync(cleanPath);
       if (!stat.isFile()) return null;
@@ -638,27 +666,22 @@ function resolveWallpaperUrl(filePath?: string): string | null {
   return readImageAsDataUrl(filePath);
 }
 
-function getActiveSidebarBg(): string {
-  const s = store.getSettings();
-  if (s.themePreset === 'custom') {
-    return s.customTheme?.sidebarBg || '#0f131c';
-  }
-  return THEME_PRESETS[s.themePreset]?.colors.sidebarBg || '#0f131c';
+function getActiveBgBase(): string {
+  return resolveThemeColors(store.getSettings()).bgBase;
 }
 
-function getActiveBgBase(): string {
-  const s = store.getSettings();
-  if (s.themePreset === 'custom') {
-    return s.customTheme?.bgBase || '#0b0e14';
-  }
-  return THEME_PRESETS[s.themePreset]?.colors.bgBase || '#0b0e14';
+function getActiveTitleBarSymbolColor(): string {
+  return resolveThemeColors(store.getSettings()).textPrimary;
 }
+
+/** Windows centres its buttons in this height, so 52 puts them on the header row's centre line (y = 26: midway between the window top and the right-hand cards). */
+const TITLEBAR_OVERLAY_HEIGHT = 52;
 
 function syncTitleBarOverlay(): void {
   const overlay = {
-    color: getActiveSidebarBg(),
-    symbolColor: '#cbd5e1',
-    height: 35,
+    color: '#00000000',
+    symbolColor: getActiveTitleBarSymbolColor(),
+    height: TITLEBAR_OVERLAY_HEIGHT,
   };
   for (const win of [mainWindow]) {
     if (!win || win.isDestroyed()) continue;
@@ -773,7 +796,6 @@ function createWindow(): void {
   ];
   const iconPath = iconCandidates.find((p) => fs.existsSync(p));
   const windowIcon = iconPath ? nativeImage.createFromPath(iconPath) : undefined;
-  const sidebarBg = getActiveSidebarBg();
   const bgBase = getActiveBgBase();
 
   mainWindow = new BrowserWindow({
@@ -786,9 +808,9 @@ function createWindow(): void {
     icon: windowIcon,
     titleBarStyle: 'hidden',
     titleBarOverlay: {
-      color: sidebarBg,
-      symbolColor: '#cbd5e1',
-      height: 35,
+      color: '#00000000',
+      symbolColor: getActiveTitleBarSymbolColor(),
+      height: TITLEBAR_OVERLAY_HEIGHT,
     },
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -995,7 +1017,12 @@ function registerIpcHandlers(): void {
     const res = await dialog.showOpenDialog(mainWindow, {
       title: 'Choose Background Wallpaper',
       properties: ['openFile'],
-      filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
+      filters: [
+        {
+          name: 'Images and videos',
+          extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', ...WALLPAPER_VIDEO_EXTENSIONS],
+        },
+      ],
     });
     if (res.canceled || res.filePaths.length === 0) return null;
     const chosen = res.filePaths[0];
@@ -1007,6 +1034,7 @@ function registerIpcHandlers(): void {
   });
 
   handle('wallpaper:load', (_e, filePath?: string) => resolveWallpaperUrl(filePath));
+  handle('system:idle-seconds', () => powerMonitor.getSystemIdleTime());
   handle('image:load-local', (_e, filePath: string) => readImageAsDataUrl(filePath));
   // Right-click > Copy image in the image viewer: a data URL, or a local image path the user opened.
   handle('image:copy', (_e, rawSrc: unknown): boolean => {
@@ -1057,6 +1085,15 @@ function registerIpcHandlers(): void {
   handle('project:remove', (_e, projectId: string) => {
     store.removeProject(projectId);
   });
+  handle('project:rename', (_e, projectId: unknown, displayName: unknown) => {
+    if (typeof projectId !== 'string' || typeof displayName !== 'string') return null;
+    const updated = store.renameProject(projectId, displayName);
+    if (updated) {
+      broadcast({ type: 'project-updated', project: updated });
+      discordRpc.notifyProjectRenamed();
+    }
+    return updated;
+  });
   handle('project:collapse', (_e, projectId: string, collapsed: boolean) =>
     store.toggleProjectCollapsed(projectId, collapsed)
   );
@@ -1106,6 +1143,7 @@ function registerIpcHandlers(): void {
     'session:update-triage',
     (_e, updates: Array<{ sessionId: string; patch: SessionTriagePatch }>) => {
       const changed = store.updateSessionTriage(updates);
+      runner.cancelParkedCompactions(changed);
       for (const s of changed) broadcast({ type: 'session-updated', session: s });
       for (const s of changed) if (s.archived) runner.releaseCodexIfOff(s.id); // archived GPT/Gemini session: revoke its tokens
       return changed;
@@ -1138,6 +1176,23 @@ function registerIpcHandlers(): void {
     const req = validateRoadmapWrite(raw);
     if (typeof req === 'string') return { ok: false, error: req };
     return roadmap ? roadmap.write(req) : { ok: false, error: 'Roadmap host unavailable' };
+  });
+  handle('roadmap:answer', async (_e, raw: unknown) => {
+    const req = validateRoadmapAnswer(raw);
+    if (typeof req === 'string') return { ok: false, error: req };
+    return roadmap ? roadmap.answer(req) : { ok: false, error: 'Roadmap host unavailable' };
+  });
+  handle('roadmap:plan-status', () => roadmap?.planStatus() ?? []);
+  handle('roadmap:plan-release', (_e, raw: unknown) => {
+    const ref = validateRoadmapTaskRef(raw);
+    if (typeof ref === 'string') return { ok: false, error: ref };
+    roadmap?.releasePlanHold(ref);
+    return { ok: true };
+  });
+  handle('roadmap:plan-retry', (_e, projectId: unknown) => {
+    if (typeof projectId !== 'string' || !projectId || projectId.length > 200) return { ok: false, error: 'Invalid project' };
+    roadmap?.retryPlan(projectId);
+    return { ok: true };
   });
   handle('roadmap:start-now', async (_e, raw: unknown) => {
     const req = validateRoadmapStartNow(raw);
@@ -1357,7 +1412,7 @@ function registerIpcHandlers(): void {
     if (patch.autoResumeAfterLimit !== undefined || patch.autoResumeWeeklyLimit !== undefined) {
       autoResume?.settingsChanged();
     }
-    if (patch.themePreset !== undefined || patch.customTheme !== undefined) {
+    if (patch.themePreset !== undefined || patch.customTheme !== undefined || patch.wallpaperTheme !== undefined) {
       syncTitleBarOverlay();
     }
     if (patch.discordRpc !== undefined) {
@@ -2185,6 +2240,13 @@ app.whenReady().then(() => {
       log: (msg) => logEvent('voice', msg),
     })
   );
+  protocol.handle(
+    WALLPAPER_SCHEME,
+    createWallpaperRequestHandler(() => {
+      const file = store.getSettings().wallpaperPath;
+      return file && isWallpaperFile(file) && isAllowedLocalReadPath(file) ? file : null;
+    })
+  );
 
   registerIpcHandlers();
   createWindow();
@@ -2197,6 +2259,7 @@ app.whenReady().then(() => {
     if (backgroundStarted) return;
     backgroundStarted = true;
     void runner.ensureBrowserBridge();
+    dotsService.prewarm();
     discordRpc.start();
     analytics.prewarm();
     runner.prewarmStatuses();

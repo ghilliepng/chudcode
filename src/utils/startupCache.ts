@@ -1,5 +1,6 @@
-import { DEFAULT_SETTINGS, THEME_PRESETS } from '../../shared/pricing';
+import { DEFAULT_SETTINGS, resolveThemeColors } from '../../shared/pricing';
 import { deriveDashboardTokens } from './dashboardTheme';
+import { deriveUiTokens } from './themeTokens';
 import type {
   AppSettings,
   BackdropStyle,
@@ -16,12 +17,11 @@ const CONTEXT_KEY = 'chudcode:startup:context:v1';
 export interface CachedAppearance {
   themePreset: ThemePresetId;
   customTheme: CustomThemeColors;
+  wallpaperTheme?: AppSettings['wallpaperTheme'];
   backdropStyle: BackdropStyle;
   wallpaperPath?: string;
   wallpaperUrl?: string | null;
   wallpaperOpacity: number;
-  glassBlur: number;
-  glassDarkness: number;
   sidebarMode?: 'threads' | 'projects';
 }
 
@@ -36,15 +36,9 @@ interface CachedContextPayload {
 }
 
 export function applyThemeCssVars(
-  themePreset: ThemePresetId,
-  customTheme: CustomThemeColors,
-  glassBlur: number,
-  glassDarkness: number
+  settings: Pick<AppSettings, 'themePreset' | 'customTheme' | 'wallpaperTheme'>
 ): void {
-  const colors =
-    themePreset === 'custom'
-      ? customTheme
-      : THEME_PRESETS[themePreset]?.colors || THEME_PRESETS['midnight-cockpit'].colors;
+  const colors = resolveThemeColors(settings);
   const root = document.documentElement;
   root.style.setProperty('--accent', colors.accent);
   root.style.setProperty('--accent-secondary', colors.accentSecondary);
@@ -52,11 +46,9 @@ export function applyThemeCssVars(
   root.style.setProperty('--sidebar-bg', colors.sidebarBg);
   root.style.setProperty('--surface-bg', colors.surfaceBg);
   root.style.setProperty('--text-primary', colors.textPrimary);
-  for (const [name, value] of Object.entries(deriveDashboardTokens(colors))) {
+  for (const [name, value] of Object.entries({ ...deriveDashboardTokens(colors), ...deriveUiTokens(colors) })) {
     root.style.setProperty(name, value);
   }
-  root.style.setProperty('--glass-blur', `${glassBlur}px`);
-  root.style.setProperty('--glass-darkness', String(glassDarkness));
 }
 
 export function readCachedAppearance(): CachedAppearance | null {
@@ -71,6 +63,7 @@ export function readCachedAppearance(): CachedAppearance | null {
         ...DEFAULT_SETTINGS.customTheme,
         ...(parsed.customTheme || {}),
       },
+      wallpaperTheme: parsed.wallpaperTheme,
       backdropStyle: parsed.backdropStyle || DEFAULT_SETTINGS.backdropStyle,
       wallpaperPath: parsed.wallpaperPath,
       wallpaperUrl: parsed.wallpaperUrl ?? null,
@@ -78,12 +71,6 @@ export function readCachedAppearance(): CachedAppearance | null {
         typeof parsed.wallpaperOpacity === 'number'
           ? parsed.wallpaperOpacity
           : DEFAULT_SETTINGS.wallpaperOpacity,
-      glassBlur:
-        typeof parsed.glassBlur === 'number' ? parsed.glassBlur : DEFAULT_SETTINGS.glassBlur,
-      glassDarkness:
-        typeof parsed.glassDarkness === 'number'
-          ? parsed.glassDarkness
-          : DEFAULT_SETTINGS.glassDarkness,
       sidebarMode:
         parsed.sidebarMode === 'projects' || parsed.sidebarMode === 'threads'
           ? parsed.sidebarMode
@@ -104,12 +91,11 @@ export function writeCachedAppearance(settings: AppSettings, wallpaperUrl: strin
     const payload: CachedAppearance = {
       themePreset: settings.themePreset,
       customTheme: settings.customTheme,
+      wallpaperTheme: settings.wallpaperTheme,
       backdropStyle: settings.backdropStyle,
       wallpaperPath: settings.wallpaperPath,
       wallpaperUrl: persistableUrl,
       wallpaperOpacity: settings.wallpaperOpacity,
-      glassBlur: settings.glassBlur,
-      glassDarkness: settings.glassDarkness,
       sidebarMode: settings.sidebarMode,
     };
     window.localStorage.setItem(APPEARANCE_KEY, JSON.stringify(payload));
@@ -125,11 +111,10 @@ export function buildInitialSettingsFromCache(): AppSettings {
     ...DEFAULT_SETTINGS,
     themePreset: cached.themePreset,
     customTheme: cached.customTheme,
+    wallpaperTheme: cached.wallpaperTheme,
     backdropStyle: cached.backdropStyle,
     wallpaperPath: cached.wallpaperPath,
     wallpaperOpacity: cached.wallpaperOpacity,
-    glassBlur: cached.glassBlur,
-    glassDarkness: cached.glassDarkness,
     ...(cached.sidebarMode ? { sidebarMode: cached.sidebarMode } : {}),
   };
 }
@@ -137,12 +122,7 @@ export function buildInitialSettingsFromCache(): AppSettings {
 export function applyCachedThemeSync(): void {
   const cached = readCachedAppearance();
   if (cached) {
-    applyThemeCssVars(
-      cached.themePreset,
-      cached.customTheme,
-      cached.glassBlur,
-      cached.glassDarkness
-    );
+    applyThemeCssVars(cached);
   }
 }
 

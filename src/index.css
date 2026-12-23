@@ -9,8 +9,18 @@
   --sidebar-bg: #0f131c;
   --surface-bg: #151b26;
   --text-primary: #e8ecf4;
-  --glass-blur: 18px;
-  --glass-darkness: 0.78;
+  /* Chat replies and status card headings. Fixed: no theme sets it, so a palette can't tint them. */
+  --text-strong: #ffffff;
+  /* Sliders, checkboxes and focus rings drawn by the browser. */
+  accent-color: var(--accent);
+}
+
+::selection {
+  background-color: rgb(var(--brand-500) / 0.35);
+}
+
+:focus-visible {
+  outline-color: var(--accent);
 }
 
 * {
@@ -34,6 +44,17 @@
   --rm-success: 52 211 153;
   --rm-warning: 251 191 36;
   --rm-info: 96 165 250;
+  --rm-sidebar: 15 19 28;
+  /* Accent shades and the app's greys (see src/utils/themeTokens.ts). */
+  --brand-100: 224 242 254;
+  --brand-200: 186 230 253;
+  --brand-300: 125 211 252;
+  --brand-400: 56 189 248;
+  --brand-500: 14 165 233;
+  --slate-50: 248 250 252;
+  --slate-200: 226 232 240;
+  --slate-300: 203 213 225;
+  --slate-400: 148 163 184;
   /* Plain colours some ported chart code reads by name. */
   --foreground: rgb(var(--rm-foreground));
   --background: rgb(var(--rm-background));
@@ -69,11 +90,11 @@ body,
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.22);
+  background: rgb(var(--slate-400) / 0.22);
   border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.4);
+  background: rgb(var(--slate-400) / 0.4);
 }
 
 /* Built-in atmospheric backdrops */
@@ -81,7 +102,7 @@ body,
   background:
     radial-gradient(ellipse 70% 55% at 20% 25%, color-mix(in srgb, var(--accent) 26%, transparent), transparent 70%),
     radial-gradient(ellipse 65% 55% at 82% 72%, color-mix(in srgb, var(--accent-secondary) 24%, transparent), transparent 70%),
-    radial-gradient(circle at 50% 10%, rgba(99, 102, 241, 0.16), transparent 60%),
+    radial-gradient(circle at 50% 10%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 60%),
     var(--bg-base);
 }
 
@@ -98,50 +119,47 @@ body,
   background:
     radial-gradient(ellipse 80% 45% at 50% 62%, color-mix(in srgb, var(--accent-secondary) 32%, transparent), transparent 68%),
     radial-gradient(ellipse 75% 40% at 50% 22%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 70%),
-    linear-gradient(180deg, var(--bg-base) 0%, color-mix(in srgb, var(--surface-bg) 80%, #1e1028) 60%, var(--bg-base) 100%);
+    linear-gradient(180deg, var(--bg-base) 0%, color-mix(in srgb, var(--surface-bg) 90%, var(--accent-secondary)) 60%, var(--bg-base) 100%);
 }
 
-/* Full-height feathered frosted-glass center column over wallpaper (matches Claude Code Desktop look).
-   Blur is pre-rendered onto a static layer in ChatCanvas (avoiding live 144Hz backdrop-filter readback). */
-.chat-glass-mask {
-  mask-image: linear-gradient(
-    90deg,
-    transparent 0px,
-    rgba(0, 0, 0, 0.32) 20px,
-    rgba(0, 0, 0, 0.78) 48px,
-    black 78px,
-    black calc(100% - 78px),
-    rgba(0, 0, 0, 0.78) calc(100% - 48px),
-    rgba(0, 0, 0, 0.32) calc(100% - 20px),
-    transparent 100%
-  );
-  -webkit-mask-image: linear-gradient(
-    90deg,
-    transparent 0px,
-    rgba(0, 0, 0, 0.32) 20px,
-    rgba(0, 0, 0, 0.78) 48px,
-    black 78px,
-    black calc(100% - 78px),
-    rgba(0, 0, 0, 0.78) calc(100% - 48px),
-    rgba(0, 0, 0, 0.32) calc(100% - 20px),
-    transparent 100%
-  );
+/* Shared theme-derived surface for floating workspace cards (Status card, Sidebar, Raiden & side panels).
+   Derives background, border and text from the active theme variables without hard-coding colours. */
+.floating-theme-card {
+  background-color: color-mix(in srgb, var(--surface-bg) 88%, transparent);
+  border-color: color-mix(in srgb, var(--text-primary) 13%, transparent);
+  color: var(--text-primary);
+  box-shadow:
+    0 16px 42px rgba(0, 0, 0, 0.48),
+    inset 0 1px 0 color-mix(in srgb, var(--text-primary) 7%, transparent);
+  backdrop-filter: blur(20px) saturate(115%);
+  -webkit-backdrop-filter: blur(20px) saturate(115%);
 }
 
-.chat-glass-tint {
-  background: linear-gradient(
-    90deg,
-    transparent 0px,
-    rgba(8, 10, 18, calc(var(--glass-darkness) * 0.25)) 18px,
-    rgba(8, 10, 18, calc(var(--glass-darkness) * 0.68)) 42px,
-    rgba(8, 10, 18, calc(var(--glass-darkness) * 0.94)) 66px,
-    rgba(8, 10, 18, var(--glass-darkness)) 88px,
-    rgba(8, 10, 18, var(--glass-darkness)) calc(100% - 88px),
-    rgba(8, 10, 18, calc(var(--glass-darkness) * 0.94)) calc(100% - 66px),
-    rgba(8, 10, 18, calc(var(--glass-darkness) * 0.68)) calc(100% - 42px),
-    rgba(8, 10, 18, calc(var(--glass-darkness) * 0.25)) calc(100% - 18px),
-    transparent 100%
-  );
+.floating-theme-subsurface {
+  background-color: color-mix(in srgb, var(--sidebar-bg) 82%, transparent);
+  border-color: color-mix(in srgb, var(--text-primary) 10%, transparent);
+}
+
+/* Subtle theme-derived chrome (headers, tab bars, footers) nested inside a .floating-theme-card */
+.floating-theme-chrome {
+  background-color: color-mix(in srgb, var(--sidebar-bg) 42%, transparent);
+  border-color: color-mix(in srgb, var(--text-primary) 10%, transparent);
+}
+
+.floating-theme-pill-btn {
+  background-color: color-mix(in srgb, var(--text-primary) 11%, var(--surface-bg));
+  color: var(--text-primary);
+}
+.floating-theme-pill-btn:hover {
+  background-color: color-mix(in srgb, var(--text-primary) 19%, var(--surface-bg));
+}
+
+/* Conversation reading/message column width (~41–42% of desktop viewport; composer keeps its own 740px constraint) */
+.chat-column-width {
+  width: 100%;
+  max-width: clamp(600px, 41.5vw, 1100px);
+  margin-left: auto;
+  margin-right: auto;
 }
 
 /* Skip layout/paint for offscreen chat turns and sidebar rows */
@@ -161,6 +179,11 @@ body,
   line-height: 1.65;
   color: var(--text-primary);
   word-break: break-word;
+}
+.chat-reply .md-body,
+.chat-reply .md-body thead th,
+.chat-reply .md-body tbody td {
+  color: var(--text-strong);
 }
 .md-body p {
   margin: 0.55em 0;
@@ -197,7 +220,7 @@ body,
   margin: 0.7em 0;
   padding: 0.8rem 1rem;
   border-radius: 8px;
-  background: rgba(7, 9, 14, 0.85);
+  background: color-mix(in srgb, color-mix(in srgb, var(--bg-base) 75%, #000) 85%, transparent);
   border: 1px solid rgba(255, 255, 255, 0.09);
   overflow-x: auto;
 }
@@ -213,7 +236,7 @@ body,
   border-radius: 10px;
   overflow: hidden;
   border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(7, 9, 14, 0.88);
+  background: color-mix(in srgb, color-mix(in srgb, var(--bg-base) 75%, #000) 88%, transparent);
 }
 .md-body .code-block-wrap pre {
   margin: 0;
@@ -229,7 +252,7 @@ body,
   background: rgba(255, 255, 255, 0.04);
   border-bottom: 1px solid rgba(255, 255, 255, 0.07);
   font-size: 11.5px;
-  color: #94a3b8;
+  color: rgb(var(--slate-400));
 }
 .md-body .code-block-lang {
   font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, monospace;
@@ -241,7 +264,7 @@ body,
   border-radius: 5px;
   border: 1px solid rgba(255, 255, 255, 0.1);
   background: rgba(255, 255, 255, 0.05);
-  color: #cbd5e1;
+  color: rgb(var(--slate-300));
   font-size: 11.5px;
   cursor: pointer;
   transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
@@ -257,13 +280,13 @@ body,
 }
 .md-body .md-file-ref {
   cursor: pointer;
-  color: #bae6fd;
-  border-color: rgba(56, 189, 248, 0.22);
+  color: rgb(var(--brand-200));
+  border-color: rgb(var(--brand-400) / 0.22);
   transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 .md-body .md-file-ref:hover {
-  background: rgba(56, 189, 248, 0.18);
-  border-color: rgba(56, 189, 248, 0.45);
+  background: rgb(var(--brand-400) / 0.18);
+  border-color: rgb(var(--brand-400) / 0.45);
   color: #ffffff;
 }
 /* Syntax highlighting tokens */
@@ -333,7 +356,7 @@ body,
 }
 .md-body thead th {
   font-weight: 600;
-  color: #f8fafc;
+  color: rgb(var(--slate-50));
   padding: 0.55rem 0.9rem;
   border-bottom: 1px solid rgba(255, 255, 255, 0.16);
   white-space: normal;
@@ -344,7 +367,7 @@ body,
 .md-body tbody td {
   padding: 0.6rem 0.9rem;
   border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-  color: rgba(226, 232, 240, 0.92);
+  color: rgb(var(--slate-200) / 0.92);
   vertical-align: top;
   word-break: normal;
   overflow-wrap: normal;
@@ -386,14 +409,14 @@ body,
   display: inline-block;
   background-image: linear-gradient(
     90deg,
-    #38bdf8 0%,
-    #a5b4fc 36%,
-    #e0f2fe 65%,
-    #22d3ee 100%
+    rgb(var(--brand-400)) 0%,
+    rgb(var(--brand-300)) 36%,
+    rgb(var(--brand-100)) 65%,
+    rgb(var(--brand-400)) 100%
   );
   -webkit-background-clip: text;
   background-clip: text;
-  color: #22d3ee;
+  color: rgb(var(--brand-400));
   -webkit-text-fill-color: transparent;
   animation: sessionTitlePulse 1.8s ease-in-out infinite;
   will-change: opacity;
@@ -415,6 +438,17 @@ body,
   animation: sessionTitlePulse 1.5s ease-in-out infinite;
   will-change: opacity;
   font-weight: 600;
+}
+
+/* Promote spin/pulse icons (including inline SVGs) to compositor-only animations so they don't drive
+   240Hz main-thread style recalcs & BeginMainFrame cycles over animated wallpapers. */
+.animate-spin {
+  display: inline-block;
+  will-change: transform;
+}
+
+.animate-pulse {
+  will-change: opacity;
 }
 
 /* Pause decorative animations while the window is hidden (class toggled in main.tsx); no change while visible */

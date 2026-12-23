@@ -77,7 +77,7 @@ export const ConfirmCard: React.FC<Props> = ({ request, onRespond }) => {
     });
 
     return (
-      <div className="max-w-[740px] mx-auto mb-2.5 rounded-2xl border border-amber-400/35 bg-[#12151f]/95 shadow-2xl backdrop-blur-xl overflow-hidden">
+      <div className="chat-column-width mb-2.5 rounded-2xl border border-amber-400/35 bg-card/95 shadow-2xl backdrop-blur-xl overflow-hidden">
         <div className="px-4 py-2.5 border-b border-white/[0.08] bg-amber-500/[0.08] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <HelpCircle className="w-4 h-4 text-amber-400 shrink-0" />
@@ -166,7 +166,7 @@ export const ConfirmCard: React.FC<Props> = ({ request, onRespond }) => {
             disabled={!hasAnyAnswer}
             onClick={handleSubmitAnswers}
             style={{ backgroundColor: 'var(--accent)' }}
-            className="px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-slate-950 hover:opacity-90 disabled:opacity-40"
+            className="px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-40"
           >
             Submit Answer
           </button>
@@ -178,15 +178,15 @@ export const ConfirmCard: React.FC<Props> = ({ request, onRespond }) => {
   // Plan Approval Card (ExitPlanMode)
   if (request.kind === 'plan') {
     return (
-      <div className="max-w-[740px] mx-auto mb-2.5 rounded-2xl border border-sky-400/35 bg-[#12151f]/95 shadow-2xl backdrop-blur-xl overflow-hidden">
-        <div className="px-4 py-2.5 border-b border-white/[0.08] bg-sky-500/[0.08] flex items-center justify-between gap-2">
+      <div className="chat-column-width mb-2.5 rounded-2xl border border-brand-400/35 bg-card/95 shadow-2xl backdrop-blur-xl overflow-hidden">
+        <div className="px-4 py-2.5 border-b border-white/[0.08] bg-brand-500/[0.08] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <ClipboardCheck className="w-4 h-4 text-sky-400 shrink-0" />
-            <span className="text-[13px] font-semibold text-sky-100 truncate">
+            <ClipboardCheck className="w-4 h-4 text-brand-400 shrink-0" />
+            <span className="text-[13px] font-semibold text-brand-100 truncate">
               {request.title}
             </span>
           </div>
-          <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-400/30 shrink-0">
+          <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-brand-500/20 text-brand-300 border border-brand-400/30 shrink-0">
             Plan review
           </span>
         </div>
@@ -205,7 +205,7 @@ export const ConfirmCard: React.FC<Props> = ({ request, onRespond }) => {
               }
             }}
             placeholder="Optional: tell Claude what to change in the plan instead..."
-            className="w-full bg-white/[0.04] border border-white/[0.1] rounded-lg px-3 py-1.5 text-[12.5px] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400/50"
+            className="w-full bg-white/[0.04] border border-white/[0.1] rounded-lg px-3 py-1.5 text-[12.5px] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-brand-400/50"
           />
         </div>
 
@@ -234,7 +234,7 @@ export const ConfirmCard: React.FC<Props> = ({ request, onRespond }) => {
             type="button"
             onClick={() => submitDecision('allow')}
             style={{ backgroundColor: 'var(--accent)' }}
-            className="px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-slate-950 hover:opacity-90"
+            className="px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-primary-foreground hover:opacity-90"
           >
             Approve Plan
           </button>
@@ -252,7 +252,7 @@ export const ConfirmCard: React.FC<Props> = ({ request, onRespond }) => {
         : ShieldAlert;
 
   return (
-    <div className="max-w-[740px] mx-auto mb-2.5 rounded-2xl border border-amber-400/35 bg-[#12151f]/95 shadow-2xl backdrop-blur-xl overflow-hidden">
+    <div className="chat-column-width mb-2.5 rounded-2xl border border-amber-400/35 bg-card/95 shadow-2xl backdrop-blur-xl overflow-hidden">
       {/* Header */}
       <div className="px-4 py-2.5 border-b border-white/[0.08] bg-amber-500/[0.08] flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
@@ -372,7 +372,7 @@ export const ConfirmCard: React.FC<Props> = ({ request, onRespond }) => {
                     style={idx === 0 ? { backgroundColor: 'var(--accent)' } : undefined}
                     className={
                       idx === 0
-                        ? 'px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-slate-950 hover:opacity-90'
+                        ? 'px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-primary-foreground hover:opacity-90'
                         : 'px-3 py-1.5 rounded-lg bg-white/[0.09] hover:bg-white/[0.16] border border-white/[0.12] text-[12.5px] text-slate-100'
                     }
                   >
@@ -403,7 +403,7 @@ export const ConfirmCard: React.FC<Props> = ({ request, onRespond }) => {
                 type="button"
                 onClick={() => submitDecision('allow')}
                 style={{ backgroundColor: 'var(--accent)' }}
-                className="flex items-center gap-1 px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-slate-950 hover:opacity-90"
+                className="flex items-center gap-1 px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-primary-foreground hover:opacity-90"
               >
                 <Check className="w-3.5 h-3.5" />
                 <span>Allow</span>

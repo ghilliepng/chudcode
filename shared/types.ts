@@ -2,12 +2,15 @@ import type { VoiceDictationSettings, VoiceModelKey } from './voice';
 import type { CodexSkillInfo, CodexStatus } from './codex';
 import type { ModelCatalog } from './modelCatalog';
 import type {
+  RoadmapAnswerRequest,
   RoadmapHostStatus,
   RoadmapKickoffRequest,
   RoadmapKickoffResult,
+  RoadmapPlanStatus,
   RoadmapReadResult,
   RoadmapStartNowRequest,
   RoadmapStartNowResult,
+  RoadmapTaskRef,
   RoadmapWriteRequest,
   RoadmapWriteResult,
 } from './roadmapIpc';
@@ -204,6 +207,8 @@ export interface AutoResumeState {
 export interface Project {
   id: string;
   name: string;
+  /** Optional display-only name set in Chud Code, stored separately from `path`. */
+  displayName?: string;
   path: string;
   createdAt: number;
   collapsed?: boolean;
@@ -225,6 +230,10 @@ export interface BackgroundTaskInfo {
   startedAt: number;
   status: 'running' | 'done' | 'error';
   stateDetail?: string;
+  /** The Claude CLI's own task type: "local_bash", "local_agent", "local_workflow", ... */
+  taskType?: string;
+  /** Agent type of a "local_agent" task ("general-purpose", ...); "main-session" for a backgrounded main session. */
+  subagentType?: string;
 }
 
 export interface Session {
@@ -486,7 +495,9 @@ export type ThemePresetId =
   | 'amber-flightdeck'
   | 'sakura-dusk'
   | 'emerald-terminal'
-  | 'custom';
+  | 'custom'
+  /** Colours generated from the custom wallpaper (AppSettings.wallpaperTheme). */
+  | 'wallpaper';
 
 export type BackdropStyle = 'none' | 'aurora-mesh' | 'cyber-grid' | 'sunset-horizon' | 'image';
 
@@ -663,12 +674,13 @@ export interface RemoteControlStatus {
 
 export interface AppSettings {
   themePreset: ThemePresetId;
+  /** The user's own palette. Kept as it is while a preset or the wallpaper theme is active. */
   customTheme: CustomThemeColors;
+  /** Last palette generated from a wallpaper, and which file it came from. */
+  wallpaperTheme?: { source: string; colors: CustomThemeColors };
   backdropStyle: BackdropStyle;
   wallpaperPath?: string;
   wallpaperOpacity: number;
-  glassBlur: number;
-  glassDarkness: number;
   showWhiplashClip?: boolean;
   lastUsedProvider?: ProviderId;
   lastUsedModel?: string;
@@ -777,6 +789,8 @@ export interface GitInfo {
   isRepo: boolean;
   branch: string;
   headShort: string;
+  ahead?: number;
+  behind?: number;
   worktrees: GitWorktreeInfo[];
   changedFiles: GitChangedFile[];
   recentCommits: GitCommitInfo[];
@@ -875,6 +889,7 @@ export interface InterruptedChats {
 export interface StreamEventPayload {
   type:
     | 'state-sync'
+    | 'project-updated'
     | 'session-updated'
     | 'session-created'
     | 'ledger-added'
@@ -895,10 +910,15 @@ export interface StreamEventPayload {
     | 'codex-status'
     | 'auto-update-status'
     | 'interrupted-chats'
+    | 'roadmap-changed'
+    | 'roadmap-plan-status'
     | 'dots-state';
   session?: Session;
+  project?: Project;
   /** 'interrupted-chats': what the last close cut off and has not been resumed yet. */
   interruptedChats?: InterruptedChats;
+  /** 'roadmap-plan-status': the tasks waiting for a PM chat to update the plan. */
+  roadmapPlan?: RoadmapPlanStatus[];
   idleCompactStatus?: IdleCompactStatus;
   autoUpdateStatus?: AutoUpdateStatus;
   dotsState?: DotsState;
@@ -1151,6 +1171,8 @@ export interface DotsState {
   mounted: boolean;
   visible: boolean;
   loading: boolean;
+  /** True while the official /dots SPA is still mounting its real call controls after initial load. */
+  hydrating?: boolean;
   audible: boolean;
   onDotsPage: boolean;
   dotName: string;
@@ -1194,6 +1216,8 @@ export interface CommandDeckAPI {
   getPathForFile: (file: File) => string;
   pickWallpaper: () => Promise<{ path: string; dataUrl: string } | null>;
   loadWallpaperDataUrl: (filePath?: string) => Promise<string | null>;
+  /** Seconds since the last mouse or keyboard input anywhere on the PC. */
+  getSystemIdleSeconds: () => Promise<number>;
   loadLocalImage: (filePath: string) => Promise<string | null>;
   /** Puts an image (data URL or a local image path/file URL) on the clipboard; false if it can't. */
   copyImage: (src: string) => Promise<boolean>;
@@ -1207,6 +1231,7 @@ export interface CommandDeckAPI {
     gitInit: boolean;
   }) => Promise<{ ok: boolean; project?: Project; error?: string; gitWarning?: string }>;
   removeProject: (projectId: string) => Promise<void>;
+  renameProject: (projectId: string, displayName: string) => Promise<Project | null>;
   toggleProjectCollapsed: (projectId: string, collapsed: boolean) => Promise<void>;
   reorderProjects: (orderedProjectIds: string[]) => Promise<Project[]>;
   createSession: (req: CreateSessionRequest) => Promise<Session>;
@@ -1310,6 +1335,14 @@ export interface CommandDeckAPI {
   roadmapRead: (projectId: string) => Promise<RoadmapReadResult>;
   /** Writes ROADMAP.json if it still matches expectedRoadmap; with roadmapStarts, also records auto-start approvals. */
   roadmapWrite: (req: RoadmapWriteRequest) => Promise<RoadmapWriteResult>;
+  /** Saves one design decision's answer into the file as it is now; a typed one also goes to the project's PM chat. */
+  roadmapAnswer: (req: RoadmapAnswerRequest) => Promise<RoadmapWriteResult>;
+  /** Tasks waiting for a PM chat to update the plan ('roadmap-plan-status' events follow). */
+  roadmapPlanStatus: () => Promise<RoadmapPlanStatus[]>;
+  /** "Start anyway": the task no longer waits for the PM chat. */
+  roadmapPlanRelease: (ref: RoadmapTaskRef) => Promise<RoadmapWriteResult>;
+  /** "Try again": sends the project's answers that didn't reach the PM chat once more. */
+  roadmapPlanRetry: (projectId: string) => Promise<RoadmapWriteResult>;
   /** "Start now": starts one task at once, past the queue's limits. */
   roadmapStartNow: (req: RoadmapStartNowRequest) => Promise<RoadmapStartNowResult>;
   /** Direct "Kick off": a worker chat in its own worktree (nothing is sent). */

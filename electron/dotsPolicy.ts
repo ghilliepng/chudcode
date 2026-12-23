@@ -222,6 +222,32 @@ export interface ExternalAppBrowserSpec {
   args: string[];
 }
 
+export interface HasStoredDotsSessionDeps {
+  existsSync?: (p: string) => boolean;
+  readdirSync?: (p: string) => string[];
+}
+
+/**
+ * Checks whether the isolated `persist:chud-dots` partition already has ChatGPT site storage on disk
+ * (directory-name check only — never reads cookies, tokens, or database contents).
+ * Used to decide whether to safely prewarm the isolated Dots view in the background.
+ */
+export function hasStoredDotsSession(
+  storagePath: string | null | undefined,
+  deps: HasStoredDotsSessionDeps = {}
+): boolean {
+  if (!storagePath) return false;
+  const exists = deps.existsSync ?? fs.existsSync;
+  const readdir = deps.readdirSync ?? ((p: string) => fs.readdirSync(p));
+  const idbDir = path.join(storagePath, 'IndexedDB');
+  if (!exists(idbDir)) return false;
+  try {
+    return readdir(idbDir).some((entry) => /chatgpt\.com/i.test(entry));
+  } catch {
+    return false;
+  }
+}
+
 export interface FindExternalBrowserDeps {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;

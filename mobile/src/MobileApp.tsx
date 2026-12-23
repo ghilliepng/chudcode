@@ -1409,7 +1409,10 @@ export const MobileApp: React.FC = () => {
           }
           if (msg.type === 'stream' && msg.event) {
             const ev = msg.event;
-            if (ev.type === 'session-created' && ev.session) {
+            if (ev.type === 'project-updated' && ev.project) {
+              const updatedProj = ev.project;
+              setProjects((prev) => prev.map((p) => (p.id === updatedProj.id ? updatedProj : p)));
+            } else if (ev.type === 'session-created' && ev.session) {
               const created = ev.session;
               sessionsRef.current = sessionsRef.current.some((s) => s.id === created.id)
                 ? sessionsRef.current

@@ -74,9 +74,9 @@ export const ImageCompareModal: React.FC<Props> = ({
                 }}
                 className="bg-transparent text-white text-[12px] max-w-[150px] focus:outline-none"
               >
-                <option value="" className="bg-[#111520]">Select image...</option>
+                <option value="" className="bg-popover">Select image...</option>
                 {gallery.map((g, i) => (
-                  <option key={`${g.label}-${i}`} value={g.src} className="bg-[#111520]">
+                  <option key={`${g.label}-${i}`} value={g.src} className="bg-popover">
                     {g.label}
                   </option>
                 ))}
@@ -106,7 +106,7 @@ export const ImageCompareModal: React.FC<Props> = ({
           </button>
 
           <div className="flex items-center gap-1.5 bg-white/[0.06] border border-white/[0.09] rounded-lg px-2 py-1">
-            <span className="text-sky-300 font-semibold uppercase text-[10.5px]">After</span>
+            <span className="text-brand-300 font-semibold uppercase text-[10.5px]">After</span>
             {gallery.length > 0 && (
               <select
                 value={after?.src || ''}
@@ -116,9 +116,9 @@ export const ImageCompareModal: React.FC<Props> = ({
                 }}
                 className="bg-transparent text-white text-[12px] max-w-[150px] focus:outline-none"
               >
-                <option value="" className="bg-[#111520]">Select image...</option>
+                <option value="" className="bg-popover">Select image...</option>
                 {gallery.map((g, i) => (
-                  <option key={`${g.label}-${i}`} value={g.src} className="bg-[#111520]">
+                  <option key={`${g.label}-${i}`} value={g.src} className="bg-popover">
                     {g.label}
                   </option>
                 ))}
@@ -182,7 +182,7 @@ export const ImageCompareModal: React.FC<Props> = ({
                 type="button"
                 onClick={() => void pickDiskImage('after')}
                 style={{ backgroundColor: 'var(--accent)' }}
-                className="px-3.5 py-2 rounded-lg text-[12.5px] text-slate-950 font-semibold hover:opacity-90"
+                className="px-3.5 py-2 rounded-lg text-[12.5px] text-primary-foreground font-semibold hover:opacity-90"
               >
                 {after ? `After: ${after.label}` : 'Choose After...'}
               </button>
@@ -227,7 +227,7 @@ export const ImageCompareModal: React.FC<Props> = ({
             <div className="absolute top-3 left-3 px-2.5 py-1 rounded-md bg-black/70 border border-white/15 text-[11.5px] font-medium text-slate-200 pointer-events-none backdrop-blur-sm">
               BEFORE · {before.label}
             </div>
-            <div className="absolute top-3 right-3 px-2.5 py-1 rounded-md bg-black/70 border border-sky-400/35 text-[11.5px] font-medium text-sky-200 pointer-events-none backdrop-blur-sm">
+            <div className="absolute top-3 right-3 px-2.5 py-1 rounded-md bg-black/70 border border-brand-400/35 text-[11.5px] font-medium text-brand-200 pointer-events-none backdrop-blur-sm">
               AFTER · {after.label}
             </div>
 
@@ -255,7 +255,7 @@ export const ImageCompareModal: React.FC<Props> = ({
             step={0.5}
             value={splitPct}
             onChange={(e) => setSplitPct(Number(e.target.value))}
-            className="w-64 accent-sky-400"
+            className="w-64 accent-brand-400"
           />
           <span>After</span>
           <span className="font-mono text-[11.5px] text-slate-500 w-10 text-right">

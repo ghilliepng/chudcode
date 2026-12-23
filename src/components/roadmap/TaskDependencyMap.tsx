@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 
+import { PlanUpdateNotice, planHoldText, usePlanStatusOf } from "./PlanUpdateNotice";
 import { cn } from "./ui";
 import { ProviderInstanceIcon } from "./ui";
 import { Button } from "./ui";
@@ -182,15 +183,18 @@ function MapTaskNode({
   const issue = autoStartIssue(task);
   const startKind = startable(task, activity);
   const startIssue = startNowIssue(task);
+  const planHold = planHoldText(usePlanStatusOf()(project, task));
   // Its chat stopped without the task moving on: it may be finished, so offer the chat, not a new start.
   const maybeFinished = phase === "running" && activity === "completed";
   const startNowButton = (
     <Button
       size="xs"
       variant="outline"
-      disabled={saving || launching || !!startIssue}
+      disabled={saving || launching || !!startIssue || !!planHold}
       title={
-        startIssue ?? gt`Start it at once in its own chat, even if the queue is paused or full`
+        planHold ??
+        startIssue ??
+        gt`Start it at once in its own chat, even if the queue is paused or full`
       }
       onClick={onStartNow}
       className="h-6 px-2"
@@ -419,6 +423,8 @@ function MapTaskNode({
         </div>
       ) : null}
 
+      <PlanUpdateNotice project={project} task={task} />
+
       {/* Bottom Row: Model + Quota + Load + Direct 1-Click Action */}
       <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
         <div
@@ -540,6 +546,7 @@ function ProjectDependencyCanvas({
   doc,
   graph,
   showProjectHeader,
+  projectTitle,
   showConflicts,
   selectedTaskId,
   selectedTasks,
@@ -565,6 +572,8 @@ function ProjectDependencyCanvas({
   readonly doc: ProjectRoadmapDocument;
   readonly graph: ProjectDependencyGraph;
   readonly showProjectHeader: boolean;
+  /** Chud Code display name; ROADMAP.json's own projectName may still be the old folder name. */
+  readonly projectTitle: string;
   readonly showConflicts: boolean;
   readonly selectedTaskId: string | null;
   readonly selectedTasks: ReadonlySet<string>;
@@ -831,7 +840,7 @@ function ProjectDependencyCanvas({
       {showProjectHeader ? (
         <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
           <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-foreground">{doc.projectName}</h2>
+            <h2 className="text-sm font-semibold text-foreground">{projectTitle}</h2>
             <span className="text-3xs text-muted-foreground tabular-nums">
               <T>
                 <Var>{graph.items.length}</Var> tasks · <Var>{graph.dependencyEdges.length}</Var>{" "}
@@ -1202,7 +1211,7 @@ export function TaskDependencyMap({
           readonly milestone: RoadmapMilestone;
         }[] = doc.milestones.flatMap((milestone) =>
           milestone.tasks
-            .filter((t) => matchesFilter(t, doc.projectName, milestone.title))
+            .filter((t) => matchesFilter(t, `${project.title} ${doc.projectName}`, milestone.title))
             .map((task) => ({ task, milestone })),
         );
         if (visibleEntries.length === 0) return null;
@@ -1264,6 +1273,7 @@ export function TaskDependencyMap({
             doc={doc}
             graph={graph}
             showProjectHeader={projects.length > 1}
+            projectTitle={project.title}
             showConflicts={showConflicts}
             selectedTaskId={selectedTaskId}
             selectedTasks={selectedTasks}

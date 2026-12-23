@@ -17,6 +17,11 @@ import type {
 import { formatCountdown, formatTokens, formatUsd } from '../../shared/pricing';
 import { useClaudeUsage } from './hooks/useClaudeUsage';
 import { AGY_LIVE_MS, geminiCheckLabel } from '../../shared/geminiCalibration';
+import {
+  USAGE_BAR_CRITICAL_COLOR,
+  USAGE_BAR_CRITICAL_PCT,
+  resolveUsageBarColor,
+} from './usage/statusCardUsage';
 
 interface Props {
   onClose: () => void;
@@ -217,9 +222,19 @@ export const UsageDashboardModal: React.FC<Props> = ({
   }, [data]);
 
   useEffect(() => {
-    const id = window.setInterval(() => setNowTick(Date.now()), 30_000);
+    const id = window.setInterval(() => setNowTick(Date.now()), 15_000);
     return () => window.clearInterval(id);
   }, []);
+
+  // Keep open modal in sync with background usage pushes when viewing the default overview
+  useEffect(() => {
+    if (timeframe !== '90d' || providerFilter !== 'all' || projectFilter !== 'all') return;
+    return window.commandDeck.onStreamEvent((ev) => {
+      if (ev.type === 'usage-updated' && ev.usageSummary) {
+        setData(ev.usageSummary);
+      }
+    });
+  }, [timeframe, providerFilter, projectFilter]);
 
   // Live utilization from Anthropic — overrides the Claude bars below.
   const claudeLive = useClaudeUsage(viewMode === 'limits');
@@ -283,8 +298,36 @@ export const UsageDashboardModal: React.FC<Props> = ({
       arr.push(l);
       grouped.set(l.provider, arr);
     }
+    // Ensure live Claude scoped windows (such as Fable) appear even if not yet in the worker payload
+    const claudeBars = grouped.get('claude');
+    if (claudeBars && claudeLive.data?.limits?.length) {
+      for (const w of claudeLive.data.limits) {
+        if (!w.id.startsWith('seven_day_')) continue;
+        const resetMs = w.resetsAt ? Date.parse(w.resetsAt) : NaN;
+        if (resetMs <= nowTick) continue;
+        const exists = claudeBars.some(
+          (b) =>
+            b.id === `claude:${w.id}` ||
+            (w.id === 'seven_day_fable' && b.id === 'claude:fable')
+        );
+        if (exists) continue;
+        const resetInMs = Number.isFinite(resetMs) ? Math.max(0, resetMs - nowTick) : 0;
+        claudeBars.push({
+          id: `claude:${w.id}`,
+          provider: 'claude',
+          label: w.label,
+          pctLeft: w.leftPct,
+          paceLeftPct: resetInMs > 0 ? Math.min(100, (resetInMs / (7 * 24 * 60 * 60 * 1000)) * 100) : 100,
+          usedUsd: 0,
+          capUsd: 0,
+          usedTokens: 0,
+          resetInMs,
+          resetAt: resetInMs > 0 ? resetMs : undefined,
+        });
+      }
+    }
     return Array.from(grouped.entries());
-  }, [data]);
+  }, [data, claudeLive.data, nowTick]);
 
   const typeBar = useMemo(() => {
     if (!data) return null;
@@ -316,9 +359,9 @@ export const UsageDashboardModal: React.FC<Props> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-5">
-      <div className="w-full max-w-[1080px] h-[88vh] rounded-2xl bg-[#07080b] border border-white/[0.1] shadow-2xl flex flex-col overflow-hidden text-slate-200">
+      <div className="w-full max-w-[1080px] h-[88vh] rounded-2xl bg-background border border-white/[0.1] shadow-2xl flex flex-col overflow-hidden text-slate-200">
         {/* Top Header Bar (matches screenshots) */}
-        <div className="flex items-center justify-between gap-3 px-5 py-3 border-b border-white/[0.08] bg-[#0b0d12]">
+        <div className="flex items-center justify-between gap-3 px-5 py-3 border-b border-white/[0.08] bg-sidebar">
           <div className="flex items-center gap-2 text-[13px] min-w-0">
             <span className="text-slate-400">Usage</span>
             <span className="text-slate-600">/</span>
@@ -327,9 +370,9 @@ export const UsageDashboardModal: React.FC<Props> = ({
               onChange={(e) => setProjectFilter(e.target.value)}
               className="bg-transparent text-white font-medium focus:outline-none cursor-pointer max-w-[190px] truncate"
             >
-              <option value="all" className="bg-[#0e1016]">All projects</option>
+              <option value="all" className="bg-popover">All projects</option>
               {(data?.availableProjects || []).map((p) => (
-                <option key={p.key} value={p.key} className="bg-[#0e1016]">
+                <option key={p.key} value={p.key} className="bg-popover">
                   {p.name}
                 </option>
               ))}
@@ -340,11 +383,11 @@ export const UsageDashboardModal: React.FC<Props> = ({
               onChange={(e) => setProviderFilter(e.target.value as 'all' | ProviderId)}
               className="bg-transparent text-white font-medium focus:outline-none cursor-pointer"
             >
-              <option value="all" className="bg-[#0e1016]">All providers</option>
-              <option value="claude" className="bg-[#0e1016]">Claude Code</option>
-              <option value="antigravity" className="bg-[#0e1016]">Gemini</option>
-              <option value="codex" className="bg-[#0e1016]">GPT (Codex)</option>
-              <option value="ollama" className="bg-[#0e1016]">Local Qwen</option>
+              <option value="all" className="bg-popover">All providers</option>
+              <option value="claude" className="bg-popover">Claude Code</option>
+              <option value="antigravity" className="bg-popover">Gemini</option>
+              <option value="codex" className="bg-popover">GPT (Codex)</option>
+              <option value="ollama" className="bg-popover">Local Qwen</option>
             </select>
           </div>
 
@@ -428,24 +471,29 @@ export const UsageDashboardModal: React.FC<Props> = ({
 
                   <div className="space-y-3">
                     {bars.map((bar) => {
-                      const barColor =
-                        prov === 'claude' ? '#f59e0b' : 'var(--accent)';
                       // Claude bars show the live utilization when available.
                       let liveVal: { leftPct: number; resetAt: number } | undefined;
+                      let liveDurationMs = 7 * 24 * 60 * 60 * 1000;
                       if (prov === 'claude') {
-                        if (bar.id === 'claude:session') liveVal = claudeWindows.get('five_hour');
-                        else if (bar.id === 'claude:main') {
+                        if (bar.id === 'claude:session') {
+                          liveVal = claudeWindows.get('five_hour');
+                          liveDurationMs = 5 * 60 * 60 * 1000;
+                        } else if (bar.id === 'claude:main') {
                           const monthly = /monthly/i.test(bar.label);
                           liveVal = monthly
                             ? claudeWindows.get('thirty_day') ?? claudeWindows.get('seven_day')
                             : claudeWindows.get('seven_day') ?? claudeWindows.get('thirty_day');
+                          if (monthly && claudeWindows.has('thirty_day')) {
+                            liveDurationMs = 30 * 24 * 60 * 60 * 1000;
+                          }
                         } else if (bar.id === 'claude:fable' || bar.id === 'claude:seven_day_fable') {
                           liveVal = claudeWindows.get('seven_day_fable');
+                        } else if (bar.id.startsWith('claude:')) {
+                          liveVal = claudeWindows.get(bar.id.slice('claude:'.length));
                         }
                       }
                       const pctLeft = liveVal ? liveVal.leftPct : bar.pctLeft;
                       const pctUsed = Math.max(0, Math.min(100, 100 - pctLeft));
-                      const paceUsedPct = Math.max(0, Math.min(100, 100 - bar.paceLeftPct));
                       const barResetAt = liveVal
                         ? liveVal.resetAt
                         : typeof bar.resetAt === 'number' && bar.resetAt > 0
@@ -454,11 +502,29 @@ export const UsageDashboardModal: React.FC<Props> = ({
                             ? dataCapturedAtRef.current + bar.resetInMs
                             : 0;
                       const resetInMs = barResetAt > 0 ? Math.max(0, barResetAt - nowTick) : 0;
+                      const paceLeftPct =
+                        liveVal && barResetAt > 0
+                          ? Math.max(0, Math.min(100, (resetInMs / liveDurationMs) * 100))
+                          : bar.paceLeftPct;
+                      const paceUsedPct = Math.max(0, Math.min(100, 100 - paceLeftPct));
                       const underPace = pctUsed <= paceUsedPct;
+                      const isCritical = pctUsed >= USAGE_BAR_CRITICAL_PCT;
+                      const barColor =
+                        prov === 'claude' || prov === 'antigravity' || prov === 'codex'
+                          ? resolveUsageBarColor(prov, pctUsed)
+                          : isCritical
+                            ? USAGE_BAR_CRITICAL_COLOR
+                            : 'var(--accent)';
+                      const countdownStr =
+                        resetInMs > 0 && resetInMs < 60_000
+                          ? '<1m'
+                          : resetInMs > 0
+                            ? formatCountdown(barResetAt, nowTick)
+                            : '';
                       return (
                         <div
                           key={bar.id}
-                          className="rounded-xl bg-[#0e1015] border border-white/[0.08] px-5 py-4 space-y-2.5"
+                          className="rounded-xl bg-card border border-white/[0.08] px-5 py-4 space-y-2.5"
                         >
                           {/* Top Row: Label on left, % used on right */}
                           <div className="flex items-center justify-between gap-3">
@@ -471,7 +537,11 @@ export const UsageDashboardModal: React.FC<Props> = ({
                               ) : (
                                 <TrendingUp className="w-3.5 h-3.5 text-amber-400" />
                               )}
-                              <span className="text-[14px] font-semibold text-white">
+                              <span
+                                className={`text-[14px] font-semibold ${
+                                  isCritical ? 'text-[#ff3b5c]' : 'text-white'
+                                }`}
+                              >
                                 {Math.round(pctUsed)}% used
                               </span>
                             </div>
@@ -483,7 +553,7 @@ export const UsageDashboardModal: React.FC<Props> = ({
                               className="h-full rounded-full transition-all duration-300"
                               style={{
                                 width: `${pctUsed}%`,
-                                backgroundColor: pctUsed >= 95 ? '#f43f5e' : barColor,
+                                backgroundColor: barColor,
                               }}
                             />
                             {resetInMs > 0 && paceUsedPct > 1 && paceUsedPct < 99 && (
@@ -516,11 +586,13 @@ export const UsageDashboardModal: React.FC<Props> = ({
                             <span className="flex items-center gap-1.5 text-slate-400">
                               <RotateCcw className="w-3 h-3 text-slate-500" />
                               <span>
-                                {resetInMs > 0
-                                  ? `Resets in ${formatCountdown(barResetAt, nowTick)}`
+                                {countdownStr
+                                  ? `Resets in ${countdownStr}`
                                   : barResetAt > 0
                                     ? 'Resetting…'
-                                    : 'Idle window'}
+                                    : bar.id.endsWith(':session')
+                                      ? 'Idle window'
+                                      : 'Reset time unavailable'}
                               </span>
                             </span>
                           </div>

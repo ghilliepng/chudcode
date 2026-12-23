@@ -282,7 +282,7 @@ export const DEFAULT_BUDGETS: Record<ProviderId, ProviderBudgetConfig> = {
 };
 
 export const THEME_PRESETS: Record<
-  Exclude<AppSettings['themePreset'], 'custom'>,
+  Exclude<AppSettings['themePreset'], 'custom' | 'wallpaper'>,
   {
     name: string;
     description: string;
@@ -351,6 +351,16 @@ export const THEME_PRESETS: Record<
   },
 };
 
+/** The six colours in use, whichever theme mode is active. */
+export function resolveThemeColors(
+  s: Pick<AppSettings, 'themePreset' | 'customTheme' | 'wallpaperTheme'>
+): AppSettings['customTheme'] {
+  const fallback = THEME_PRESETS['midnight-cockpit'].colors;
+  if (s.themePreset === 'custom') return s.customTheme || fallback;
+  if (s.themePreset === 'wallpaper') return s.wallpaperTheme?.colors || fallback;
+  return THEME_PRESETS[s.themePreset]?.colors || fallback;
+}
+
 export const DEFAULT_DISCORD_RPC_STATE_IMAGES = {
   idle: 'https://raw.githubusercontent.com/ghilliepng/chud-rpc/main/idle.gif',
   thinking: 'https://raw.githubusercontent.com/ghilliepng/chud-rpc/main/thinking.gif',
@@ -386,8 +396,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   customTheme: THEME_PRESETS['midnight-cockpit'].colors,
   backdropStyle: 'aurora-mesh',
   wallpaperOpacity: 0.55,
-  glassBlur: 18,
-  glassDarkness: 0.78,
   showWhiplashClip: true,
   autoResumeAfterLimit: true,
   autoResumeWeeklyLimit: false,
