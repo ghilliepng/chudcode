@@ -147,11 +147,13 @@ export class RaidenBridge {
   }
   private create(body: Record<string, unknown>): Result {
     const { projectId, title, provider, model } = body;
+    const effort = body.effort ?? 'medium';
+    if (effort !== 'low' && effort !== 'medium' && effort !== 'high' && effort !== 'xhigh' && effort !== 'max') return fail(400, 'Invalid effort.');
     if (typeof projectId !== 'string' || (projectId !== '__no_folder__' && !this.deps.projects().some(p => p.id === projectId))) return fail(400, 'Select an existing project or __no_folder__.');
     if (typeof title !== 'string' || !title.trim() || title.length > 120 || /[\x00-\x1f\x7f]/.test(title)) return fail(400, 'A non-empty title up to 120 characters is required.');
     if (provider !== 'claude' && provider !== 'codex' && provider !== 'antigravity') return fail(400, 'Select Claude, Codex or Antigravity.');
     if (typeof model !== 'string' || !this.deps.models(provider).includes(model) || !/^[A-Za-z0-9][A-Za-z0-9._:/@[\]+=~-]{0,199}$/.test(model)) return fail(400, 'Select an available model for that provider.');
-    const created = this.deps.create({ projectId, title: title.trim(), provider, model, permissionMode: 'manual', effort: 'medium', codexServiceTier: undefined });
+    const created = this.deps.create({ projectId, title: title.trim(), provider, model, permissionMode: 'manual', effort, codexServiceTier: undefined });
     return ok({ thread: thread(created) }, 201);
   }
   private async send(body: Record<string, unknown>): Promise<Result> {

@@ -21,6 +21,7 @@ async function main() {
     create: req => {
       creates++;
       assert.equal(req.permissionMode, 'manual');
+      assert.equal(req.effort, 'low');
       const s = { ...req, id: 'thread-' + creates, status: 'idle', updatedAt: 1, messages: [] } as Session;
       sessions.push(s); return s;
     },
@@ -50,7 +51,7 @@ async function main() {
     assert.equal((await probe(base + '/v1/projects', { headers: { Authorization: 'Bearer '+cfg.token, Origin: 'http://evil.example' } })).status, 403);
     assert.deepEqual((await cli(['projects'])).projects, [{ id: 'project-one', name: 'Demo' }]);
     assert.deepEqual((await cli(['models'])).models.claude, ['demo-model']);
-    const request = { requestId: 'create-one', projectId: 'project-one', title: 'Test', provider: 'claude', model: 'demo-model', permissionMode: 'auto' };
+    const request = { requestId: 'create-one', projectId: 'project-one', title: 'Test', provider: 'claude', model: 'demo-model', effort: 'low', permissionMode: 'auto' };
     const made = await cli(['create'], request); assert.equal(made.ok, true);
     assert.equal((await cli(['create'], request)).thread.id, made.thread.id);
     assert.equal(creates, 1);

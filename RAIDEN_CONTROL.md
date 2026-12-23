@@ -9,7 +9,7 @@ After installing the build, in Chudcode Settings > Remote Control, explicitly en
 - `node raiden-ctl.mjs threads`
 - `node raiden-ctl.mjs thread <exact-thread-id>`
 - `node raiden-ctl.mjs models`
-- `'{"requestId":"<unique-id>","projectId":"__no_folder__","title":"Raiden integration test","provider":"claude","model":"<model from models>"}' | node raiden-ctl.mjs create`
+- `'{"requestId":"<unique-id>","projectId":"__no_folder__","title":"Raiden integration test","provider":"claude","model":"<model from models>","effort":"low"}' | node raiden-ctl.mjs create`
 - `'{"requestId":"<unique-id>","threadId":"<exact-thread-id>","message":"Reply only OK. Do not modify files.","queueIfBusy":false}' | node raiden-ctl.mjs send`
 
 Creates an empty new thread in manual permission mode; sends are separate and respect existing settings. Busy threads are refused by default; queueing must be explicitly requested. Queued messages are in-memory (not persisted across app restarts), and remain subject to existing peer-turn limits. A queued result means accepted, not delivered; verify actual thread activity later. Requests are idempotent within one bridge lifetime when resubmitted with exactly the same requestId and JSON. If the bridge restarts or a response is uncertain, inspect the actual thread first rather than re-sending automatically.
