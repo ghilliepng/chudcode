@@ -537,7 +537,7 @@ export const SettingsModal: React.FC<Props> = ({
               {/* Backgrounds & Custom Wallpaper */}
               <section className="space-y-3">
                 <h3 className="text-[12px] uppercase tracking-wider text-slate-400 font-semibold">
-                  Background & Frosted Glass
+                  Background
                 </h3>
                 <div className="grid grid-cols-5 gap-2">
                   {BACKDROPS.map((b) => (
@@ -615,37 +615,6 @@ export const SettingsModal: React.FC<Props> = ({
                   </label>
                 </div>
 
-                {/* Sidebar Whiplash Clip Toggle */}
-                <div className="flex items-center justify-between p-3 rounded-xl bg-white/[0.03] border border-white/[0.08]">
-                  <div>
-                    <div className="text-[12.5px] font-medium text-white">Whiplash Sidebar Clip</div>
-                    <div className="text-[11px] text-slate-400">
-                      Show the looping Whiplash clip below Connectors in the right column
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={settings.showWhiplashClip !== false}
-                    onClick={() =>
-                      void onUpdateSettings({ showWhiplashClip: settings.showWhiplashClip === false })
-                    }
-                    style={
-                      settings.showWhiplashClip !== false
-                        ? { backgroundColor: 'var(--accent)' }
-                        : undefined
-                    }
-                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-                      settings.showWhiplashClip !== false ? '' : 'bg-white/[0.15]'
-                    }`}
-                  >
-                    <span
-                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
-                        settings.showWhiplashClip !== false ? 'translate-x-5' : 'translate-x-0.5'
-                      }`}
-                    />
-                  </button>
-                </div>
               </section>
             </>
           )}

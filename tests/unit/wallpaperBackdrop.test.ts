@@ -154,14 +154,23 @@ test('startupCache ignores legacy glassBlur/glassDarkness and never sets their C
 });
 
 test('ThemeBackdrop renders wallpaper dimmed solely by wallpaperOpacity with no scrim or blur', () => {
-  // Non-image backdrop renders no overlay scrim at all.
-  const meshHtml = renderToStaticMarkup(
-    h(ThemeBackdrop, {
-      settings: { backdropStyle: 'aurora-mesh', wallpaperOpacity: 0.55 },
-      wallpaperDataUrl: null,
-    })
-  );
-  assert.equal(meshHtml, '');
+  // All built-in backgrounds and missing-image fallback dim over black.
+  for (const backdropStyle of ['aurora-mesh', 'cyber-grid', 'sunset-horizon', 'none', 'image'] as const) {
+    for (const wallpaperOpacity of [0.15, 0.55, 1]) {
+      const html = renderToStaticMarkup(h(ThemeBackdrop, {
+        settings: { backdropStyle, wallpaperOpacity },
+        wallpaperDataUrl: null,
+      }));
+      assert.match(html, /bg-black/);
+      assert.ok(html.includes('opacity:' + wallpaperOpacity));
+      if (backdropStyle === 'none' || backdropStyle === 'image') {
+        assert.match(html, /background-color:var\(--bg-base\)/);
+      } else {
+        assert.ok(html.includes('backdrop-' + backdropStyle));
+      }
+      assert.doesNotMatch(html, /glass-darkness|glass-blur|blur\(/i);
+    }
+  }
 
   // Image wallpaper renders black backing + wallpaper at exact wallpaperOpacity, with no scrim or blur.
   const imgHtml = renderToStaticMarkup(
@@ -216,4 +225,6 @@ test('SettingsModal Themes & Backgrounds keeps Wallpaper Brightness and omits Gl
   assert.match(html, /70%/);
   assert.doesNotMatch(html, /Glass Blur/);
   assert.doesNotMatch(html, /Column Scrim/);
+  assert.doesNotMatch(html, /Frosted Glass|Whiplash Sidebar Clip/);
+  assert.match(html, />Background<\/h3>/);
 });

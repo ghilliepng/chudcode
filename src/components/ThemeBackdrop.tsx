@@ -24,7 +24,9 @@ export const ThemeBackdrop = memo(
     const hasWallpaper = settings.backdropStyle === 'image' && Boolean(wallpaperUrl);
     const isVideo = isVideoWallpaperUrl(wallpaperUrl);
 
-    if (!hasWallpaper) return null;
+    const presetClass = settings.backdropStyle === 'aurora-mesh' || settings.backdropStyle === 'cyber-grid' || settings.backdropStyle === 'sunset-horizon'
+      ? `backdrop-${settings.backdropStyle}`
+      : '';
 
     return (
       <div
@@ -35,7 +37,12 @@ export const ThemeBackdrop = memo(
         <div className="absolute inset-0 bg-black" />
 
         {/* Custom Wallpaper Background Layer */}
-        {isVideo ? (
+        {!hasWallpaper ? (
+          <div
+            className={`absolute inset-0 ${presetClass}`}
+            style={{ opacity: settings.wallpaperOpacity, ...(presetClass ? {} : { backgroundColor: 'var(--bg-base)' }) }}
+          />
+        ) : isVideo ? (
           <WallpaperVideo url={wallpaperUrl!} opacity={settings.wallpaperOpacity} onFailed={onWallpaperFailed} />
         ) : (
           <div

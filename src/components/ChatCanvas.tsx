@@ -3951,22 +3951,13 @@ const ChatCanvasInner: React.FC<Props> = ({
     requestAnimationFrame(followBottom);
   });
 
-  const backdropClass =
-    settings.backdropStyle === 'aurora-mesh'
-      ? 'backdrop-aurora-mesh'
-      : settings.backdropStyle === 'cyber-grid'
-        ? 'backdrop-cyber-grid'
-        : settings.backdropStyle === 'sunset-horizon'
-          ? 'backdrop-sunset-horizon'
-          : '';
-
   const skipBackdrop = Boolean(hideBackdrop || hideTopBar);
 
   return (
     <main
       ref={mainRef}
       onMouseDown={() => onFocusPane?.()}
-      className={`relative flex-1 min-w-0 h-full flex flex-col overflow-hidden ${skipBackdrop ? '' : backdropClass} ${
+      className={`relative flex-1 min-w-0 h-full flex flex-col overflow-hidden ${
         isSplitPane
           ? isFocusedPane
             ? 'ring-1 ring-inset ring-white/[0.14]'

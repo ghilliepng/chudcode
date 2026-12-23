@@ -2695,21 +2695,12 @@ export default function App() {
   const activeParentSession =
     focusedPane === 'secondary' && secondarySession ? secondaryParentSession : primaryParentSession;
 
-  const workspaceBackdropClass =
-    settings.backdropStyle === 'aurora-mesh'
-      ? 'backdrop-aurora-mesh'
-      : settings.backdropStyle === 'cyber-grid'
-        ? 'backdrop-cyber-grid'
-        : settings.backdropStyle === 'sunset-horizon'
-          ? 'backdrop-sunset-horizon'
-          : '';
-
   const browserOpen = dockTabs.some((t) => t.kind === 'browser');
 
   return (
     <div className="relative h-screen w-screen flex overflow-hidden" style={{ backgroundColor: 'var(--bg-base)' }}>
       {/* Continuous wallpaper / backdrop behind the whole window: the sidebar card, breadcrumb and window controls float on it */}
-      <div className={`absolute inset-0 pointer-events-none ${workspaceBackdropClass}`}>
+      <div className="absolute inset-0 pointer-events-none">
         <ThemeBackdrop
           settings={settings}
           wallpaperDataUrl={wallpaperPlayable ? wallpaperDataUrl : null}
