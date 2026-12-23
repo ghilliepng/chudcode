@@ -15,6 +15,7 @@ async function main() {
   let creates = 0, sends = 0, revokes = 0;
   const projects = [{ id: 'project-one', name: 'private-folder', displayName: 'Demo', path: 'private-path', createdAt: 1 }] as Project[];
   const sessions: Session[] = [];
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+pC8cAAAAASUVORK5CYII=", "base64");
   const bridge = new RaidenBridge({
     dataDir: dir, enabled: () => enabled, projects: () => projects, sessions: () => sessions,
     getSession: id => sessions.find(s => s.id === id),
@@ -25,7 +26,7 @@ async function main() {
       const s = { ...req, id: 'thread-' + creates, status: 'idle', updatedAt: 1, messages: [] } as Session;
       sessions.push(s); return s;
     },
-    send: async (id, message, queue) => { sends++; assert.equal(id, 'thread-1'); assert.equal(message, 'Reply OK'); return { ok: true, delivery: queue ? 'queued' : 'delivered', messageId: 'receipt' }; },
+    send: async (id, message, queue, attachments) => { sends++; assert.equal(id, 'thread-1'); assert.equal(message, 'Reply OK'); if (attachments) { assert.equal(attachments.length, 1); assert.equal(attachments[0].isImage, true); assert.equal(attachments[0].name, 'test.png'); assert.ok(fs.readFileSync(attachments[0].path).equals(png)); } return { ok: true, delivery: queue ? 'queued' : 'delivered', messageId: 'receipt' }; },
     revokeQueued: () => { revokes++; },
     models: provider => provider === 'claude' ? ['demo-model'] : [],
   });
@@ -65,6 +66,13 @@ async function main() {
     assert.equal(sends, 1);
     assert.equal((await cli(['send'], { ...send, requestId: 'send-two', queueIfBusy: true })).delivery, 'queued');
     assert.equal(sends, 2);
+    const imagePath = path.join(dir, 'test.png');
+    fs.writeFileSync(imagePath, png);
+    assert.equal((await cli(['send'], {...send, requestId:'image-one', imagePaths:[imagePath]})).delivery, 'delivered');
+    assert.equal(sends, 3);
+    assert.equal((await cli(['send'], {...send, requestId:'bad-image', images:[{name:'test.png',base64Data:Buffer.from('not an image').toString('base64')}]})).ok, false);
+    assert.equal((await cli(['send'], {...send, requestId:'queued-image', queueIfBusy:true, imagePaths:[imagePath]})).ok, false);
+    assert.equal(sends, 3);
     sessions[0].archived = true;
     assert.equal((await cli(['send'], { ...send, requestId: 'archive' })).ok, false);
     assert.equal((await probe(base + '/v1/delete', { method: 'POST', headers: { Authorization: 'Bearer '+cfg.token, 'Content-Type': 'application/json' }, }, '{}')).status, 404);

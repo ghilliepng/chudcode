@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import type { CreateSessionRequest, Project, Session } from '../shared/types';
+import type { ChatFileAttachment, CreateSessionRequest, Project, Session } from '../shared/types';
 
 export const RAIDEN_BRIDGE_FILE = 'raiden-control.json';
 export function raidenThreadPermissions(provider: CreateSessionRequest['provider'], ownerOptIn: boolean) {
@@ -16,7 +16,7 @@ type Deps = {
   sessions: () => Session[];
   getSession: (id: string) => Session | undefined;
   create: (req: CreateSessionRequest) => Session;
-  send: (id: string, text: string, queue: boolean) => Promise<Reply>;
+  send: (id: string, text: string, queue: boolean, attachments?: ChatFileAttachment[]) => Promise<Reply>;
   revokeQueued: () => void;
   models: (provider: CreateSessionRequest['provider']) => string[];
   log?: (message: string) => void;
@@ -26,6 +26,31 @@ const fail = (status: number, error: string): Result => ({ status, body: { ok: f
 const ok = (body: Record<string, unknown> = {}, status = 200): Result => ({ status, body: { ok: true, ...body } });
 const idPattern = /^[A-Za-z0-9_-]{1,128}$/;
 const maxBody = 256 * 1024;
+const maxImageBytes = 12 * 1024 * 1024;
+const maxSendBody = 17 * 1024 * 1024;
+function imageExtension(b: Buffer): string | undefined {
+  if (b.length >= 24 && b.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])) && b.toString('ascii',12,16) === 'IHDR') return '.png';
+  if (b.length >= 4 && b[0] === 255 && b[1] === 216 && b[2] === 255 && b[b.length-2] === 255 && b[b.length-1] === 217) return '.jpg';
+  if (b.length >= 14 && ['GIF87a','GIF89a'].includes(b.toString('ascii',0,6))) return '.gif';
+  if (b.length >= 16 && b.toString('ascii',0,4) === 'RIFF' && b.toString('ascii',8,12) === 'WEBP') return '.webp';
+  return undefined;
+}
+function validateImages(raw: unknown): { name: string; bytes: Buffer }[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > 4) throw new Error('Attach up to four images.');
+  let total = 0;
+  return raw.map(item => {
+    if (!item || typeof item !== 'object' || typeof item.name !== 'string' || typeof item.base64Data !== 'string') throw new Error('Image attachments require a name and base64Data; paths are not accepted.');
+    const data = item.base64Data;
+    if (!data || data.length > Math.ceil(maxImageBytes / 3) * 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data) || data.length % 4 !== 0) throw new Error('Invalid image encoding.');
+    const bytes = Buffer.from(data, 'base64');
+    const ext = imageExtension(bytes);
+    total += bytes.length;
+    if (!ext || total > maxImageBytes) throw new Error('Only PNG, JPEG, GIF, or WebP images, up to 12 MiB total, are supported.');
+    const stem = item.name.replace(/\.[^.]*$/, '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 70) || 'image';
+    return { name: stem + ext, bytes };
+  });
+}
 const thread = (s: Session) => ({
   id: s.id, title: s.title, projectId: s.projectId, provider: s.provider, model: s.model,
   permissionMode: s.codexFullAccess === true && s.provider === 'codex' ? 'fullAccess' : s.permissionMode,
@@ -126,7 +151,7 @@ export class RaidenBridge {
     let buffer = Buffer.alloc(0);
     for await (const chunk of req) {
       const part = Buffer.from(chunk);
-      if (buffer.length + part.length > maxBody) return fail(413, 'Request too large.');
+      if (buffer.length + part.length > (route === '/v1/send' ? maxSendBody : maxBody)) return fail(413, 'Request too large.');
       buffer = Buffer.concat([buffer, part]);
     }
     let body: Record<string, unknown>;
@@ -168,7 +193,26 @@ export class RaidenBridge {
     const target = this.deps.getSession(threadId);
     if (!target || target.archived || target.originToolUseId) return fail(404, 'Thread not found or archived; reopen it yourself first.');
     if (!['claude','codex','antigravity'].includes(target.provider)) return fail(400, 'Thread provider not supported by the Raiden bridge.');
-    const result = await this.deps.send(threadId, message, queueIfBusy === true);
+    let images: ReturnType<typeof validateImages>;
+    try { images = validateImages(body.images); } catch (error) { return fail(400, (error as Error).message); }
+    // For attachments use only an idle destination; never queue large files or interrupt active work.
+    if (images.length && queueIfBusy === true) return fail(400, 'Image messages require an idle thread and queueIfBusy=false.');
+    if (images.length && target.status !== 'idle') return fail(409, 'Thread must be idle to receive images.');
+    const attachments: ChatFileAttachment[] = [];
+    if (images.length) {
+      const base = path.join(this.deps.dataDir, 'attachments');
+      fs.mkdirSync(base, { recursive: true });
+      if (fs.realpathSync(base) !== path.join(fs.realpathSync(this.deps.dataDir), 'attachments')) return fail(400, 'Attachment folder is not a normal application directory.');
+      for (const image of images) {
+        const file = path.join(base, 'raiden-' + crypto.randomUUID() + '-' + image.name);
+        fs.writeFileSync(file, image.bytes, { flag: 'wx', mode: 0o600 });
+        attachments.push({ path: file, name: image.name, size: image.bytes.length, isImage: true });
+      }
+    }
+    const result = await this.deps.send(threadId, message, queueIfBusy === true, attachments.length ? attachments : undefined);
+    // A definite refusal means no history references these generated files. On an uncertain
+    // throw we keep them, since the runner may already have saved the message.
+    if (!result.ok) for (const a of attachments) { try { fs.unlinkSync(a.path); } catch { /* leave private attachment */ } }
     return { status: result.ok ? 200 : 409, body: result };
   }
 }

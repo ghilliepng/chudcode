@@ -23,6 +23,18 @@ try {
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Supply a JSON object on stdin.');
     requestId = body.requestId || crypto.randomUUID();
     body.requestId = requestId;
+    if (command === 'send' && body.imagePaths !== undefined) {
+      if (!Array.isArray(body.imagePaths) || body.imagePaths.length > 4 || body.images !== undefined) throw new Error('Supply up to four imagePaths or inline images, not both.');
+      let total = 0;
+      body.images = body.imagePaths.map(filename => {
+        if (typeof filename !== 'string' || !path.isAbsolute(filename) || /^\\/.test(filename)) throw new Error('Use explicit local image file paths.');
+        const st = fs.statSync(filename);
+        total += st.size;
+        if (!st.isFile() || total > 12 * 1024 * 1024) throw new Error('Images must be files up to 12 MiB total.');
+        return { name: path.basename(filename), base64Data: fs.readFileSync(filename).toString('base64') };
+      });
+      delete body.imagePaths;
+    }
   }
   if (!route || !String(route).startsWith('/v1/')) throw new Error('Commands: projects, threads, thread ID, models, create, send.');
   const dataDir = process.env.CHUD_RAIDEN_DATA_DIR || path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'ChudCode');

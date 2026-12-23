@@ -452,7 +452,7 @@ const raidenBridge = new RaidenBridge({
     broadcast({ type: 'session-created', session: s });
     return s;
   },
-  send: (id, message, queue) => sessionMgmt!.sendRaidenMessage(id, message, queue),
+  send: (id, message, queue, attachments) => sessionMgmt!.sendRaidenMessage(id, message, queue, attachments),
   revokeQueued: () => sessionMgmt?.revokeRaidenQueue(),
   models: (provider) => [...new Set([
     ...(provider === 'codex' ? codexService.getModels().map(m => m.id) :
