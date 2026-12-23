@@ -13,8 +13,6 @@ import { readAppendedLines, snapshotLineStartOffset } from '../../electron/subag
 import * as usage from '../../src/services/claudeUsage';
 import { makeRepo, tempDir } from '../helpers/tmp';
 
-process.env.CLAUDE_OAUTH_ACCESS_TOKEN = 'test-token-not-real';
-
 describe('usage worker lifecycle', () => {
   const workerFile = path.join(__dirname, 'usageWorker.cjs');
   const req = (timeframe: string) => ({ timeframe, providerFilter: 'all', projectFilter: 'all' }) as never;
@@ -167,25 +165,23 @@ describe('claude usage sharing', () => {
   const realNow = Date.now;
   let clock = Date.now();
   let calls = 0;
-  let respond: () => Promise<Response>;
+  let respond: () => Promise<unknown>;
   before(() => {
     Date.now = () => clock;
-    globalThis.fetch = (async () => {
+    usage.setClaudeUsageProbe(() => {
       calls++;
       return respond();
-    }) as typeof fetch;
+    });
   });
   beforeEach(() => {
     usage.resetClaudeUsageCache();
     usage.setLiveClaudeUsageProvider(null);
     clock += 120_000;
     calls = 0;
-    // keep the CLI's local usage snapshot out of the way
-    process.env.USERPROFILE = tempDir('home');
-    process.env.HOME = process.env.USERPROFILE;
   });
 
-  const ok = () => Response.json({ five_hour: { utilization: 1 }, seven_day: { utilization: 2 } });
+  const ok = () => ({ five_hour: { utilization: 1 }, seven_day: { utilization: 2 } });
+  const nope = async () => Promise.reject(new Error('nope'));
 
   test('concurrent callers share one request', async () => {
     let release!: () => void;
@@ -205,27 +201,23 @@ describe('claude usage sharing', () => {
   test('an error is cached for 60 s (last good snapshot returned meanwhile), then retried', async () => {
     respond = async () => ok();
     const good = await usage.getClaudeUsage();
-    clock += 20_000; // past the 15 s success cache
-    respond = async () => new Response('nope', { status: 500 });
-    // the failing fetch rejects; afterwards calls are answered from the last good snapshot
-    await usage.getClaudeUsage().then(
-      () => undefined,
-      () => undefined
-    );
+    clock += 110_000; // past the success cache
+    respond = nope;
+    assert.equal((await usage.getClaudeUsage()).source, 'cached');
     const callsAfterFailure = calls;
     clock += 5_000;
-    assert.equal(await usage.getClaudeUsage(), good);
+    assert.deepEqual(await usage.getClaudeUsage(), { ...good, source: 'cached' });
     assert.equal(calls, callsAfterFailure, 'no new request during the error window');
     clock += 61_000;
     respond = async () => ok();
     const fresh = await usage.getClaudeUsage();
     assert.ok(calls > callsAfterFailure);
-    assert.equal(fresh.ok, true);
+    assert.equal(fresh.source, 'live');
     Date.now = realNow;
   });
 
   test('with no good snapshot the cached error is rethrown without new requests', async () => {
-    respond = async () => new Response('nope', { status: 500 });
+    respond = nope;
     await assert.rejects(usage.getClaudeUsage());
     const n = calls;
     await assert.rejects(usage.getClaudeUsage());

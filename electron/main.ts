@@ -93,11 +93,11 @@ import {
   AGY_USAGE_WHILE_RUNNING_MIN_INTERVAL_MS,
   UsageAnalyticsService,
 } from './usageAnalytics';
-import { ClaudeAccountsService, parseClaudeAccountAction } from './claudeAccounts';
-import { MAIN_CLAUDE_ACCOUNT } from '../shared/claudeAccounts';
 import { ContextInspectorService, findClaudeExecutable } from './contextInspector';
+import { ClaudeAccountsService, parseClaudeAccountAction } from './claudeAccounts';
 import { ClaudePlanService, runClaudeAuthStatus } from './claudePlan';
-import { getClaudeUsage, peekClaudeUsage, refreshClaudeUsage, setLiveClaudeUsageProvider } from '../src/services/claudeUsage';
+import { MAIN_CLAUDE_ACCOUNT } from '../shared/claudeAccounts';
+import { getClaudeUsage, peekClaudeUsage, refreshClaudeUsage, setClaudeUsageProbe, setLiveClaudeUsageProvider, resetClaudeUsageCache } from '../src/services/claudeUsage';
 import { liveClaudeRoadmapQuota } from './roadmap/quota';
 import { LimitLog } from './limitLog';
 import { initCrashLogger, logEvent, watchWindow } from './crashLogger';
@@ -384,7 +384,7 @@ function refreshCodexUsage(): void {
 }
 // Imports leave sessions alone while a turn runs in them.
 store.setSessionBusyCheck((sessionId) => runner.isSessionBusy(sessionId));
-// Claude limits come from an idle live Claude process when one exists (OAuth endpoint otherwise)
+// Claude limits come from an idle live Claude process when one exists, else from a short-lived one (below)
 setLiveClaudeUsageProvider(() => runner.requestLiveClaudeUsage());
 // Added Claude accounts: each its own Claude Code config folder, signed in through the CLI itself.
 const claudeAccounts = new ClaudeAccountsService({
@@ -407,9 +407,13 @@ const claudeAccounts = new ClaudeAccountsService({
     rendererEvents.push({ type: 'claude-accounts-changed', claudeAccounts: list, defaultClaudeAccountId });
   },
 });
-/** Plan limits of the account a Claude session runs on. */
-const claudeLimitsFor = async (session: Session) =>
-  (await (session.claudeAccountId ? claudeAccounts.getUsage(session.claudeAccountId) : getClaudeUsage())).limits;
+setClaudeUsageProbe(() => claudeAccounts.probeMainUsage());
+/** Plan limits of the account a Claude session runs on. Only a current reading: decisions are made on it. */
+const claudeLimitsFor = async (session: Session) => {
+  const snapshot = await (session.claudeAccountId ? claudeAccounts.getUsage(session.claudeAccountId) : getClaudeUsage());
+  if (snapshot.source !== 'live') throw new Error("Claude Code isn't reporting plan limits right now.");
+  return snapshot.limits;
+};
 const limitLog = new LimitLog(() => store.getDataDir());
 /** Also catches what other apps spend while Chud Code is open, for `npm run limit:report`. */
 const logClaudeLimits = (): void => {
@@ -418,7 +422,7 @@ const logClaudeLimits = (): void => {
       limitLog.poll(snapshot);
       analytics.updateClaudeLive(snapshot);
     },
-    () => {} // signed out or offline: nothing to record
+    () => analytics.claudeUnavailable() // signed out, or the CLI can't report limits: nothing to record
   );
 };
 /** A new reading right now (the user asked for one), also pushed to the bars. */
@@ -432,6 +436,10 @@ const claudePlan = new ClaudePlanService({
   readAuthStatus: () => runClaudeAuthStatus(findClaudeExecutable(store.getSettings().customCliPaths.claude)),
   refreshUsage: refreshClaudeLimits,
   openExternal: (url) => shell.openExternal(url),
+  onAccountChanged: () => {
+    resetClaudeUsageCache();
+    analytics.claudeUnavailable();
+  },
 });
 // Claude-desktop-compatible session tools (ccd_session / ccd_session_mgmt), served in-process.
 const getLocalGeminiBarsForTools = async () =>
@@ -1577,7 +1585,7 @@ function registerIpcHandlers(): void {
     return claudeAccounts.act(action, picked.filePaths[0]);
   });
   handle('claude-accounts:usage', (_e, id: unknown, force?: boolean) =>
-    id === MAIN_CLAUDE_ACCOUNT ? getClaudeUsage() : claudeAccounts.getUsage(String(id || 'unknown'), force === true)
+    id === MAIN_CLAUDE_ACCOUNT ? (force === true ? refreshClaudeLimits() : getClaudeUsage()) : claudeAccounts.getUsage(String(id || 'unknown'), force === true)
   );
   handle('session:set-claude-account', (_e, sessionId: unknown, id: unknown) =>
     typeof sessionId === 'string' && typeof id === 'string'

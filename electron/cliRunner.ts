@@ -1247,7 +1247,7 @@ export class CliRunner {
 
   /**
    * Asks an idle live Claude process for its account usage (control request `get_usage`) and returns
-   * the `rate_limits` object (same shape as Anthropic's OAuth usage endpoint), or null when no idle
+   * the `rate_limits` object (see normalizeUsage), or null when no idle
    * process exists, the CLI doesn't answer in ~5 s, or the reply lacks the 5-hour / weekly windows.
    * Never touches a process that is mid-turn or running background tasks, and only asks processes of
    * the given account (unset = this PC's login), so one account's limits never show as another's.

@@ -66,6 +66,7 @@ test('worker: no double count, cache in memory, written at most every few minute
       worker.on('message', on);
       worker.postMessage(msg);
     });
+  const weeklyReset = Date.now() + 2 * 86_400_000;
   const run = async () => {
     const id = nextId++;
     const res = await call(
@@ -77,6 +78,7 @@ test('worker: no double count, cache in memory, written at most every few minute
           req: { timeframe: '7d', providerFilter: 'all', projectFilter: 'all' },
           pricing: DEFAULT_SETTINGS.pricing,
           budgets: DEFAULT_SETTINGS.budgets,
+          claudeWeeklyResetAt: weeklyReset,
           // the same two turns, as the live ledger recorded them
           liveLedger: [1, 2].map((i) => ({
             id: `l${i}`, timestamp: Date.now() - 5 * 60_000, provider: 'claude', model: 'claude-haiku-5-5',
@@ -90,7 +92,7 @@ test('worker: no double count, cache in memory, written at most every few minute
     assert.equal(res.ok, true, res.error);
     return res.data as {
       totals: { processedTokens: number };
-      limits: { id: string; provider: string; estimated?: boolean }[];
+      limits: { id: string; provider: string; estimated?: boolean; resetAt?: number }[];
     };
   };
 
@@ -102,6 +104,7 @@ test('worker: no double count, cache in memory, written at most every few minute
       [['claude:session', true], ['claude:main', true]],
       'no reading from Claude: marked as an estimate'
     );
+    assert.equal(first.limits.find((b) => b.id === 'claude:main')?.resetAt, weeklyReset, "Claude's own weekly reset is used");
     const savedAt = fs.statSync(cachePath).mtimeMs;
     const savedText = fs.readFileSync(cachePath, 'utf8');
     assert.ok(savedText.includes('msg_2'));

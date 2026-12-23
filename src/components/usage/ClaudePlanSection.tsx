@@ -10,13 +10,10 @@ import {
 } from '../../../shared/claudePlan';
 import type { ClaudeUsageSnapshot } from '../../../shared/types';
 import { refreshClaudePlan, useClaudePlan } from '../hooks/useClaudePlan';
+import { ipcErrorText } from '../hooks/useClaudeUsage';
 
 const BUTTON =
   'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-[11.5px] text-slate-200 border border-white/[0.1] disabled:opacity-50 disabled:hover:bg-white/[0.08]';
-
-function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
 
 /** The confirmation step. Nothing is preselected: the user picks the account, then opens the page. */
 export const ClaudeResetConfirm: React.FC<{
@@ -65,9 +62,11 @@ export const ClaudeResetConfirm: React.FC<{
 /** Plan and limit resets for the signed-in Claude account (Usage & Limits → Limits). */
 export const ClaudePlanSection: React.FC<{
   hasLimits: boolean;
+  /** Why the limits are missing or not current. */
+  limitsNote?: string | null;
   /** Called after a fresh reading, so the bars below update too. */
   onUsageRefreshed: () => void;
-}> = ({ hasLimits, onUsageRefreshed }) => {
+}> = ({ hasLimits, limitsNote, onUsageRefreshed }) => {
   const plan = useClaudePlan();
   const [confirming, setConfirming] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
@@ -84,7 +83,7 @@ export const ClaudePlanSection: React.FC<{
       setMessage(handover ? claudeResetOutcome(handover.before, after, Date.now()) : null);
       onUsageRefreshed();
     } catch (err) {
-      setMessage(`Couldn’t refresh your limits: ${errorText(err)}`);
+      setMessage(`Couldn’t refresh your limits: ${ipcErrorText(err)}`);
     } finally {
       setBusy(false);
     }
@@ -131,7 +130,7 @@ export const ClaudePlanSection: React.FC<{
         void refreshClaudePlan();
       }
     } catch (err) {
-      setMessage(errorText(err));
+      setMessage(ipcErrorText(err));
     } finally {
       close();
       setBusy(false);
@@ -151,6 +150,7 @@ export const ClaudePlanSection: React.FC<{
         </button>
       </div>
 
+      {limitsNote && <p className="text-amber-200/90">{limitsNote}</p>}
       {!hasLimits && (
         <p className="text-slate-400">No limits from Claude right now, so no percentages are shown.</p>
       )}

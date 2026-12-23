@@ -1177,7 +1177,7 @@ export interface UsageLimitBar {
    * dollar cap that fits no particular plan, so don't show it as quota.
    */
   estimated?: boolean;
-  /** Gemini bars: epoch ms of the last manual /usage entry (absent = never checked). */
+  /** Epoch ms of the provider reading behind this bar (absent = never checked). */
   checkedAt?: number;
   /** Where the reading behind checkedAt came from ('agy' = `agy usage`, 'codex' = Codex `account/rateLimits/read`). */
   checkedSource?: 'agy' | 'manual' | 'codex';
@@ -1193,6 +1193,7 @@ export interface ClaudeLimitWindow {
 
 export interface ClaudeUsageSnapshot {
   ok: true;
+  /** 'cached' = Claude Code can't answer now; this is its last reading, from `fetchedAt`. */
   source: 'live' | 'cached';
   fetchedAt: string; // ISO timestamp
   limits: ClaudeLimitWindow[];

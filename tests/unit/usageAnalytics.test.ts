@@ -12,8 +12,6 @@ import { LocalStore } from '../../electron/store';
 import type { GeminiManualUsageInput, UsageAnalyticsResponse, UsageLimitBar } from '../../shared/types';
 import { tempDir, waitFor } from '../helpers/tmp';
 
-// A fake token keeps the Claude lookup away from credential files; fetch is blocked by the runner.
-process.env.CLAUDE_OAUTH_ACCESS_TOKEN = 'test-token-not-real';
 // Even if the spawn stand-in below failed, nothing on PATH or ComSpec could open a window
 process.env.ComSpec = path.join(tempDir('nocmd'), 'missing', 'cmd.exe');
 
@@ -380,5 +378,32 @@ describe('Claude live limits and Fable window', () => {
 
     assert.equal(emitted.length, 1);
     assert.deepEqual(emitted[0].limits.map((b) => b.id), ['claude:session', 'claude:main']);
+  });
+
+  test("Claude's percentages go when its reading is too old, or when Claude Code can't report any", () => {
+    const now = Date.now();
+    const bar = (id: string, checkedAt?: number): UsageLimitBar => ({
+      id, provider: 'claude', label: id, pctLeft: 32, paceLeftPct: 50, usedUsd: 0, capUsd: 100, usedTokens: 7, resetInMs: 0, checkedAt,
+    });
+    const emitted: UsageAnalyticsResponse[] = [];
+    const svc = new UsageAnalyticsService(new LocalStore(tempDir('claude-gone')), (ev) => {
+      if (ev.type === 'usage-updated' && ev.usageSummary) emitted.push(ev.usageSummary);
+    });
+    const inner = svc as unknown as {
+      summaryCache: { cachedAt: number; data: UsageAnalyticsResponse } | null;
+      cloneWithAdjustedResets: (data: UsageAnalyticsResponse, at: number) => UsageAnalyticsResponse;
+    };
+    const data = {
+      // the last bar is one saved by a version that read the numbers another way
+      limits: [bar('claude:session', now - 60_000), bar('claude:main', now - 16 * 60_000), bar('claude:seven_day_fable')],
+    } as UsageAnalyticsResponse;
+    assert.deepEqual(inner.cloneWithAdjustedResets(data, now).limits.map((b) => b.estimated === true), [false, true, true]);
+
+    inner.summaryCache = { cachedAt: now, data };
+    svc.claudeUnavailable();
+    assert.equal(emitted.length, 1);
+    assert.ok(emitted[0].limits.every((b) => b.estimated && b.usedTokens === 7), 'tokens stay, percentages are hidden');
+    svc.claudeUnavailable();
+    assert.equal(emitted.length, 1, 'nothing left to change');
   });
 });

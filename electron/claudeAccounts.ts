@@ -36,7 +36,7 @@ import {
   parseClaudeAuthStatus,
   type ClaudeAuthStatus,
 } from '../shared/claudeAccounts';
-import { normalizeUsage } from '../src/services/claudeUsage';
+import { NoClaudePlanLimitsError, normalizeUsage, staleClaudeUsage } from '../src/services/claudeUsage';
 import { isUncPath, isWithinRoot, normFsPath } from './mainSecurity';
 import { openTerminalPlan, type ProviderSetupPlan } from './providerSetup';
 
@@ -122,7 +122,8 @@ function defaultRunAuth(launch: ClaudeLaunch, args: string[], env: NodeJS.Proces
 
 /**
  * Asks a short-lived Claude process for the account's plan limits. No user message is written, so no
- * model turn runs; settings, hooks and MCP servers stay off.
+ * model turn runs; settings, hooks and MCP servers stay off. Resolves with `rate_limits`, null when this
+ * login has none.
  */
 export function probeClaudeUsage(launch: ClaudeLaunch, env: NodeJS.ProcessEnv, cwd: string, timeoutMs = PROBE_TIMEOUT_MS): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -174,7 +175,12 @@ export function probeClaudeUsage(launch: ClaudeLaunch, env: NodeJS.ProcessEnv, c
         }
         if (ev?.type !== 'control_response' || ev.response?.request_id !== 'chud-usage') continue;
         if (ev.response.subtype !== 'success') finish(new Error("This version of Claude Code can't report plan limits."));
-        else finish(null, (ev.response.response as { rate_limits?: unknown } | null)?.rate_limits ?? null);
+        else {
+          const reply = ev.response.response as { rate_limits?: unknown; rate_limits_available?: unknown } | null;
+          // "No limits for this login" is an answer; anything else without limits is a failed reading.
+          if (reply?.rate_limits || reply?.rate_limits_available === false) finish(null, reply.rate_limits ?? null);
+          else finish(new Error("Claude Code couldn't read plan limits right now."));
+        }
         return;
       }
       if (buf.length > MAX_PROBE_LINE) finish(new Error('Claude Code sent an unexpected reply.'));
@@ -330,16 +336,35 @@ export class ClaudeAccountsService {
 
   // ── limits ─────────────────────────────────────────────────────────────
 
-  /** Plan limits of one added account. Never falls back to another account's numbers. */
+  /** `get_usage` for this PC's own login, for src/services/claudeUsage. */
+  async probeMainUsage(): Promise<unknown> {
+    const launch = await this.deps.resolveLaunch();
+    if (!launch) throw new Error('Claude Code was not found on this PC.');
+    return (this.deps.probeUsage ?? probeClaudeUsage)(launch, this.envFor(null), this.deps.dataDir);
+  }
+
+  /**
+   * Plan limits of one added account. Never falls back to another account's numbers. When the CLI can't
+   * answer, resolves with this account's last reading marked 'cached' for a few minutes, unless forced.
+   */
   getUsage(id: string, force = false): Promise<ClaudeUsageSnapshot> {
     const problem = claudeAccountProblem(this.deps.getSettings(), id);
     if (problem) return Promise.reject(new Error(problem));
     const cached = this.usage.get(id);
     if (!force && cached && this.now() - cached.at < USAGE_TTL_MS) {
-      return cached.snapshot ? Promise.resolve(cached.snapshot) : Promise.reject(cached.error);
+      return cached.error ? this.lastUsageOr(id, cached.error) : Promise.resolve(cached.snapshot!);
     }
-    const running = this.usageInflight.get(id);
-    if (running) return running;
+    const run = this.usageInflight.get(id) ?? this.startUsage(id);
+    return force ? run : run.catch((err: Error) => this.lastUsageOr(id, err));
+  }
+
+  private lastUsageOr(id: string, error: Error): Promise<ClaudeUsageSnapshot> {
+    const snapshot = this.usage.get(id)?.snapshot;
+    const stale = snapshot && staleClaudeUsage(snapshot, this.now());
+    return stale ? Promise.resolve(stale) : Promise.reject(error);
+  }
+
+  private startUsage(id: string): Promise<ClaudeUsageSnapshot> {
     const run = this.readUsage(id)
       .then(
         (snapshot) => {
@@ -348,7 +373,8 @@ export class ClaudeAccountsService {
         },
         (err: unknown) => {
           const error = err instanceof Error ? err : new Error(String(err));
-          this.usage.set(id, { at: this.now(), error });
+          const snapshot = error instanceof NoClaudePlanLimitsError ? undefined : this.usage.get(id)?.snapshot;
+          this.usage.set(id, { at: this.now(), error, snapshot });
           throw error;
         }
       )
@@ -367,7 +393,7 @@ export class ClaudeAccountsService {
       limits = normalizeUsage(await (this.deps.probeUsage ?? probeClaudeUsage)(launch, this.envFor(account), account.configDir));
     }
     if (limits.length === 0) {
-      throw new Error(`Claude Code reported no plan limits for "${account.label}". Check that it is signed in with a Claude subscription.`);
+      throw new NoClaudePlanLimitsError(`Claude Code reported no plan limits for "${account.label}". Check that it is signed in with a Claude subscription.`);
     }
     return { ok: true, source: 'live', fetchedAt: new Date(this.now()).toISOString(), limits };
   }

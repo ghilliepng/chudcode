@@ -56,6 +56,23 @@ Limits "assume ordinary, individual usage". A proxy such as CLIProxyAPI makes a 
 
 With no added account nothing changes: no new fields are saved, no extra processes run and the picker is hidden.
 
+## Plan limits
+
+Every login, this PC's own included, is read the same way: Claude Code's `get_usage` control request, answered by an idle chat
+of that account or by a short process that runs no model turn. Until December 2026 this PC's login could also be read with
+the token from Claude Code's credential file and a private Anthropic endpoint. That code is gone, along with the
+`CLAUDE_USAGE_*` and `CLAUDE_OAUTH_*` variables, and so is reading Claude Code's internal usage cache in `~/.claude.json`.
+
+| Claude Code | What Chud Code shows |
+|---|---|
+| Answers | The limits. A process is started at most every 100 s, unless you press Refresh. |
+| Can't answer (outdated, missing, offline, crashed) | The last reading with its time, for up to 15 minutes and without windows that reset since. Then no percentages, and why. |
+| Says this login has no plan limits, or another login is found | The old reading goes at once. |
+
+Auto-resume, the roadmap's quota and the `get_usage` session tool use current readings only. Local token counts don't depend on
+any of this. The plan name and the reset hand-over (`electron/claudePlan.ts`) cover this PC's login only; a reset is always
+confirmed on Claude's own page.
+
 ## Limits and risks
 
 - Anthropic decides on enforcement and can act without notice. This lowers risk by using the documented path; it is not a
@@ -68,15 +85,12 @@ With no added account nothing changes: no new fields are saved, no extra process
 - Roadmap workers always run on this PC's login, because the roadmap's quota checks read that login.
 - The browser's own claude.ai session decides which account `claude auth login` offers first. A different login in an
   account folder is noticed at the next check, and its chats pause until you confirm it.
-- **Existing behaviour, not changed here:** for this PC's own login, `src/services/claudeUsage.ts` falls back to reading the
-  OAuth token from Claude Code's credential file, refreshing it, and calling `api.anthropic.com/api/oauth/usage` with a
-  `claude-cli` user agent. That conflicts with the rules quoted above and is the riskiest thing the app does with a Claude
-  account. Added accounts never use it. Recommended follow-up: replace the fallback with the no-turn `get_usage` probe
-  (`probeClaudeUsage` in `electron/claudeAccounts.ts`).
+- After an update, limits need a Claude Code version that answers `get_usage`. An older one shows "This version of Claude
+  Code can't report plan limits" instead of percentages.
 
 ## For other branches
 
-- **Plan and limits UI:** use `getClaudeAccountUsage(id)` (`"main"` or an account id) and `ClaudeAccountView.plan`.
+- **Plan and limits UI:** `feature/claude-plan-and-resets` (`52bce45`) is merged into this branch. Use `getClaudeAccountUsage(id)` (`"main"` or an account id) and `ClaudeAccountView.plan`.
   `getClaudeUsage()` still means this PC's login only. Anything keyed by provider `claude` (budgets, rate-limit warning) is
   also this PC's login only.
 - **Provider visibility:** the picker shows only for Claude chats. `providers:status` still reports this PC's login, so

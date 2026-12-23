@@ -1,43 +1,9 @@
-import { homedir } from 'node:os';
-import { join } from 'node:path';
-import fs from 'node:fs';
 import type { ClaudeLimitWindow, ClaudeUsageSnapshot } from '../../shared/types';
 
-// Reads the local Claude Code/Desktop OAuth credential (sidecar process only —
-// never exposed to the renderer) and polls Anthropic's usage endpoint for the
-// live 5-hour / 7-day (and monthly, when exposed) utilization windows.
-// The endpoint + field names were confirmed against the live API:
-//   GET https://api.anthropic.com/api/oauth/usage
-//   → { five_hour: { utilization: <pct used>, resets_at }, seven_day: {...} }
-
-function requireHttpsUrl(raw: string | undefined, fallback: string): string {
-  const clean = (raw || '').trim();
-  if (!clean) return fallback;
-  try {
-    const u = new URL(clean);
-    return u.protocol === 'https:' ? u.toString() : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-const USAGE_URLS = Array.from(
-  new Set([
-    requireHttpsUrl(process.env.CLAUDE_USAGE_URL, 'https://api.anthropic.com/api/oauth/usage'),
-    'https://api.anthropic.com/api/oauth/usage',
-  ])
-);
-
-const REFRESH_URL = requireHttpsUrl(
-  process.env.CLAUDE_OAUTH_REFRESH_URL,
-  'https://console.anthropic.com/v1/oauth/token'
-);
-
-const UA = process.env.CLAUDE_USAGE_USER_AGENT || 'claude-cli/1.0.35 (external, cli)';
-const BETA = process.env.CLAUDE_USAGE_BETA || 'oauth-2025-04-20';
-
-const FETCH_TIMEOUT_MS = 12_000;
-const TOKEN_MARGIN_MS = 5 * 60_000;
+// Plan limits (5-hour, weekly, monthly) of this PC's own Claude login, as Claude Code itself reports
+// them: the `get_usage` control request, answered by an idle chat process or by a short-lived one.
+// Chud Code reads no Claude credential and sends no request of its own to Anthropic. When the CLI
+// can't answer, callers get the last reading marked 'cached' for a few minutes, then an error.
 
 interface LimitDef {
   id: string;
@@ -82,182 +48,6 @@ function toMs(v: unknown): number {
     return Number.isNaN(t) ? 0 : t;
   }
   return 0;
-}
-
-// ── credential readers ───────────────────────────────────────────────────
-
-function findOAuthObject(root: unknown, depth = 0): Record<string, unknown> | null {
-  if (!isObj(root) || depth > 6) return null;
-  if (root.accessToken || root.access_token) return root;
-  for (const key of ['claudeAiOauth', 'claude_ai_oauth', 'oauth', 'oauthAccount', 'credentials', 'auth']) {
-    const v = root[key];
-    if (isObj(v) && (v.accessToken || v.access_token)) return v;
-  }
-  for (const value of Object.values(root)) {
-    if (isObj(value)) {
-      const found = findOAuthObject(value, depth + 1);
-      if (found) return found;
-    }
-  }
-  return null;
-}
-
-function readCredentialsFromFiles(): { source: string; oauth: Record<string, unknown> } | null {
-  const home = homedir();
-  const candidates = [
-    join(home, '.claude', '.credentials.json'),
-    join(home, '.claude', 'credentials.json'),
-    join(home, '.claude.json'),
-    join(home, '.config', 'claude', 'credentials.json'),
-  ];
-  for (const file of candidates) {
-    try {
-      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-      const oauth = findOAuthObject(data);
-      if (oauth) return { source: file, oauth };
-    } catch {
-      /* keep looking */
-    }
-  }
-  return null;
-}
-
-export async function readClaudeOAuth(): Promise<{
-  source: string;
-  accessToken: string;
-  refreshToken: string;
-  clientId: string;
-  expiresAtMs: number;
-}> {
-  const envToken = process.env.CLAUDE_OAUTH_ACCESS_TOKEN;
-  if (envToken) {
-    return { source: 'env:CLAUDE_OAUTH_ACCESS_TOKEN', accessToken: envToken, refreshToken: '', clientId: '', expiresAtMs: 0 };
-  }
-
-  const found = readCredentialsFromFiles();
-
-  if (!found) {
-    throw new Error(
-      'Claude OAuth credentials not found on this machine. Sign in to Claude Code or Claude Desktop once, then retry.'
-    );
-  }
-
-  const oauth = found.oauth;
-  const accessToken = String(oauth.accessToken || oauth.access_token || '');
-  if (!accessToken) {
-    throw new Error('Found Claude credentials, but no OAuth access token.');
-  }
-
-  return {
-    source: found.source,
-    accessToken,
-    refreshToken: String(oauth.refreshToken || oauth.refresh_token || ''),
-    clientId: String(oauth.clientId || oauth.client_id || ''),
-    expiresAtMs: toMs(oauth.expiresAt ?? oauth.expires_at ?? oauth.expiry ?? 0),
-  };
-}
-
-// ── token access (with expiry handling) ──────────────────────────────────
-
-async function refreshViaFile(retrySource: string): Promise<string | null> {
-  // Claude Code rewrites the credential file whenever it refreshes its own
-  // token, so a fresh read usually yields a valid token with no network hop.
-  try {
-    const found = readCredentialsFromFiles();
-    const o = found?.oauth;
-    const token = o ? String(o.accessToken || o.access_token || '') : '';
-    if (!token) return null;
-    const expiresAtMs = toMs(o?.expiresAt ?? o?.expires_at ?? 0);
-    if (expiresAtMs && Date.now() > expiresAtMs - TOKEN_MARGIN_MS) return null;
-    void retrySource;
-    return token;
-  } catch {
-    return null;
-  }
-}
-
-async function refreshViaEndpoint(
-  refreshToken: string,
-  clientId: string
-): Promise<string | null> {
-  if (!refreshToken) return null;
-  try {
-    const body = new URLSearchParams({
-      grant_type: 'refresh_token',
-      refresh_token: refreshToken,
-      client_id: clientId || '',
-    });
-    const res = await fetch(REFRESH_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { access_token?: string };
-    return data?.access_token ? String(data.access_token) : null;
-  } catch {
-    return null;
-  }
-}
-
-async function getAccessToken(oauth: {
-  source: string;
-  accessToken: string;
-  refreshToken: string;
-  clientId: string;
-  expiresAtMs: number;
-}): Promise<string> {
-  if (oauth.expiresAtMs && Date.now() > oauth.expiresAtMs - TOKEN_MARGIN_MS) {
-    const fromFile = await refreshViaFile(oauth.source);
-    if (fromFile) return fromFile;
-    const fromEndpoint = await refreshViaEndpoint(oauth.refreshToken, oauth.clientId);
-    if (fromEndpoint) return fromEndpoint;
-    throw new Error('Claude OAuth access token expired. Re-login in Claude Code or Claude Desktop, then retry.');
-  }
-  return oauth.accessToken;
-}
-
-// ── usage fetch ──────────────────────────────────────────────────────────
-
-async function fetchUsageJson(
-  url: string,
-  token: string
-): Promise<unknown> {
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${token}`,
-    'User-Agent': UA,
-    Accept: 'application/json',
-    'anthropic-beta': BETA,
-    'x-app': 'cli',
-  };
-
-  let res = await fetch(url, { method: 'GET', headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-  if (res.status === 405) {
-    res = await fetch(url, {
-      method: 'POST',
-      headers: { ...headers, 'Content-Type': 'application/json' },
-      body: '{}',
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
-  }
-
-  const text = await res.text();
-
-  if (res.status === 401 || res.status === 403) {
-    throw new Error(
-      'Anthropic rejected the local OAuth token. Re-login in Claude Code or Claude Desktop, then retry.'
-    );
-  }
-  if (!res.ok) {
-    throw new Error(`Claude usage endpoint returned HTTP ${res.status}.`);
-  }
-
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    throw new Error('Claude usage endpoint returned a non-JSON response.');
-  }
 }
 
 // ── normalisation ────────────────────────────────────────────────────────
@@ -464,155 +254,124 @@ export function normalizeUsage(raw: unknown): ClaudeLimitWindow[] {
   return out;
 }
 
-// ── cached fallback (written by the Claude Code CLI itself) ─────────────
-
-function readCachedUsage(): { fetchedAtMs: number; raw: unknown } | null {
-  try {
-    const data = JSON.parse(
-      fs.readFileSync(join(homedir(), '.claude.json'), 'utf8')
-    ) as Record<string, unknown>;
-    const cached = data.cachedUsageUtilization ?? data.usageUtilization;
-    if (!isObj(cached)) return null;
-    const root = isObj(cached.data) ? cached.data : cached;
-    const inner = isObj(root.utilization) ? root.utilization : root;
-    if (!inner.five_hour && !inner.seven_day) return null;
-    const fetchedAtMs = toMs(root.fetchedAtMs) || toMs(root.fetched_at) || 0;
-    return { fetchedAtMs, raw: inner };
-  } catch {
-    return null;
-  }
-}
-
 // ── public API ───────────────────────────────────────────────────────────
 
-let cache: { at: number; snapshot: ClaudeUsageSnapshot } | null = null;
-const CACHE_TTL_MS = 15_000;
+/** A reading from an idle chat process is reused this long. */
+const LIVE_TTL_MS = 15_000;
+/** A reading that needed its own process is reused longer; just under the 2-minute background poll. */
+const PROBE_TTL_MS = 100_000;
+const ERROR_TTL_MS = 60_000;
+/** After this long without a new reading the old one is dropped instead of shown as "last known". */
+export const CLAUDE_USAGE_STALE_MAX_MS = 15 * 60_000;
 
-/** Read the existing usage cache without issuing any new API or model request. */
-export function peekClaudeUsage(): ClaudeUsageSnapshot | null { return cache?.snapshot ?? null; }
+let last: { at: number; ttl: number; snapshot: ClaudeUsageSnapshot } | null = null;
+let lastFailure: { at: number; error: Error } | null = null;
+let inflight: Promise<ClaudeUsageSnapshot> | null = null;
 
-/**
- * Optional source of usage from a live, idle Claude CLI process (control request `get_usage`).
- * Resolves with its `rate_limits` object (same shape as the OAuth usage endpoint) or null.
- */
+/** Read the existing usage cache without issuing any new request. */
+export function peekClaudeUsage(): ClaudeUsageSnapshot | null {
+  return last?.snapshot ?? null;
+}
+
+/** `get_usage` from an idle Claude chat process: its `rate_limits` object, or null when none can answer. */
 let liveUsageProvider: (() => Promise<unknown>) | null = null;
 export function setLiveClaudeUsageProvider(fn: (() => Promise<unknown>) | null): void {
   liveUsageProvider = fn;
 }
 
-let inflight: Promise<ClaudeUsageSnapshot> | null = null;
-let lastFailure: { at: number; error: Error } | null = null;
-const ERROR_CACHE_TTL_MS = 60_000;
+/**
+ * `get_usage` from a short-lived Claude Code process. Resolves with `rate_limits` (null: this login has
+ * no plan limits, or is signed out) and rejects with a message for the user when the CLI can't answer.
+ */
+let usageProbe: (() => Promise<unknown>) | null = null;
+export function setClaudeUsageProbe(fn: (() => Promise<unknown>) | null): void {
+  usageProbe = fn;
+}
 
-/** Forget cached snapshots, errors and any in-flight request (tests). */
+/** Forget readings, errors and any request on its way (another login, tests). */
 export function resetClaudeUsageCache(): void {
-  cache = null;
+  last = null;
   inflight = null;
   lastFailure = null;
 }
 
-/**
- * One request at a time: callers arriving while a fetch is running share it. A failure is remembered
- * for ~60 s (the last good snapshot is returned meanwhile, if there is one) so a dead network is not
- * hammered by every poll.
- */
-export function getClaudeUsage(): Promise<ClaudeUsageSnapshot> {
-  if (cache && Date.now() - cache.at < CACHE_TTL_MS) return Promise.resolve(cache.snapshot);
-  if (lastFailure && Date.now() - lastFailure.at < ERROR_CACHE_TTL_MS) {
-    return cache ? Promise.resolve(cache.snapshot) : Promise.reject(lastFailure.error);
-  }
-  return inflight ?? startFetch();
+/** The last reading marked as old, without windows that reset since; null when it is too old to show. */
+export function staleClaudeUsage(snapshot: ClaudeUsageSnapshot, now: number): ClaudeUsageSnapshot | null {
+  if (now - Date.parse(snapshot.fetchedAt) > CLAUDE_USAGE_STALE_MAX_MS) return null;
+  const limits = snapshot.limits.filter((w) => !w.resetsAt || Date.parse(w.resetsAt) > now);
+  return limits.length > 0 ? { ...snapshot, source: 'cached', limits } : null;
 }
 
-/** Asks again even if the last reading or failure is recent (the user pressed Refresh). */
+function lastKnownOr(error: Error): Promise<ClaudeUsageSnapshot> {
+  const stale = last && staleClaudeUsage(last.snapshot, Date.now());
+  return stale ? Promise.resolve(stale) : Promise.reject(error);
+}
+
+/**
+ * One request at a time: callers arriving while one is running share it. A failure is remembered for
+ * ~60 s, so polls don't start a process each. Rejects only when there is no reading fit to show.
+ */
+export function getClaudeUsage(): Promise<ClaudeUsageSnapshot> {
+  const now = Date.now();
+  if (lastFailure && now - lastFailure.at < ERROR_TTL_MS) return lastKnownOr(lastFailure.error);
+  if (!lastFailure && last && now - last.at < last.ttl) return Promise.resolve(last.snapshot);
+  return (inflight ?? startRead()).catch(lastKnownOr);
+}
+
+/**
+ * Asks again even if the last reading or failure is recent (the user pressed Refresh). Rejects when the
+ * CLI can't answer, so an old reading never passes for a new one.
+ */
 export async function refreshClaudeUsage(): Promise<ClaudeUsageSnapshot> {
   // A request already on its way may have been answered before the change the user wants to see.
   if (inflight) await inflight.catch(() => {});
-  return inflight ?? startFetch();
+  return inflight ?? startRead();
 }
 
-function startFetch(): Promise<ClaudeUsageSnapshot> {
-  const run = fetchClaudeUsage().then(
-    (snap) => {
-      lastFailure = null;
-      return snap;
+function startRead(): Promise<ClaudeUsageSnapshot> {
+  const run: Promise<ClaudeUsageSnapshot> = readClaudeUsage().then(
+    ({ limits, ttl }) => {
+      const at = Date.now();
+      const snapshot: ClaudeUsageSnapshot = { ok: true, source: 'live', fetchedAt: new Date(at).toISOString(), limits };
+      if (inflight === run) {
+        last = { at, ttl, snapshot };
+        lastFailure = null;
+        inflight = null;
+      }
+      return snapshot;
     },
     (err) => {
-      lastFailure = { at: Date.now(), error: err instanceof Error ? err : new Error(String(err)) };
-      throw err;
+      const error = err instanceof Error ? err : new Error(String(err));
+      if (inflight === run) {
+        // The CLI did answer, and this login has no limits: the old reading is someone else's or over.
+        if (error instanceof NoClaudePlanLimitsError) last = null;
+        lastFailure = { at: Date.now(), error };
+        inflight = null;
+      }
+      throw error;
     }
   );
   inflight = run;
-  const clear = (): void => {
-    if (inflight === run) inflight = null;
-  };
-  run.then(clear, clear);
   return run;
 }
 
-async function fetchClaudeUsage(): Promise<ClaudeUsageSnapshot> {
+export class NoClaudePlanLimitsError extends Error {}
 
+async function readClaudeUsage(): Promise<{ limits: ClaudeLimitWindow[]; ttl: number }> {
   if (liveUsageProvider) {
     try {
-      const raw = await liveUsageProvider();
-      const limits = raw ? normalizeUsage(raw) : [];
-      if (limits.some((l) => l.id === 'five_hour' || l.id === 'seven_day')) {
-        const snapshot: ClaudeUsageSnapshot = {
-          ok: true,
-          source: 'live',
-          fetchedAt: new Date().toISOString(),
-          limits,
-        };
-        cache = { at: Date.now(), snapshot };
-        return snapshot;
-      }
+      const limits = normalizeUsage(await liveUsageProvider());
+      if (limits.some((l) => l.id === 'five_hour' || l.id === 'seven_day')) return { limits, ttl: LIVE_TTL_MS };
     } catch {
-      // fall through to the OAuth endpoint
+      // no chat process could answer: ask one of our own
     }
   }
-
-  const oauth = await readClaudeOAuth();
-  const token = await getAccessToken(oauth);
-
-  let lastError: unknown = new Error('No Claude usage endpoint configured.');
-  for (const url of Array.from(new Set(USAGE_URLS))) {
-    try {
-      const raw = await fetchUsageJson(url, token);
-      const limits = normalizeUsage(raw);
-      if (limits.length > 0) {
-        const snapshot: ClaudeUsageSnapshot = {
-          ok: true,
-          source: 'live',
-          fetchedAt: new Date().toISOString(),
-          limits,
-        };
-        cache = { at: Date.now(), snapshot };
-        return snapshot;
-      }
-      lastError = new Error('Claude usage response did not contain recognized window fields.');
-    } catch (err) {
-      lastError = err;
-    }
+  if (!usageProbe) throw new Error('Claude limits are unavailable: no Claude Code process can report them.');
+  const limits = normalizeUsage(await usageProbe());
+  if (limits.length === 0) {
+    throw new NoClaudePlanLimitsError(
+      'Claude Code reported no plan limits. Check that it is signed in with a Claude subscription.'
+    );
   }
-
-  // Live fetch failed — fall back to the snapshot the Claude Code CLI caches
-  // locally (same endpoint shape), so the tab stays useful for a while.
-  const cached = readCachedUsage();
-  if (cached) {
-    const limits = normalizeUsage(cached.raw);
-    if (limits.length > 0) {
-      const snapshot: ClaudeUsageSnapshot = {
-        ok: true,
-        source: 'cached',
-        fetchedAt: cached.fetchedAtMs
-          ? new Date(cached.fetchedAtMs).toISOString()
-          : new Date().toISOString(),
-        limits,
-      };
-      cache = { at: Date.now(), snapshot };
-      return snapshot;
-    }
-  }
-
-  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  return { limits, ttl: PROBE_TTL_MS };
 }

@@ -20,6 +20,8 @@ import {
 } from '../../shared/claudeAccounts';
 import type { ClaudeAccountProfile, StreamEventPayload } from '../../shared/types';
 import { tempDir, waitFor } from '../helpers/tmp';
+import { ClaudePlanService, runClaudeAuthStatus } from '../../electron/claudePlan';
+import * as usage from '../../src/services/claudeUsage';
 
 const profile = (id: string, extra: Partial<ClaudeAccountProfile> = {}): ClaudeAccountProfile => ({
   id,
@@ -145,7 +147,14 @@ process.stdin.on('data', (d) => {
     const ev = JSON.parse(line);
     if (ev.type === 'control_request' && ev.request.subtype === 'get_usage') {
       const n = who ? who.length : 0;
-      say({ type: 'control_response', response: { subtype: 'success', request_id: ev.request_id, response: { rate_limits: who ? { five_hour: { utilization: n }, seven_day: { utilization: n } } : null } } });
+      const modeFile = path.join(here, 'mode');
+      const mode = fs.existsSync(modeFile) ? fs.readFileSync(modeFile, 'utf8') : '';
+      const reply = (response) => say({ type: 'control_response', response: { request_id: ev.request_id, ...response } });
+      if (mode) console.error('stderr with token sk-ant-oat01-not-real');
+      if (mode === 'outdated') { reply({ subtype: 'error', error: 'Unsupported control request sk-ant-oat01-not-real' }); continue; }
+      if (mode === 'offline') { reply({ subtype: 'success', response: { rate_limits_available: true, rate_limits: null } }); continue; }
+      if (mode === 'crash') process.exit(3);
+      say({ type: 'control_response', response: { subtype: 'success', request_id: ev.request_id, response: { rate_limits_available: !!who, rate_limits: who ? { five_hour: { utilization: n }, seven_day: { utilization: n } } : null } } });
     }
     if (ev.type !== 'user') continue;
     if (ev.message.content.startsWith('limit')) say({ type: 'result', is_error: true, result: "You've hit your 5-hour limit \u00b7 resets 11:40pm (Europe/London)", session_id: 'fake-session' });
@@ -345,6 +354,75 @@ describe('limits per account', () => {
     assert.equal(await a.runner.requestLiveClaudeUsage(200), null, "this PC's login has no live chat, and Work's is not asked for it");
     fs.rmSync(path.join(home.configDir, 'who'));
     await assert.rejects(a.service.getUsage(home.id, true), /no plan limits/);
+    await assert.rejects(a.service.getUsage(home.id), /no plan limits/, 'signed out: the earlier reading is gone');
+  });
+
+  test("this PC's login is read with its own folder, plan and reset check included", async () => {
+    const a = app();
+    await a.add('Work', 'w@x.invalid');
+    usage.resetClaudeUsageCache();
+    usage.setLiveClaudeUsageProvider(() => a.runner.requestLiveClaudeUsage(200));
+    usage.setClaudeUsageProbe(() => a.service.probeMainUsage());
+    const opened: string[] = [];
+    const plan = new ClaudePlanService({
+      readAuthStatus: () => runClaudeAuthStatus({ exe: process.execPath, prefixArgs: [path.join(a.dir, 'fake-claude.js')] }),
+      refreshUsage: usage.refreshClaudeUsage,
+      openExternal: async (url) => void opened.push(url),
+    });
+    const main = await plan.get();
+    assert.equal(main.label, 'Claude Max');
+    const res = await plan.openResetPage({ accountKey: main.accountKey, confirmed: true });
+    assert.ok(res.ok && res.before?.limits[0].usedPct === 'main@example.invalid'.length);
+    assert.equal(opened.length, 1);
+    assert.ok(a.calls().every((c) => c.dir === '(main)'), "Work's folder is not used");
+
+    // The CLI stops answering: no plan or limits are made up, and the page still opens
+    fs.writeFileSync(path.join(a.dir, 'mode'), 'outdated');
+    const later = await plan.openResetPage({ accountKey: main.accountKey, confirmed: true });
+    assert.ok(later.ok && later.before === null);
+    assert.equal((await usage.getClaudeUsage()).source, 'cached');
+    usage.setLiveClaudeUsageProvider(null);
+    usage.setClaudeUsageProbe(null);
+    usage.resetClaudeUsageCache();
+  });
+
+  test('an outdated, offline, crashing or missing CLI: the last reading marked old, then an error, and nothing secret logged', async () => {
+    const logged: string[] = [];
+    const real = { log: console.log, warn: console.warn, error: console.error };
+    for (const k of ['log', 'warn', 'error'] as const) console[k] = (...args: unknown[]) => void logged.push(args.map(String).join(' '));
+    try {
+      let clock = Date.now();
+      let missing = false;
+      const a: ReturnType<typeof app> = app({
+        now: () => clock,
+        resolveLaunch: async () => (missing ? null : { exe: process.execPath, prefixArgs: [path.join(a.dir, 'fake-claude.js')] }),
+      });
+      const work = await a.add('Work', 'w@x.invalid');
+      const mode = (m: string) => fs.writeFileSync(path.join(a.dir, 'mode'), m);
+      const errors: string[] = [];
+      const bothFail = async (want: RegExp) => {
+        for (const read of [() => a.service.getUsage(work.id, true), () => a.service.probeMainUsage()]) {
+          await assert.rejects(read(), (err: Error) => (errors.push(err.message), want.test(err.message)));
+        }
+      };
+      const at = new Date(clock).toISOString();
+      assert.equal((await a.service.getUsage(work.id)).source, 'live');
+      mode('outdated');
+      await bothFail(/^This version of Claude Code can't report plan limits\.$/);
+      const stale = await a.service.getUsage(work.id);
+      assert.deepEqual([stale.source, stale.fetchedAt, stale.limits[0].usedPct], ['cached', at, 11]);
+      mode('offline');
+      await bothFail(/couldn't read plan limits right now/);
+      mode('crash');
+      await bothFail(/closed before it reported/);
+      missing = true;
+      await bothFail(/was not found/);
+      clock += 16 * 60_000;
+      await assert.rejects(a.service.getUsage(work.id), /was not found/, 'too old to show');
+      assert.doesNotMatch([...logged, ...errors].join('\n'), /sk-ant|x\.invalid|example\.invalid/);
+    } finally {
+      Object.assign(console, real);
+    }
   });
 });
 

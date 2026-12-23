@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { FolderOpen, Loader2, Plus, RefreshCw } from 'lucide-react';
 import type { AppSettings, ClaudeAccountAction, ClaudeAccountView, ClaudeUsageSnapshot } from '../../shared/types';
 import { formatCountdown } from '../../shared/pricing';
+import { claudeUsageNote, ipcErrorText } from './hooks/useClaudeUsage';
 
 const BTN =
   'shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.07] hover:bg-white/[0.12] text-[12px] text-slate-200 disabled:opacity-50';
@@ -27,13 +28,14 @@ export const ClaudeAccountLimits: React.FC<{ id: string; auto?: boolean }> = ({ 
         setError(null);
       } catch (err) {
         setData(null);
-        setError((err instanceof Error ? err.message : String(err)).replace(/^Error invoking remote method '[^']*': (Error: )?/, ''));
+        setError(ipcErrorText(err));
       } finally {
         setLoading(false);
       }
     },
     [id]
   );
+  const note = claudeUsageNote(data, error);
   useEffect(() => {
     if (auto) void load(false);
   }, [auto, load]);
@@ -61,7 +63,7 @@ export const ClaudeAccountLimits: React.FC<{ id: string; auto?: boolean }> = ({ 
           </div>
         );
       })}
-      {error && <p className="text-[11.5px] text-amber-200/90">{error}</p>}
+      {note && <p className="text-[11.5px] text-amber-200/90">{note}</p>}
       {(!auto || error) && (
         <button type="button" className={BTN} disabled={loading} onClick={() => void load(true)}>
           {loading ? <Loader2 className="w-3 h-3 animate-spin" /> : <RefreshCw className="w-3 h-3" />}

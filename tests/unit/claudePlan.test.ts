@@ -94,6 +94,7 @@ describe('ClaudePlanService', () => {
       report: first as unknown,
       reads: 0,
       opened: [] as string[],
+      changes: 0,
       service: null as unknown as ClaudePlanService,
       usage: async () => usage(3),
     };
@@ -105,6 +106,7 @@ describe('ClaudePlanService', () => {
       },
       refreshUsage: () => h.usage(),
       openExternal: async (url) => void h.opened.push(url),
+      onAccountChanged: () => void h.changes++,
       now: () => h.now,
     });
     return h;
@@ -116,6 +118,21 @@ describe('ClaudePlanService', () => {
     await h.service.get();
     assert.equal(h.reads, 1, 'a failure is not retried straight away');
     await assert.rejects(runClaudeAuthStatus(null));
+  });
+
+  test('another login is noticed, so its predecessor\'s limits can be dropped', async () => {
+    const h = make();
+    await h.service.get(true);
+    await h.service.get(true);
+    h.report = new Error('offline');
+    await h.service.get(true);
+    assert.equal(h.changes, 0, 'the same account, and a failed check, change nothing');
+    h.report = auth({ email: 'someone@else.invalid' });
+    await h.service.get(true);
+    assert.equal(h.changes, 1);
+    h.report = { loggedIn: false };
+    await h.service.get(true);
+    assert.equal(h.changes, 2);
   });
 
   test('a failed check keeps the last plan, marked stale, for a day', async () => {

@@ -53,6 +53,8 @@ export interface ClaudePlanServiceDeps {
   readAuthStatus: () => Promise<unknown>;
   refreshUsage: () => Promise<ClaudeUsageSnapshot>;
   openExternal: (url: string) => Promise<void>;
+  /** Another login than at the last check: its limits are not the ones on screen. */
+  onAccountChanged?: () => void;
   now?: () => number;
 }
 
@@ -90,8 +92,10 @@ export class ClaudePlanService {
     try {
       const snapshot = parseClaudeAuthStatus(await this.deps.readAuthStatus(), this.now(), accountKeyOf);
       if (!snapshot) throw new Error('Unrecognised sign-in report.');
+      const changed = this.last !== null && this.last.accountKey !== snapshot.accountKey;
       this.last = snapshot;
       this.failedAt = 0;
+      if (changed) this.deps.onAccountChanged?.();
       return snapshot;
     } catch {
       this.failedAt = this.now();
