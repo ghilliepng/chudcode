@@ -89,7 +89,7 @@ test('a pending rename is applied once at startup, then a later rename wins', as
 
 test('Discord gets the display name or a generic label, never folder, path, branch or title', () => {
   const { projectDir, store, project, session } = setup();
-  store.updateSettings({ discordRpc: { ...store.getSettings().discordRpc!, enabled: true, clientId: '123' } });
+  store.updateSettings({ discordRpc: { ...store.getSettings().discordRpc!, enabled: true } });
   const live = store.getSession(session.id) as Session;
   live.worktree = { path: path.join(projectDir, 'wt'), branch: BRANCH } as unknown as Session['worktree'];
   const rpc = new DiscordRpcService(store);

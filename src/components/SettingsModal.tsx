@@ -1230,41 +1230,17 @@ export const SettingsModal: React.FC<Props> = ({
                 </div>
               </div>
 
-              {/* Client ID & Asset Key */}
-              <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-3">
-                <div className="grid grid-cols-2 gap-3">
-                  <label className="space-y-1">
-                    <span className="text-[11.5px] text-slate-300 font-medium">
-                      Discord Application Client ID
-                    </span>
-                    <input
-                      value={rpcCfg.clientId}
-                      onChange={(e) => updateRpc({ clientId: e.target.value.replace(/\s+/g, '') })}
-                      placeholder="e.g. 1357924680123456789"
-                      className="w-full bg-white/[0.05] border border-white/10 rounded-md px-2.5 py-1.5 text-[12px] font-mono text-white placeholder:text-slate-600"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[11.5px] text-slate-300 font-medium">
-                      Large Image Asset Key
-                    </span>
-                    <input
-                      value={rpcCfg.largeImageKey}
-                      onChange={(e) => updateRpc({ largeImageKey: e.target.value.trim() })}
-                      placeholder="chudcode"
-                      className="w-full bg-white/[0.05] border border-white/10 rounded-md px-2.5 py-1.5 text-[12px] font-mono text-white placeholder:text-slate-600"
-                    />
-                  </label>
-                </div>
-                <div className="text-[11.5px] text-slate-400 leading-relaxed bg-black/25 rounded-lg p-2.5 border border-white/[0.06]">
-                  <span className="text-slate-200 font-medium">Quick setup (30s):</span> Create a free app named{' '}
-                  <span className="text-white font-medium">Chud Code</span> at{' '}
-                  <span className="font-mono text-brand-300 select-all">discord.com/developers/applications</span>, paste its{' '}
-                  <span className="text-slate-200">Application ID</span> above, and optionally upload{' '}
-                  <span className="font-mono text-slate-200">public/logo.png</span> under{' '}
-                  <span className="text-slate-200">Rich Presence → Art Assets</span> named{' '}
-                  <span className="font-mono text-slate-200">{rpcCfg.largeImageKey || 'chudcode'}</span>.
-                </div>
+              {/* Default Asset Key */}
+              <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08]">
+                <label className="block space-y-1">
+                  <span className="text-[11.5px] text-slate-300 font-medium">Large Image Asset Key</span>
+                  <input
+                    value={rpcCfg.largeImageKey}
+                    onChange={(e) => updateRpc({ largeImageKey: e.target.value.trim() })}
+                    placeholder="chudcode"
+                    className="w-full bg-white/[0.05] border border-white/10 rounded-md px-2.5 py-1.5 text-[12px] font-mono text-white placeholder:text-slate-600"
+                  />
+                </label>
               </div>
 
               {/* Per-State Animated GIFs / Assets */}
@@ -1275,7 +1251,7 @@ export const SettingsModal: React.FC<Props> = ({
                       Animated State Images (GIF URLs or Asset Keys)
                     </div>
                     <div className="text-[11px] text-slate-500 mt-0.5">
-                      Paste any direct <span className="font-mono text-slate-300">https://...gif</span> URL (or Dev Portal asset key) per state — blank falls back to your default logo.
+                      Paste any direct <span className="font-mono text-slate-300">https://...gif</span> URL (or built-in asset key) per state — blank falls back to your default logo.
                     </div>
                   </div>
                   {rpcStatus?.preview.activityState && (

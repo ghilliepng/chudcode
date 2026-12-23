@@ -14,10 +14,10 @@ import {
   isAutoSettlementCandidate,
   isSessionActivelyWorking,
 } from '../shared/threadList';
+import { DISCORD_RPC_STATES, normalizeDiscordRpcSettings } from '../shared/discordRpc';
 import { externalizeMessageImages } from './imageStorage';
 import {
   DEFAULT_BUDGETS,
-  DEFAULT_DISCORD_RPC,
   DEFAULT_DISCORD_RPC_STATE_IMAGES,
   DEFAULT_PRICING,
   DEFAULT_REMOTE_CONTROL,
@@ -543,21 +543,16 @@ export class LocalStore {
         ...(parsed.settings?.customTheme || {}),
       },
       discordRpc: (() => {
-        const rawState = parsed.settings?.discordRpc?.stateImages || {};
-        const cleanedState: Record<string, string> = {};
-        for (const key of ['idle', 'thinking', 'coding', 'running', 'reading', 'subagents'] as const) {
-          const val = (rawState[key] || '').trim();
+        const rpc = normalizeDiscordRpcSettings(parsed.settings?.discordRpc);
+        for (const key of DISCORD_RPC_STATES) {
+          const val = rpc.stateImages[key].trim();
           // Auto-replace empty or blocked catbox.moe links with the working GitHub raw GIF URLs
-          cleanedState[key] =
+          rpc.stateImages[key] =
             !val || val.includes('catbox.moe')
               ? DEFAULT_DISCORD_RPC_STATE_IMAGES[key]
               : val;
         }
-        return {
-          ...DEFAULT_DISCORD_RPC,
-          ...(parsed.settings?.discordRpc || {}),
-          stateImages: cleanedState,
-        };
+        return rpc;
       })(),
       remoteControl: {
         ...DEFAULT_REMOTE_CONTROL,
@@ -1156,15 +1151,14 @@ export class LocalStore {
         ? { ...this.state.settings.customTheme, ...patch.customTheme }
         : this.state.settings.customTheme,
       discordRpc: patch.discordRpc
-        ? {
-            ...DEFAULT_DISCORD_RPC,
-            ...(this.state.settings.discordRpc || {}),
+        ? normalizeDiscordRpcSettings({
+            ...this.state.settings.discordRpc,
             ...patch.discordRpc,
             stateImages: {
-              ...(this.state.settings.discordRpc?.stateImages || {}),
-              ...(patch.discordRpc.stateImages || {}),
+              ...this.state.settings.discordRpc?.stateImages,
+              ...patch.discordRpc.stateImages,
             },
-          }
+          })
         : this.state.settings.discordRpc,
       remoteControl: patch.remoteControl
         ? {

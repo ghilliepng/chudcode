@@ -372,7 +372,6 @@ export const DEFAULT_DISCORD_RPC_STATE_IMAGES = {
 
 export const DEFAULT_DISCORD_RPC = {
   enabled: false,
-  clientId: '',
   largeImageKey: 'chudcode',
   stateImages: DEFAULT_DISCORD_RPC_STATE_IMAGES,
   showProjectName: true,
