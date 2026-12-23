@@ -1,5 +1,6 @@
 import type { VoiceDictationSettings, VoiceModelKey } from './voice';
 import type { CodexSkillInfo, CodexStatus } from './codex';
+import type { ClaudePlanSnapshot, OpenClaudeResetPageRequest, OpenClaudeResetPageResult } from './claudePlan';
 import type { ModelCatalog } from './modelCatalog';
 import type {
   GitActionPreviewRequest,
@@ -286,6 +287,11 @@ export interface Session {
    */
   codexFullAccess?: boolean;
   permissionMode: PermissionMode;
+  /**
+   * The added Claude account this chat runs on (shared/claudeAccounts.ts); unset = this PC's own
+   * Claude login. Set when the chat is created and fixed once it has a message.
+   */
+  claudeAccountId?: string;
   cliSessionId?: string;
   status: 'idle' | 'running' | 'error' | 'rate_limited';
   /** Live human-readable current step/command while this session or subagent is running. */
@@ -690,6 +696,54 @@ export interface RemoteControlStatus {
   error?: string;
 }
 
+/** One added Claude account: a Claude Code config folder with its own login. Holds no credential. */
+export interface ClaudeAccountProfile {
+  id: string;
+  label: string;
+  /** CLAUDE_CONFIG_DIR of every Claude process this account runs. */
+  configDir: string;
+  /** Chud Code created the folder (false: the user picked an existing one). */
+  managed: boolean;
+  createdAt: number;
+  /** Who was signed in when first checked, and a different login seen later that needs confirming. */
+  email?: string;
+  pendingEmail?: string;
+  /** Removed while chats still belonged to it: they stay bound and can't run until it is restored. */
+  removedAt?: number;
+}
+
+/** An account as Settings and the composer show it. `id` is "main" for this PC's own login. */
+export interface ClaudeAccountView {
+  id: string;
+  label: string;
+  main: boolean;
+  isDefault: boolean;
+  configDir: string;
+  state: 'unknown' | 'signed_in' | 'signed_out' | 'error';
+  email?: string;
+  orgName?: string;
+  plan?: string;
+  authMethod?: string;
+  error?: string;
+  /** Chats bound to this account (0 for this PC's login, which needs no binding). */
+  chats: number;
+  removed?: boolean;
+  /** Same login as another entry, so both share one limit. */
+  sameLoginAs?: string;
+  loginChanged?: { from: string; to: string };
+}
+
+export type ClaudeAccountAction =
+  | { type: 'add'; label: string; existingFolder?: boolean }
+  | { type: 'rename'; id: string; label: string }
+  | { type: 'login' | 'logout' | 'remove' | 'restore' | 'set-default' | 'confirm-login'; id: string };
+
+export interface ClaudeAccountResult {
+  ok: boolean;
+  error?: string;
+  accounts: ClaudeAccountView[];
+}
+
 export interface AppSettings {
   themePreset: ThemePresetId;
   /** The user's own palette. Kept as it is while a preset or the wallpaper theme is active. */
@@ -765,6 +819,9 @@ export interface AppSettings {
   openaiKeyFile?: string;
   /** Name of an environment variable holding the API key; wins over the file when set. */
   openaiKeyEnv?: string;
+  /** Added Claude accounts and the one new chats start on (main process owns both; see electron/claudeAccounts.ts). */
+  claudeAccounts?: ClaudeAccountProfile[];
+  defaultClaudeAccountId?: string;
   customCliPaths: Partial<Record<ProviderId, string>>;
   budgets: Record<ProviderId, ProviderBudgetConfig>;
   pricing: Record<string, ModelPriceEntry>;
@@ -947,7 +1004,8 @@ export interface StreamEventPayload {
     | 'interrupted-chats'
     | 'roadmap-changed'
     | 'roadmap-plan-status'
-    | 'dots-state';
+    | 'dots-state'
+    | 'claude-accounts-changed';
   session?: Session;
   project?: Project;
   /** 'interrupted-chats': what the last close cut off and has not been resumed yet. */
@@ -955,6 +1013,11 @@ export interface StreamEventPayload {
   /** 'roadmap-plan-status': the tasks waiting for a PM chat to update the plan. */
   roadmapPlan?: RoadmapPlanStatus[];
   idleCompactStatus?: IdleCompactStatus;
+  /** 'claude-accounts-changed' (app windows only, never a paired phone). */
+  claudeAccounts?: ClaudeAccountProfile[];
+  defaultClaudeAccountId?: string;
+  /** 'provider-rate-limited': the added Claude account that hit its limit (unset = this PC's login). */
+  claudeAccountId?: string;
   autoUpdateStatus?: AutoUpdateStatus;
   dotsState?: DotsState;
   entry?: UsageLedgerEntry;
@@ -1001,6 +1064,8 @@ export interface CreateSessionRequest {
   codexServiceTier?: string;
   permissionMode?: PermissionMode;
   subagentRole?: string;
+  /** Claude account to bind to: an account id, or null for this PC's login. Unset: the parent's, else the default. */
+  claudeAccountId?: string | null;
 }
 
 /** Fields the composer (and session tools) change on a session. */
@@ -1107,7 +1172,12 @@ export interface UsageLimitBar {
   /** Absolute epoch ms when this window resets (enables live countdowns & auto-refresh while idle). */
   resetAt?: number;
   rateLimitMessage?: string;
-  /** Gemini bars: epoch ms of the last manual /usage entry (absent = never checked). */
+  /**
+   * Claude bars with no reading from Claude behind them: pctLeft is only local spend against a fixed
+   * dollar cap that fits no particular plan, so don't show it as quota.
+   */
+  estimated?: boolean;
+  /** Epoch ms of the provider reading behind this bar (absent = never checked). */
   checkedAt?: number;
   /** Where the reading behind checkedAt came from ('agy' = `agy usage`, 'codex' = Codex `account/rateLimits/read`). */
   checkedSource?: 'agy' | 'manual' | 'codex';
@@ -1123,6 +1193,7 @@ export interface ClaudeLimitWindow {
 
 export interface ClaudeUsageSnapshot {
   ok: true;
+  /** 'cached' = Claude Code can't answer now; this is its last reading, from `fetchedAt`. */
   source: 'live' | 'cached';
   fetchedAt: string; // ISO timestamp
   limits: ClaudeLimitWindow[];
@@ -1300,6 +1371,17 @@ export interface CommandDeckAPI {
   importClaudeHistory: () => Promise<{ importedEntries: number; importedSessions: number }>;
   getUsageAnalytics: (req: UsageAnalyticsRequest) => Promise<UsageAnalyticsResponse>;
   getClaudeUsage: () => Promise<ClaudeUsageSnapshot>;
+  listClaudeAccounts: (force?: boolean) => Promise<ClaudeAccountView[]>;
+  claudeAccountAction: (action: ClaudeAccountAction) => Promise<ClaudeAccountResult>;
+  /** Plan limits of one account ("main" = this PC's login). */
+  getClaudeAccountUsage: (id: string, force?: boolean) => Promise<ClaudeUsageSnapshot>;
+  /** Only for a chat without messages. */
+  setSessionClaudeAccount: (sessionId: string, id: string) => Promise<{ ok: boolean; error?: string }>;
+  /** Same as getClaudeUsage, but always asks again. */
+  refreshClaudeUsage: () => Promise<ClaudeUsageSnapshot>;
+  getClaudePlan: (force?: boolean) => Promise<ClaudePlanSnapshot>;
+  /** Opens Claude's own usage page for a limit reset, once the user chose the account and confirmed. */
+  openClaudeResetPage: (req: OpenClaudeResetPageRequest) => Promise<OpenClaudeResetPageResult>;
   openAntigravityUsage: () => Promise<{ ok: boolean; error?: string }>;
   saveGeminiUsage: (
     input: GeminiManualUsageInput

@@ -4,11 +4,11 @@
  * read here (the main process caches them) and refreshed every minute while a burndown is shown.
  */
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import type { ClaudeLimitWindow } from '../../../shared/types';
+import type { ClaudeUsageSnapshot } from '../../../shared/types';
 import { useRoadmapHost } from '../roadmap/roadmapHost';
 import { buildChudLimitPools, dailyTotalsFromSeries, type DailyTotals, type LimitPool } from './usageLimits';
 
-let claudeLimits: ClaudeLimitWindow[] | null = null;
+let claudeSnapshot: ClaudeUsageSnapshot | null = null;
 let claudeFetchedAt = 0;
 let inflight: Promise<void> | null = null;
 const listeners = new Set<() => void>();
@@ -20,14 +20,17 @@ function emit() {
 function fetchClaude(force = false): Promise<void> {
   if (!force && inflight) return inflight;
   if (!force && Date.now() - claudeFetchedAt < 55_000) return Promise.resolve();
-  inflight = window.commandDeck
-    .getClaudeUsage()
-    .then((snap) => {
-      claudeLimits = snap?.limits ?? null;
-      claudeFetchedAt = Date.now();
-      emit();
-    })
-    .catch(() => {})
+  inflight = (force ? window.commandDeck.refreshClaudeUsage() : window.commandDeck.getClaudeUsage())
+    .then(
+      (snap) => {
+        claudeSnapshot = snap ?? null;
+        claudeFetchedAt = Date.now();
+      },
+      () => {
+        claudeSnapshot = null;
+      }
+    )
+    .then(emit)
     .finally(() => {
       inflight = null;
     });
@@ -51,7 +54,7 @@ export interface ChudUsage {
 
 export function useUsage(): ChudUsage {
   const host = useRoadmapHost();
-  const claude = useSyncExternalStore(subscribe, () => claudeLimits);
+  const claude = useSyncExternalStore(subscribe, () => claudeSnapshot);
   const [pending, setPending] = useState(false);
   const [now, setNow] = useState(() => Date.now());
 
@@ -65,7 +68,7 @@ export function useUsage(): ChudUsage {
   }, []);
 
   const summary = host.usageSummary;
-  const pools = useMemo(() => buildChudLimitPools(claude, summary?.limits ?? [], now), [claude, summary, now]);
+  const pools = useMemo(() => buildChudLimitPools(claude?.limits ?? null, summary?.limits ?? [], now, claude?.source === 'cached'), [claude, summary, now]);
   const daily = useMemo(() => dailyTotalsFromSeries(summary?.series ?? []), [summary]);
 
   const refresh = async () => {

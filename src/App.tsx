@@ -792,17 +792,26 @@ export default function App() {
             [ev.provider!]: { ...prev.budgets[ev.provider!], rateLimitMessage: undefined, rateLimitUntil: undefined },
           },
         }));
-      } else if (ev.type === 'provider-rate-limited' && ev.provider) {
+      } else if (ev.type === 'claude-accounts-changed') {
         setSettings((prev) => ({
           ...prev,
-          budgets: {
-            ...prev.budgets,
-            [ev.provider!]: {
-              ...prev.budgets[ev.provider!],
-              rateLimitMessage: ev.rateLimitMessage,
-            },
-          },
+          claudeAccounts: ev.claudeAccounts,
+          defaultClaudeAccountId: ev.defaultClaudeAccountId,
         }));
+      } else if (ev.type === 'provider-rate-limited' && ev.provider) {
+        // The provider-wide warning is about this PC's Claude login, not an added account.
+        if (!ev.claudeAccountId) {
+          setSettings((prev) => ({
+            ...prev,
+            budgets: {
+              ...prev.budgets,
+              [ev.provider!]: {
+                ...prev.budgets[ev.provider!],
+                rateLimitMessage: ev.rateLimitMessage,
+              },
+            },
+          }));
+        }
 
         // Optional hands-free rate-limit auto-handoff to best available fallback provider
         if (
@@ -1573,6 +1582,7 @@ export default function App() {
       effort: EffortLevel;
       ultracode?: boolean;
       permissionMode: PermissionMode;
+      claudeAccountId?: string;
       attachments?: ChatFileAttachment[];
     }
   ) => {
@@ -1584,6 +1594,7 @@ export default function App() {
       effort: draft.effort,
       ultracode: draft.ultracode,
       permissionMode: draft.permissionMode,
+      claudeAccountId: draft.claudeAccountId,
     });
     void handleUpdateSettings({
       lastUsedProvider: draft.provider,

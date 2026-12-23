@@ -33,7 +33,7 @@ export interface LimitPoolWindow {
   readonly usedPercent: number;
   readonly paceRemainingPercent: number | null;
   readonly resets: ReadonlyArray<{ readonly at: number }>;
-  /** Estimated (Gemini local tracker) rather than read from the provider. */
+  /** Estimated (Gemini local tracker), or an older reading, rather than read from the provider just now. */
   readonly estimated?: boolean;
 }
 
@@ -134,17 +134,20 @@ function antigravityWindow(bar: UsageLimitBar, now: number): ServerProviderUsage
 export function buildChudLimitPools(
   claude: readonly ClaudeLimitWindow[] | null,
   bars: readonly UsageLimitBar[],
-  now: number
+  now: number,
+  /** The Claude windows are an older reading: marked like an estimate. */
+  claudeStale = false
 ): LimitPool[] {
   const pools: LimitPool[] = [];
   const sort = (ws: LimitPoolWindow[]) => ws.sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind]);
   const codex = bars.filter((b) => b.provider === 'codex');
   if (codex.length) pools.push({ driver: 'codex', accounts: [{}], windows: sort(codex.map((b) => poolWindow(barWindow(b, now), now))) });
   if (claude && claude.length) {
-    pools.push({ driver: 'claudeAgent', accounts: [{}], windows: sort(claude.map((w) => poolWindow(claudeWindow(w), now))) });
+    pools.push({ driver: 'claudeAgent', accounts: [{}], windows: sort(claude.map((w) => poolWindow(claudeWindow(w), now, claudeStale))) });
   } else {
-    // Plan windows unreadable (signed out, offline): Chud's own Claude bars, marked as estimates.
-    const claudeBars = bars.filter((b) => b.provider === 'claude');
+    // Plan windows unreadable (signed out, offline): the last bars Chud has, marked as estimates.
+    // Bars worked out from local spend alone are left out: their caps fit no particular plan.
+    const claudeBars = bars.filter((b) => b.provider === 'claude' && !b.estimated);
     if (claudeBars.length) {
       pools.push({
         driver: 'claudeAgent',

@@ -11,6 +11,7 @@ import type {
   StreamEventPayload,
 } from '../shared/types';
 import { applyClaudeAppLabel, claudeAppLabelEnabled } from '../shared/claudeAppLabel';
+import { claudeAccountEnv, claudeAccountProblem, findClaudeAccount } from '../shared/claudeAccounts';
 import { discoverLocalConnectors } from './claudeImporter';
 import { resolveCliLaunch, type CliLaunch } from './cliRunner';
 import type { LocalStore } from './store';
@@ -458,7 +459,7 @@ export function parseClaudeContextMarkdown(
   };
 }
 
-function findClaudeExecutable(customPath?: string): CliLaunch | null {
+export function findClaudeExecutable(customPath?: string): CliLaunch | null {
   const home = os.homedir();
   const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
   const candidates = [
@@ -541,7 +542,8 @@ function runClaudeContextCommand(
   args: string[],
   cwd: string,
   autoCompactPct?: number | null,
-  appLabel = true
+  appLabel = true,
+  configDir?: string
 ): Promise<ContextRunResult> {
   return new Promise((resolve) => {
     const chunks: string[] = [];
@@ -549,7 +551,7 @@ function runClaudeContextCommand(
     let settled = false;
     const startedAt = Date.now();
     // Same label as the sessions, so /context counts the same tools they get.
-    const childEnv = applyClaudeAppLabel({ ...process.env }, appLabel);
+    const childEnv = applyClaudeAppLabel(configDir ? claudeAccountEnv(process.env, configDir) : { ...process.env }, appLabel);
     if (autoCompactPct === 0) {
       childEnv.DISABLE_AUTO_COMPACT = '1';
       delete childEnv.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
@@ -869,7 +871,11 @@ export class ContextInspectorService {
     // Use official local `claude -p /context --output-format json` for Claude sessions (0 tokens, 0 cost)
     const isClaude = !session || session.provider === 'claude';
     if (isClaude) {
-      const exe = findClaudeExecutable(this.store.getSettings().customCliPaths.claude);
+      const settings = this.store.getSettings();
+      // A chat's conversation is in its own account's folder; an unusable account only gets the estimate.
+      const accountId = session ? session.claudeAccountId : settings.defaultClaudeAccountId;
+      const configDir = findClaudeAccount(settings, accountId)?.configDir;
+      const exe = claudeAccountProblem(settings, accountId) ? null : findClaudeExecutable(settings.customCliPaths.claude);
       if (exe) {
         const args = ['-p', '/context', '--output-format', 'json', '--no-session-persistence'];
         // Never pass values that could be read as extra flags (they may come from imports / the phone)
@@ -892,7 +898,7 @@ export class ContextInspectorService {
         const rawMd = await this.runQueue.enqueue(
           () =>
             runContextWithRetry(
-              (a) => runClaudeContextCommand(exe, a, cwd, autoCompactPct, appLabel),
+              (a) => runClaudeContextCommand(exe, a, cwd, autoCompactPct, appLabel, configDir),
               args,
               resumeId
             ),

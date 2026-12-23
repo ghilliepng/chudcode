@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
+import { accountForNewSession } from '../shared/claudeAccounts';
 import { detach } from '../shared/detach';
 import { effortFor, ultracodeFor } from '../shared/effort';
 import { normalizeProjectDisplayName, projectFolderBasename } from '../shared/projectName';
@@ -570,6 +571,9 @@ export class LocalStore {
         claude: {
           ...DEFAULT_BUDGETS.claude,
           ...(parsed.settings?.budgets?.claude || {}),
+          // Older versions saved "Claude Max" at $100 for everyone
+          planName: DEFAULT_BUDGETS.claude.planName,
+          monthlyFeeUsd: DEFAULT_BUDGETS.claude.monthlyFeeUsd,
           // Migrate old v1 $120 default cap to realistic weekly API-equivalent cap
           budgetCapUsd:
             parsed.settings?.budgets?.claude?.budgetCapUsd === 120
@@ -1378,6 +1382,11 @@ export class LocalStore {
   }
 
   createSession(req: CreateSessionRequest & { originToolUseId?: string; id?: string }): Session {
+    const claudeAccountId = accountForNewSession(
+      this.state.settings,
+      req.parentId ? this.getSessionSummary(req.parentId) ?? undefined : undefined,
+      req.claudeAccountId
+    );
     const price = resolveModelPrice(req.model, req.provider, this.state.settings.pricing);
     const now = Date.now();
     const session: Session = {
@@ -1394,6 +1403,7 @@ export class LocalStore {
       ...(ultracodeFor(req.provider, req.model, req.ultracode) ? { ultracode: true } : {}),
       ...(req.provider === 'codex' ? codexDefaults(req, this.state.settings) : {}),
       permissionMode: req.permissionMode || 'auto',
+      ...(claudeAccountId ? { claudeAccountId } : {}),
       status: 'idle',
       messages: [],
       messagesLoaded: true,
@@ -1478,6 +1488,8 @@ export class LocalStore {
     const s = this.getSessionSummary(sessionId);
     if (!s) return null;
     const patch: SessionConfigPatch = { ...patchIn };
+    // A chat's Claude account only changes through ClaudeAccountsService.setSessionAccount.
+    delete (patch as { claudeAccountId?: unknown }).claudeAccountId;
     // GPT effort / tier ids come from Codex's model/list: plain ids only; '' or null clears them.
     for (const key of ['codexEffort', 'codexServiceTier'] as const) {
       if (!(key in patch)) continue;

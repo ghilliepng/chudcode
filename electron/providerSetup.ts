@@ -158,6 +158,15 @@ export async function openProviderSetup(
     }
   }
 
+  return openTerminalPlan(plan, deps);
+}
+
+/** Runs a terminal plan in a new, visible Windows Terminal tab (or console window). */
+export async function openTerminalPlan(
+  plan: ProviderSetupPlan,
+  deps: OpenProviderSetupDeps = {}
+): Promise<{ ok: boolean; error?: string }> {
+  if (plan.kind !== 'terminal') return { ok: false, error: 'Nothing to run in a terminal.' };
   const platform = deps.platform ?? process.platform;
   if (platform !== 'win32') {
     return { ok: false, error: 'One-click terminal setup is currently Windows-only.' };

@@ -56,6 +56,8 @@ interface WorkerPayload {
   budgets: Record<ProviderId, ProviderBudgetConfig>;
   /** Epoch ms marks: report local Antigravity cost recorded since each (Gemini usage calibration). */
   agyMarks?: number[];
+  /** When Claude Code last said the weekly window resets (epoch ms). Its percentages are applied in the main process. */
+  claudeWeeklyResetAt?: number;
   /** Custom project names set in Chud Code, by lower-cased project path (the projectKey). */
   projectNames?: Record<string, string>;
   liveLedger: {
@@ -543,129 +545,6 @@ export function discoverCodexRollouts(
   return out;
 }
 
-function readLocalClaudeCachedLimits(nowMs: number): {
-  fiveHour?: { pctLeft: number; resetInMs: number; resetAt?: number; paceLeftPct: number };
-  sevenDay?: { pctLeft: number; resetInMs: number; resetAt?: number; paceLeftPct: number };
-  subModels: { key: string; label: string; pctLeft: number; resetInMs: number; resetAt?: number; paceLeftPct: number }[];
-  nextWeeklyResetMs?: number;
-} | null {
-  try {
-    const claudeJsonPath = path.join(os.homedir(), '.claude.json');
-    if (!fs.existsSync(claudeJsonPath)) return null;
-    const raw = JSON.parse(fs.readFileSync(claudeJsonPath, 'utf8')) as Record<string, unknown>;
-    const cached = (raw.cachedUsageUtilization ||
-      raw.usageUtilization ||
-      raw.rateLimitStatus ||
-      raw.cachedRateLimits) as Record<string, unknown> | undefined;
-    if (!cached || typeof cached !== 'object') return null;
-
-    // Unwrap nested `.data` or `.utilization` if present (the CLI caches the
-    // live payload under a `utilization` wrapper)
-    const root0 =
-      cached.data && typeof cached.data === 'object'
-        ? (cached.data as Record<string, unknown>)
-        : cached;
-    const root =
-      root0.utilization && typeof root0.utilization === 'object'
-        ? (root0.utilization as Record<string, unknown>)
-        : root0;
-
-    const parseBucket = (b: unknown, windowDurationMs: number, allowMissingReset = false) => {
-      if (!b || typeof b !== 'object') return undefined;
-      const obj = b as Record<string, unknown>;
-      const rawUtil =
-        typeof obj.utilization === 'number'
-          ? obj.utilization
-          : typeof obj.used_percentage === 'number'
-            ? obj.used_percentage
-            : typeof obj.percentUsed === 'number'
-              ? obj.percentUsed
-              : typeof obj.percent === 'number'
-                ? obj.percent
-                : undefined;
-      if (rawUtil === undefined || !Number.isFinite(rawUtil) || rawUtil < 0) return undefined;
-      // Live API values are 0..100 (e.g. 0 = 0%, 1 = 1%); only convert strict 0..1 fractions.
-      const usedPct = rawUtil > 0 && rawUtil < 1 ? rawUtil * 100 : rawUtil;
-      const pctLeft = Math.max(0, Math.min(100, 100 - usedPct));
-      const resetsRaw = obj.resets_at ?? obj.resetsAt ?? obj.resetAt;
-      if (resetsRaw === undefined || resetsRaw === null || resetsRaw === '') {
-        if (!allowMissingReset) return undefined;
-        return { pctLeft, resetInMs: 0, resetAt: undefined, paceLeftPct: 100 };
-      }
-      const resetMs =
-        typeof resetsRaw === 'string'
-          ? Date.parse(resetsRaw)
-          : typeof resetsRaw === 'number'
-            ? resetsRaw > 1e12
-              ? resetsRaw
-              : resetsRaw * 1000
-            : NaN;
-      if (!Number.isFinite(resetMs) || resetMs <= nowMs) return undefined;
-      const resetInMs = Math.max(0, resetMs - nowMs);
-      const paceLeftPct = Math.max(0, Math.min(100, (resetInMs / windowDurationMs) * 100));
-      return { pctLeft, resetInMs, resetAt: resetMs, paceLeftPct };
-    };
-
-    const fiveHoursMs = 5 * 60 * 60 * 1000;
-    const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
-
-    const fiveHour = parseBucket(root.five_hour || root.fiveHour, fiveHoursMs);
-    const sevenDay = parseBucket(root.seven_day || root.sevenDay, sevenDaysMs);
-    const snapshotIsFresh = Boolean(fiveHour || sevenDay);
-    const subModels: { key: string; label: string; pctLeft: number; resetInMs: number; resetAt?: number; paceLeftPct: number }[] = [];
-
-    for (const [k, v] of Object.entries(root)) {
-      if (!k.startsWith('seven_day_') && !k.startsWith('sevenDay')) continue;
-      if (k === 'seven_day' || k === 'sevenDay') continue;
-      const parsed = parseBucket(v, sevenDaysMs, snapshotIsFresh);
-      if (!parsed) continue;
-      const suffix = k
-        .replace(/^seven_day_/i, '')
-        .replace(/^sevenDay/i, '')
-        .replace(/_/g, ' ')
-        .trim();
-      if (!suffix) continue;
-      const nice = suffix.charAt(0).toUpperCase() + suffix.slice(1);
-      subModels.push({ key: k, label: `Weekly · ${nice}`, ...parsed });
-    }
-
-    // Model-scoped weekly windows (e.g. the Fable allowance) are not top-level
-    // buckets — they arrive in the `limits` array with scope.model.display_name.
-    if (Array.isArray(root.limits)) {
-      for (const entry of root.limits) {
-        if (!entry || typeof entry !== 'object') continue;
-        const obj = entry as Record<string, unknown>;
-        const kind = typeof obj.kind === 'string' ? obj.kind : '';
-        if (!kind.startsWith('weekly')) continue;
-        const scope = (obj.scope || {}) as Record<string, unknown>;
-        const scopeModel = (scope.model || {}) as Record<string, unknown>;
-        const displayName = scopeModel.display_name;
-        if (typeof displayName !== 'string' || !displayName) continue;
-        const parsed = parseBucket(obj, sevenDaysMs, snapshotIsFresh);
-        if (!parsed) continue;
-        const nice = displayName.charAt(0).toUpperCase() + displayName.slice(1).toLowerCase();
-        const label = `Weekly · ${nice}`;
-        if (subModels.some((s) => s.label === label)) continue;
-        subModels.push({ key: `seven_day_${nice.toLowerCase()}`, label, ...parsed });
-      }
-    }
-
-    // Even an expired snapshot tells us when the weekly window rolls over
-    let nextWeeklyResetMs: number | undefined;
-    const weeklyRaw = (root.seven_day || root.sevenDay) as { resets_at?: unknown } | undefined;
-    const lastReset = typeof weeklyRaw?.resets_at === 'string' ? Date.parse(weeklyRaw.resets_at) : NaN;
-    if (Number.isFinite(lastReset)) {
-      const weeksPassed = Math.max(0, Math.floor((nowMs - lastReset) / sevenDaysMs) + 1);
-      nextWeeklyResetMs = lastReset + weeksPassed * sevenDaysMs;
-    }
-
-    if (!fiveHour && !sevenDay && subModels.length === 0 && !nextWeeklyResetMs) return null;
-    return { fiveHour, sevenDay, subModels, nextWeeklyResetMs };
-  } catch {
-    return null;
-  }
-}
-
 async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsResponse> {
   const { cachePath, req, pricing, budgets, liveLedger } = payload;
   const now = Date.now();
@@ -1078,11 +957,11 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
     }))
     .sort((a, b) => b.costUsd - a.costUsd);
 
-  // Build Limits bars (prefer local ~/.claude.json cached utilization snapshot if fresh & present; zero OAuth/network!)
+  // Limit bars from local spend. Claude's stay marked as estimates until the main process puts Claude
+  // Code's own reading on them.
   const limits: UsageLimitBar[] = [];
   const nowDate = new Date(now);
   const fiveHoursMs = 5 * 60 * 60 * 1000;
-  const cachedClaude = readLocalClaudeCachedLimits(now);
 
   for (const prov of ['claude', 'antigravity'] as ProviderId[]) {
     if (req.providerFilter !== 'all' && req.providerFilter !== prov) continue;
@@ -1106,33 +985,28 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
       0
     );
     const sessionCap = cfg.sessionCapUsd || Math.max(15, Math.round(cfg.budgetCapUsd * 0.15));
-    const claude5h = prov === 'claude' ? cachedClaude?.fiveHour : undefined;
 
     limits.push({
       id: `${prov}:session`,
       provider: prov,
       label: 'Session',
-      pctLeft: claude5h
-        ? claude5h.pctLeft
-        : Math.max(0, Math.min(100, (1 - sessionUsedUsd / Math.max(1, sessionCap)) * 100)),
-      paceLeftPct: claude5h
-        ? claude5h.paceLeftPct
-        : cycleActive
-          ? Math.max(0, Math.min(100, (sessionResetInMs / fiveHoursMs) * 100))
-          : 100,
+      pctLeft: Math.max(0, Math.min(100, (1 - sessionUsedUsd / Math.max(1, sessionCap)) * 100)),
+      paceLeftPct: cycleActive ? Math.max(0, Math.min(100, (sessionResetInMs / fiveHoursMs) * 100)) : 100,
       usedUsd: sessionUsedUsd,
       capUsd: sessionCap,
       usedTokens: sessionUsedTok,
-      resetInMs: claude5h ? claude5h.resetInMs : sessionResetInMs,
-      resetAt: claude5h ? claude5h.resetAt : cycleActive ? cycleStart + fiveHoursMs : undefined,
+      resetInMs: sessionResetInMs,
+      resetAt: cycleActive ? cycleStart + fiveHoursMs : undefined,
+      ...(prov === 'claude' ? { estimated: true } : {}),
       rateLimitMessage: cfg.rateLimitMessage,
     });
 
     // Main Weekly or Monthly window
     const configured = getWindowStartAndNextReset(cfg, nowDate);
     // Claude's real weekly reset beats the one typed into Settings
+    const claudeReset = payload.claudeWeeklyResetAt;
     const realReset =
-      prov === 'claude' && cfg.windowType === 'weekly' ? cachedClaude?.nextWeeklyResetMs : undefined;
+      prov === 'claude' && cfg.windowType === 'weekly' && claudeReset && claudeReset > now ? claudeReset : undefined;
     const winStart = realReset ? realReset - 7 * 24 * 60 * 60 * 1000 : configured.windowStart;
     const nextReset = realReset ?? configured.nextReset;
     const winDur = Math.max(1, nextReset - winStart);
@@ -1143,85 +1017,47 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
       0
     );
     const winPaceLeft = Math.max(0, Math.min(100, ((nextReset - now) / winDur) * 100));
-    const claude7d = prov === 'claude' ? cachedClaude?.sevenDay : undefined;
 
     limits.push({
       id: `${prov}:main`,
       provider: prov,
       label: cfg.windowType === 'weekly' ? 'Weekly' : 'Monthly',
-      pctLeft: claude7d
-        ? claude7d.pctLeft
-        : cfg.rateLimitMessage
-          ? Math.min(1, Math.max(0, (1 - winUsedUsd / Math.max(1, cfg.budgetCapUsd)) * 100))
-          : Math.max(0, Math.min(100, (1 - winUsedUsd / Math.max(1, cfg.budgetCapUsd)) * 100)),
-      paceLeftPct: claude7d ? claude7d.paceLeftPct : winPaceLeft,
+      pctLeft: cfg.rateLimitMessage
+        ? Math.min(1, Math.max(0, (1 - winUsedUsd / Math.max(1, cfg.budgetCapUsd)) * 100))
+        : Math.max(0, Math.min(100, (1 - winUsedUsd / Math.max(1, cfg.budgetCapUsd)) * 100)),
+      paceLeftPct: winPaceLeft,
       usedUsd: winUsedUsd,
       capUsd: cfg.budgetCapUsd,
       usedTokens: winUsedTok,
-      resetInMs: claude7d ? claude7d.resetInMs : Math.max(0, nextReset - now),
-      resetAt: claude7d ? claude7d.resetAt : nextReset,
+      resetInMs: Math.max(0, nextReset - now),
+      resetAt: nextReset,
+      ...(prov === 'claude' ? { estimated: true } : {}),
       rateLimitMessage: cfg.rateLimitMessage,
     });
 
     if (prov === 'claude') {
-      let hasCachedFable = false;
-      if (cachedClaude && cachedClaude.subModels.length > 0) {
-        for (const sm of cachedClaude.subModels) {
-          // The cached scoped limit only carries a percentage — derive the
-          // local token/cost for this model (e.g. Fable) from the current
-          // window's records so the bar isn't stuck at 0.
-          const modelTerm = sm.key
-            .replace(/^seven_day_/i, '')
-            .replace(/^sevenday/i, '')
-            .replace(/_/g, ' ')
-            .trim()
-            .toLowerCase();
-          if (modelTerm.includes('fable')) hasCachedFable = true;
-          const smRecs = winRecs.filter((r) =>
-            modelTerm ? r.model.toLowerCase().includes(modelTerm) : false
-          );
-          const smUsedUsd = smRecs.reduce((s, r) => s + r.totalCostUsd, 0);
-          const smUsedTok = smRecs.reduce(
-            (s, r) => s + r.inputTokens + r.outputTokens + r.cacheReadTokens + r.cacheWriteTokens,
-            0
-          );
-          limits.push({
-            id: `claude:${sm.key}`,
-            provider: 'claude',
-            label: sm.label,
-            pctLeft: sm.pctLeft,
-            paceLeftPct: sm.paceLeftPct,
-            usedUsd: smUsedUsd,
-            capUsd: cfg.subModelCapUsd || 300,
-            usedTokens: smUsedTok,
-            resetInMs: sm.resetInMs,
-            resetAt: sm.resetAt,
-          });
-        }
-      }
-      if (!hasCachedFable) {
-        const fableRecs = winRecs.filter((r) => r.model.toLowerCase().includes('fable'));
-        // Only synthesize a local Fable estimate when there is actual local Fable usage;
-        // do not assume Fable shares the general weekly reset timestamp.
-        if (fableRecs.length > 0) {
-          const fableUsedUsd = fableRecs.reduce((s, r) => s + r.totalCostUsd, 0);
-          const fableUsedTok = fableRecs.reduce(
-            (s, r) => s + r.inputTokens + r.outputTokens + r.cacheReadTokens + r.cacheWriteTokens,
-            0
-          );
-          const fableCap = cfg.subModelCapUsd || 300;
-          limits.push({
-            id: 'claude:fable',
-            provider: 'claude',
-            label: 'Weekly · Fable',
-            pctLeft: Math.max(0, Math.min(100, (1 - fableUsedUsd / Math.max(1, fableCap)) * 100)),
-            paceLeftPct: 100,
-            usedUsd: fableUsedUsd,
-            capUsd: fableCap,
-            usedTokens: fableUsedTok,
-            resetInMs: 0,
-          });
-        }
+      const fableRecs = winRecs.filter((r) => r.model.toLowerCase().includes('fable'));
+      // Only synthesize a local Fable estimate when there is actual local Fable usage;
+      // do not assume Fable shares the general weekly reset timestamp.
+      if (fableRecs.length > 0) {
+        const fableUsedUsd = fableRecs.reduce((s, r) => s + r.totalCostUsd, 0);
+        const fableUsedTok = fableRecs.reduce(
+          (s, r) => s + r.inputTokens + r.outputTokens + r.cacheReadTokens + r.cacheWriteTokens,
+          0
+        );
+        const fableCap = cfg.subModelCapUsd || 300;
+        limits.push({
+          id: 'claude:fable',
+          provider: 'claude',
+          label: 'Weekly · Fable',
+          pctLeft: Math.max(0, Math.min(100, (1 - fableUsedUsd / Math.max(1, fableCap)) * 100)),
+          paceLeftPct: 100,
+          usedUsd: fableUsedUsd,
+          capUsd: fableCap,
+          usedTokens: fableUsedTok,
+          resetInMs: 0,
+          estimated: true,
+        });
       }
     }
   }

@@ -11,6 +11,20 @@ export interface ClaudeUsageState {
 
 const REFRESH_INTERVAL_MS = 30_000;
 
+/** Electron puts the channel name in front of a main-process error; people don't need it. */
+export function ipcErrorText(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).replace(/^Error invoking remote method '[^']*': (Error: )?/, '');
+}
+
+/** Says when the numbers shown are not current; null while they are. */
+export function claudeUsageNote(data: ClaudeUsageSnapshot | null, error: string | null): string | null {
+  if (data?.source === 'cached') {
+    const at = new Date(data.fetchedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return `Last reading from ${at}. Claude Code isn't reporting limits right now.`;
+  }
+  return !data && error ? `Limits unavailable: ${error}` : null;
+}
+
 export function useClaudeUsage(enabled: boolean): ClaudeUsageState {
   const [data, setData] = useState<ClaudeUsageSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -27,8 +41,9 @@ export function useClaudeUsage(enabled: boolean): ClaudeUsageState {
       setError(null);
       setLastUpdated(Date.now());
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setError(msg);
+      // The main process already offers its last reading while that is recent enough
+      setData(null);
+      setError(ipcErrorText(err));
     } finally {
       inFlight.current = false;
       setLoading(false);

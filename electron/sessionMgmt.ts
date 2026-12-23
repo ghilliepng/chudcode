@@ -20,6 +20,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { repoFilterGuardArgs } from './gitService';
 import { promisify } from 'node:util';
+import { claudeAccountLabel } from '../shared/claudeAccounts';
 import { claudeSupportsMax } from '../shared/effort';
 import { DEFAULT_PRICING } from '../shared/pricing';
 import { codexFullAccessActive, codexTurnEffort, isCodexEffortId, isCodexModel, type CodexModelInfo } from '../shared/codex';
@@ -65,7 +66,8 @@ type RunnerLike = Pick<
 
 export interface SessionMgmtDeps {
   /** Claude plan windows (the usage card's data). Throws when they can't be read. */
-  getClaudeLimits?: () => Promise<ClaudeLimitWindow[]>;
+  /** Plan limits of the Claude account the asking session runs on. */
+  getClaudeLimits?: (session: Session) => Promise<ClaudeLimitWindow[]>;
   /** Chud Code's local Gemini tracking (estimates). Never runs the agy CLI. */
   getLocalGeminiBars?: () => Promise<UsageLimitBar[]>;
   /** GPT model ids the Codex CLI offers (its cached `model/list`). */
@@ -1973,10 +1975,11 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
       out.plan = { status: 'unavailable', note: 'Chud Code could not read plan limits here.' };
     } else {
       try {
-        const windows = await this.deps.getClaudeLimits();
+        const windows = await this.deps.getClaudeLimits(caller);
         const now = Date.now();
         out.plan = {
           status: 'ok',
+          ...(caller.claudeAccountId ? { account: claudeAccountLabel(this.store.getSettings(), caller.claudeAccountId) } : {}),
           windows: windows.map((w) => {
             const resetMs = w.resetsAt ? Date.parse(w.resetsAt) : NaN;
             const label =

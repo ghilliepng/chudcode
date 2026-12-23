@@ -36,6 +36,7 @@ import {
 } from '../../shared/pricing';
 import type { WallpaperThemeStatus } from '../utils/useWallpaperTheme';
 import { VoiceDictationCard } from './VoiceDictationCard';
+import { ClaudeAccountsCard } from './ClaudeAccountsCard';
 
 interface Props {
   initialTab: 'themes' | 'clis' | 'discord' | 'remote';
@@ -638,6 +639,8 @@ export const SettingsModal: React.FC<Props> = ({
                   <span>Import Chats</span>
                 </button>
               </div>
+
+              <ClaudeAccountsCard settings={settings} />
 
               {/* Name Claude Code reports for this app (CLAUDE_CODE_ENTRYPOINT, see shared/claudeAppLabel.ts) */}
               <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] flex items-center justify-between gap-4">

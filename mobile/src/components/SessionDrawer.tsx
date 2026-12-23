@@ -259,7 +259,7 @@ export const SessionDrawer: React.FC<Props> = ({
   };
 
   const mainLimits = (usageSummary?.limits || []).filter(
-    (l) => l.id === 'claude:main' || l.id === 'antigravity:main' || l.id === 'antigravity:session'
+    (l) => (l.id === 'claude:main' && !l.estimated) || l.id === 'antigravity:main' || l.id === 'antigravity:session'
   );
 
   return (

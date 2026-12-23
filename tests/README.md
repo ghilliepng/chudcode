@@ -31,6 +31,7 @@ launching `claude`, `agy`, terminals and similar) and replaces `electron` with `
 | `sessionMgmt` | session tools: ids, names, refusals, limits, approval cards, export |
 | `store` | throttled atomic saves, retries, load clean-up |
 | `claudeUsage` | usage payload parsing, live source first, fallbacks |
+| `claudePlan` | plan read from `claude auth status`, limit-reset hand-over and confirmation, no made-up plan or quota |
 | `usageAnalytics` | official Gemini usage stays off, manual readings, opening agy |
 | `geminiCalibration` | calibration maths, labels, validation |
 | `crashLogger` | crash log writing and rotation |

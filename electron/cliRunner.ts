@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import { estimateCostUsd } from '../shared/pricing';
 import { applyClaudeAppLabel, claudeAppLabelEnabled } from '../shared/claudeAppLabel';
 import { applyLeanChildEnv, leanChildApplies } from '../shared/leanChild';
+import { claudeAccountEnv, claudeAccountProblem, findClaudeAccount } from '../shared/claudeAccounts';
 import { LimitLog } from './limitLog';
 import { geminiMcpServersFor, type AcpStdioServer } from './claudeMcpServers';
 import {
@@ -723,6 +724,8 @@ function ultracodeRequest(on: boolean): Record<string, unknown> {
 
 interface LiveClaudeHandle {
   child: ChildProcessWithoutNullStreams;
+  /** The added Claude account it was started on (unset = this PC's login). */
+  accountId?: string;
   /** Model / permission mode / effort the live process currently runs with (switched via control requests). */
   appliedModel: string;
   appliedPermissionMode: string;
@@ -1244,12 +1247,14 @@ export class CliRunner {
 
   /**
    * Asks an idle live Claude process for its account usage (control request `get_usage`) and returns
-   * the `rate_limits` object (same shape as Anthropic's OAuth usage endpoint), or null when no idle
+   * the `rate_limits` object (see normalizeUsage), or null when no idle
    * process exists, the CLI doesn't answer in ~5 s, or the reply lacks the 5-hour / weekly windows.
-   * Never touches a process that is mid-turn or running background tasks.
+   * Never touches a process that is mid-turn or running background tasks, and only asks processes of
+   * the given account (unset = this PC's login), so one account's limits never show as another's.
    */
-  async requestLiveClaudeUsage(timeoutMs = 5000): Promise<unknown | null> {
+  async requestLiveClaudeUsage(timeoutMs = 5000, accountId?: string): Promise<unknown | null> {
     for (const live of this.liveClaude.values()) {
+      if (live.accountId !== accountId) continue;
       if (live.child.exitCode !== null || live.isTurnActive() || live.hasBackgroundTasks()) continue;
       const requestId = `chud-usage-${crypto.randomUUID()}`;
       const response = await new Promise<unknown>((resolve) => {
@@ -1787,10 +1792,22 @@ export class CliRunner {
     return { error: 'Project not found.' };
   }
 
+  /**
+   * The config folder of the session's added Claude account, or undefined for this PC's login. Throws
+   * when the account can't be used: a chat never runs on another login than its own.
+   */
+  private claudeAccountDir(session: Session): string | undefined {
+    const settings = this.store.getSettings();
+    const problem = claudeAccountProblem(settings, session.claudeAccountId);
+    if (problem) throw new Error(problem);
+    return findClaudeAccount(settings, session.claudeAccountId)?.configDir;
+  }
+
   /** A session CLI's environment (browser bridge, and for Claude the session id and auto-compact setting). */
   private async buildChildEnv(session: Session): Promise<NodeJS.ProcessEnv> {
     await this.ensureBrowserBridge();
-    const childEnv: NodeJS.ProcessEnv = { ...process.env };
+    const configDir = session.provider === 'claude' ? this.claudeAccountDir(session) : undefined;
+    const childEnv: NodeJS.ProcessEnv = configDir ? claudeAccountEnv(process.env, configDir) : { ...process.env };
     if (this.browserBridge && this.browserBridge.getBaseUrl()) {
       childEnv.CHUD_BROWSER_URL = this.browserBridge.getBaseUrl();
       childEnv.CHUD_BROWSER_TOKEN = this.browserBridge.getToken();
@@ -2127,17 +2144,19 @@ export class CliRunner {
     this.store.scheduleSave();
     this.emit({ type: 'session-updated', session });
     this.limitLog.idleCompact(session.id, { action, cli: fork.cliSessionId, base: fork.baseCliSessionId });
-    void this.discardForkTranscript(fork.cliSessionId);
+    void this.discardForkTranscript(session, fork.cliSessionId);
   }
 
   /**
    * Deletes an unused fork's transcript, so it doesn't turn up in `claude --resume` or a Claude import.
    * Only a file named after the fork's own (new) session id is touched: the original is never deleted.
    */
-  private async discardForkTranscript(forkId: string): Promise<void> {
+  private async discardForkTranscript(session: Session, forkId: string): Promise<void> {
     const id = safeSessionId(forkId);
     if (!id) return;
-    const root = this.claudeProjectsRoot();
+    const account = findClaudeAccount(this.store.getSettings(), session.claudeAccountId);
+    if (session.claudeAccountId && !account) return;
+    const root = account ? path.join(account.configDir, 'projects') : this.claudeProjectsRoot();
     try {
       for (const dir of await fs.promises.readdir(root, { withFileTypes: true })) {
         if (!dir.isDirectory()) continue;
@@ -2211,6 +2230,11 @@ export class CliRunner {
       outcome.failure = cwd.error;
       return finish();
     }
+    const accountProblem = claudeAccountProblem(this.store.getSettings(), session.claudeAccountId);
+    if (accountProblem) {
+      outcome.failure = accountProblem;
+      return finish();
+    }
     const binary = await resolveBinaryCached('claude', this.store.getSettings().customCliPaths.claude);
     if (!binary || binary.error || !binary.launch) {
       outcome.failure = binary?.error || 'Claude Code CLI not found.';
@@ -2280,7 +2304,8 @@ export class CliRunner {
         return;
       }
       if (ev.type === 'rate_limit_event') {
-        this.limitLog.rateLimitEvent(session.id, outcome.forkId || undefined, ev.rate_limit_info);
+        // The log tracks this PC's login only.
+        if (!session.claudeAccountId) this.limitLog.rateLimitEvent(session.id, outcome.forkId || undefined, ev.rate_limit_info);
         if ((ev.rate_limit_info as { status?: unknown } | undefined)?.status === 'rejected') outcome.limited = true;
         return;
       }
@@ -2476,7 +2501,7 @@ export class CliRunner {
         kept = true;
       }
     }
-    if (!kept && outcome.forkId) void this.discardForkTranscript(outcome.forkId);
+    if (!kept && outcome.forkId) void this.discardForkTranscript(session, outcome.forkId);
 
     const patch: Partial<IdleCompactStatus> = { last: record };
     if (missed) {
@@ -2536,6 +2561,10 @@ export class CliRunner {
     const session = this.store.getSession(req.sessionId);
     if (!session) return { ok: false, error: 'Session not found.' };
     const nextProvider = req.provider || session.provider;
+    if (nextProvider === 'claude') {
+      const accountProblem = claudeAccountProblem(this.store.getSettings(), session.claudeAccountId);
+      if (accountProblem) return { ok: false, error: accountProblem };
+    }
     const warmAcp = this.persistentAcp.get(session.id);
     if (warmAcp && nextProvider !== 'antigravity') {
       this.persistentAcp.delete(session.id);
@@ -2975,6 +3004,7 @@ ${effectivePrompt}`
       };
       this.liveClaude.set(session.id, {
         child,
+        accountId: session.claudeAccountId,
         appliedModel: safeCliValue(session.model) || '',
         appliedPermissionMode: claudePermissionModeArg(session.permissionMode),
         appliedEffort: session.effort,
@@ -3372,7 +3402,7 @@ ${effectivePrompt}`
           }
         }
         if (ev.type === 'rate_limit_event') {
-          this.limitLog.rateLimitEvent(session.id, session.cliSessionId, ev.rate_limit_info);
+          if (!session.claudeAccountId) this.limitLog.rateLimitEvent(session.id, session.cliSessionId, ev.rate_limit_info);
           limitRejected = (ev.rate_limit_info as { status?: unknown } | undefined)?.status === 'rejected';
         }
         if (ev.type === 'system' && ev.subtype === 'status' && ev.compact_result === 'failed') {
@@ -6323,8 +6353,10 @@ ${effectivePrompt}`
   ): void {
     session.status = 'rate_limited';
     const settings = this.store.getSettings();
+    const claudeAccountId = session.provider === 'claude' ? session.claudeAccountId : undefined;
     const budget = settings.budgets[session.provider];
-    if (budget) {
+    // The provider-wide warning is about this PC's login; an added account's limit is not.
+    if (budget && !claudeAccountId) {
       budget.rateLimitMessage = message;
       // When the warning stops applying (null = unknown; cleared by the next successful turn).
       budget.rateLimitUntil = parseResetTime(message, Date.now()) ?? undefined;
@@ -6334,6 +6366,7 @@ ${effectivePrompt}`
       type: 'provider-rate-limited',
       provider: session.provider,
       sessionId: session.id,
+      ...(claudeAccountId ? { claudeAccountId } : {}),
       rateLimitMessage: message,
     });
     // Not awaited: auto-resume reads usage first, and a handoff arriving meanwhile cancels it.

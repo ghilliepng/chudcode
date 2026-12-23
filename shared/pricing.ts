@@ -221,8 +221,9 @@ export const DEFAULT_BUDGETS: Record<ProviderId, ProviderBudgetConfig> = {
   claude: {
     provider: 'claude',
     label: 'Claude Code',
-    planName: 'Claude Max',
-    monthlyFeeUsd: 100,
+    // The real plan is read from Claude Code (shared/claudePlan.ts); never name one here.
+    planName: 'Claude',
+    monthlyFeeUsd: 0,
     budgetCapUsd: 1080,
     sessionCapUsd: 100,
     subModelCapUsd: 300,

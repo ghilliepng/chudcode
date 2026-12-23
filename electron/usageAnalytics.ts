@@ -4,7 +4,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { getClaudeUsage } from '../src/services/claudeUsage';
+import { CLAUDE_USAGE_STALE_MAX_MS, getClaudeUsage } from '../src/services/claudeUsage';
 import { codexWindowTokens } from '../shared/codex';
 import { getExplicitProjectDisplayName, getProjectDisplayName } from '../shared/projectName';
 import {
@@ -62,8 +62,6 @@ interface PersistedUsageSummaryCache {
 }
 
 const SUMMARY_CACHE_VERSION = 1;
-// A live Claude reading older than this no longer overrides the local numbers
-const CLAUDE_LIVE_MAX_AGE_MS = 15 * 60_000;
 const DEFAULT_USAGE_REQ: UsageAnalyticsRequest = {
   timeframe: '90d',
   providerFilter: 'all',
@@ -168,6 +166,8 @@ export class UsageAnalyticsService {
     return {
       ...data,
       limits: data.limits.map((bar) => {
+        // Claude's own reading is too old to pass for the current one
+        const expired = bar.provider === 'claude' && !bar.estimated && now - (bar.checkedAt ?? 0) > CLAUDE_USAGE_STALE_MAX_MS;
         const resetAt =
           typeof bar.resetAt === 'number' && bar.resetAt > 0
             ? bar.resetAt
@@ -178,6 +178,7 @@ export class UsageAnalyticsService {
           resetAt > 0 ? Math.max(0, resetAt - now) : Math.max(0, (bar.resetInMs || 0) - elapsedMs);
         return {
           ...bar,
+          ...(expired ? { estimated: true } : {}),
           resetAt: resetAt > 0 ? resetAt : undefined,
           resetInMs,
         };
@@ -317,13 +318,14 @@ export class UsageAnalyticsService {
     this.claudeInflight = (async () => {
       try {
         const snapshot = await getClaudeUsage();
-        // The 'cached' fallback is the same ~/.claude.json snapshot the worker already reads
+        // A 'cached' one is an older reading this service already has
         if (snapshot.source === 'live') {
           this.claudeCache = { fetchedAt: Date.now(), windows: snapshot.limits };
         }
         return this.claudeCache;
       } catch {
-        return this.claudeCache;
+        this.claudeUnavailable();
+        return null;
       } finally {
         this.claudeInflight = null;
       }
@@ -381,12 +383,21 @@ export class UsageAnalyticsService {
     }
   }
 
+  /** Claude Code can't report limits and no recent reading is left: stop showing percentages. */
+  claudeUnavailable(): void {
+    this.claudeCache = null;
+    const bars = this.summaryCache?.data.limits.filter((b) => b.provider === 'claude' && !b.estimated) ?? [];
+    if (!this.summaryCache || bars.length === 0) return;
+    for (const bar of bars) bar.estimated = true;
+    this.updateDefaultSummaryAndEmit(this.summaryCache.data);
+  }
+
   private applyOfficialClaudeLimits(
     res: UsageAnalyticsResponse,
     live: OfficialClaudeUsageSnapshot
   ): void {
     const now = Date.now();
-    if (now - live.fetchedAt > CLAUDE_LIVE_MAX_AGE_MS) return;
+    if (now - live.fetchedAt > CLAUDE_USAGE_STALE_MAX_MS) return;
     const matchedWindowIds = new Set<string>();
     let hasClaudeBars = false;
     for (const bar of res.limits) {
@@ -409,6 +420,8 @@ export class UsageAnalyticsService {
       const resetInMs = Number.isFinite(resetMs) ? resetMs - now : 0;
       const durationMs = (windowId === 'five_hour' ? 5 : 7 * 24) * 60 * 60 * 1000;
       bar.pctLeft = win.leftPct;
+      delete bar.estimated;
+      bar.checkedAt = live.fetchedAt;
       bar.resetInMs = resetInMs;
       bar.resetAt = resetInMs > 0 ? resetMs : undefined;
       bar.paceLeftPct = resetInMs > 0 ? Math.min(100, (resetInMs / durationMs) * 100) : 100;
@@ -439,6 +452,7 @@ export class UsageAnalyticsService {
         usedUsd: 0,
         capUsd: 0,
         usedTokens: 0,
+        checkedAt: live.fetchedAt,
         resetInMs,
         resetAt: resetInMs > 0 ? resetMs : undefined,
       });
@@ -840,6 +854,8 @@ export class UsageAnalyticsService {
             pricing: snap.settings.pricing,
             budgets: snap.settings.budgets,
             agyMarks: this.geminiHistory.map((e) => e.at),
+            claudeWeeklyResetAt:
+              Date.parse(this.claudeCache?.windows.find((w) => w.id === 'seven_day')?.resetsAt ?? '') || undefined,
             projectNames: Object.fromEntries(
               snap.projects.flatMap((p) => {
                 const name = getExplicitProjectDisplayName(p);

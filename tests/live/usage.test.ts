@@ -41,9 +41,7 @@ test('live get_usage', async (t) => {
   await check((f.runner as unknown as { pendingControl: Map<string, unknown> }).pendingControl.size === 0, 'no control request left pending');
   await check(f.pid(sid) === pid && !f.runner.isSessionBusy(sid), 'asking did not start a turn or replace the process');
 
-  // The app's usage service takes the live answer. Block HTTP and use a fake token, so a failure here
-  // can neither read credential files nor call the usage endpoint.
-  process.env.CLAUDE_OAUTH_ACCESS_TOKEN = 'test-token-not-real';
+  // The app's usage service takes the live answer, without HTTP.
   globalThis.fetch = async () => {
     throw new Error('HTTP blocked in this test');
   };

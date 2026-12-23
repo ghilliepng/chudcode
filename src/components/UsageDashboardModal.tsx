@@ -15,13 +15,14 @@ import type {
   UsageTimeframe,
 } from '../../shared/types';
 import { formatCountdown, formatTokens, formatUsd } from '../../shared/pricing';
-import { useClaudeUsage } from './hooks/useClaudeUsage';
+import { claudeUsageNote, useClaudeUsage } from './hooks/useClaudeUsage';
 import { AGY_LIVE_MS, geminiCheckLabel } from '../../shared/geminiCalibration';
 import {
   USAGE_BAR_CRITICAL_COLOR,
   USAGE_BAR_CRITICAL_PCT,
   resolveUsageBarColor,
 } from './usage/statusCardUsage';
+import { ClaudePlanSection } from './usage/ClaudePlanSection';
 
 interface Props {
   onClose: () => void;
@@ -236,7 +237,7 @@ export const UsageDashboardModal: React.FC<Props> = ({
     });
   }, [timeframe, providerFilter, projectFilter]);
 
-  // Live utilization from Anthropic — overrides the Claude bars below.
+  // Live utilization from Claude Code — overrides the Claude bars below.
   const claudeLive = useClaudeUsage(viewMode === 'limits');
 
   // Keyed by Anthropic window id (five_hour / seven_day / thirty_day).
@@ -469,6 +470,14 @@ export const UsageDashboardModal: React.FC<Props> = ({
                     <span>{PROVIDER_LABELS[prov]}</span>
                   </div>
 
+                  {prov === 'claude' && (
+                    <ClaudePlanSection
+                      hasLimits={claudeWindows.size > 0 || bars.some((b) => !b.estimated)}
+                      limitsNote={claudeUsageNote(claudeLive.data, claudeLive.error)}
+                      onUsageRefreshed={claudeLive.refresh}
+                    />
+                  )}
+
                   <div className="space-y-3">
                     {bars.map((bar) => {
                       // Claude bars show the live utilization when available.
@@ -492,6 +501,7 @@ export const UsageDashboardModal: React.FC<Props> = ({
                           liveVal = claudeWindows.get(bar.id.slice('claude:'.length));
                         }
                       }
+                      if (bar.estimated && !liveVal) return null;
                       const pctLeft = liveVal ? liveVal.leftPct : bar.pctLeft;
                       const pctUsed = Math.max(0, Math.min(100, 100 - pctLeft));
                       const barResetAt = liveVal
