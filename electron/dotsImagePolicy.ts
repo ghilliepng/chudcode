@@ -1,6 +1,6 @@
 /**
  * Pure image URL policy, canonical asset-key derivation, magic-byte validation,
- * and bounded resolution-preserving LRU cache for the embedded ChatGPT Dots (Raiden) view.
+ * and bounded resolution-preserving LRU cache for the embedded ChatGPT Dots view.
  * Kept free of Electron imports so every invariant can be unit-tested directly.
  */
 import crypto from 'node:crypto';

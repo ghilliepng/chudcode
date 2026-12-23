@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AlarmClockOff,
-  Cat,
   Check,
   ChevronDown,
   CircleDashed,
@@ -24,6 +23,7 @@ import {
 import type { DotsState, Project, Session, SessionTriagePatch } from '../../../shared/types';
 import { getProjectDisplayName } from '../../../shared/projectName';
 import { countRunningSubagentsByThread } from '../../../shared/lineage';
+import { dotDisplayName, dotShortcutTitle } from '../../../shared/dotsUi';
 import {
   activeOrderKeyAt,
   canSnooze,
@@ -45,6 +45,7 @@ import { createInboxReturnTracker } from '../../utils/inboxReturnTracker';
 import { ProjectScopeMenu } from './ProjectScopeMenu';
 import { ProjectAvatar } from './ProjectAvatar';
 import { ProviderIcon } from '../ProviderIcon';
+import { DotIcon } from '../DotIcon';
 import { SubagentCountBadge } from '../SubagentCountBadge';
 import {
   ThreadRow,
@@ -106,7 +107,7 @@ export interface ThreadsSidebarProps {
   /** Opens the Home (Roadmap) dashboard. */
   onOpenHome?: () => void;
   homeActive?: boolean;
-  /** Toggles the floating Raiden companion widget. */
+  /** Toggles the floating ChatGPT Dot widget. */
   onToggleRaiden?: () => void;
   dotsOpen?: boolean;
   dotsCallStatus?: DotsState['callStatus'];
@@ -1240,21 +1241,19 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
     partition.activeThreads.length === 0 &&
     !dragState;
 
-  const raidenName = dotsDotName || 'Raiden';
-  const raidenCallActive = dotsCallStatus === 'active';
-  const raidenTitle = dotsEmbedFailed
-    ? `${raidenName} (ChatGPT Dots) — opens in browser app window (Ctrl+Shift+D)`
-    : raidenCallActive
-      ? dotsOpen
-        ? `${raidenName} · Call active${dotsTimerText ? ` (${dotsTimerText})` : ''} — click to hide floating widget (Ctrl+Shift+D)`
-        : `${raidenName} · Call active in background${dotsTimerText ? ` (${dotsTimerText})` : ''} — click to show floating widget (Ctrl+Shift+D)`
-      : dotsOpen
-        ? `Hide floating ${raidenName} widget (keeps session alive, Ctrl+Shift+D)`
-        : `Open floating ${raidenName} widget (Ctrl+Shift+D)`;
+  const dotLabel = dotDisplayName(dotsDotName);
+  const dotCallActive = dotsCallStatus === 'active';
+  const dotTitle = dotShortcutTitle({
+    dotName: dotsDotName,
+    embedFailed: dotsEmbedFailed,
+    callActive: dotCallActive,
+    open: dotsOpen,
+    timerText: dotsTimerText,
+  });
 
   return (
     <div className="flex-1 flex flex-col min-h-0">
-      {/* Header bar: Search + 4 action slots (Project picker, Home, New thread, Raiden shortcut) */}
+      {/* Header bar: Search + 4 action slots (Project picker, Home, New thread, ChatGPT Dot shortcut) */}
       <div className="px-2.5 pt-1 pb-2 border-b border-white/[0.06]">
         <div className="flex items-center gap-1">
           <div className="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-md bg-white/[0.04] border border-white/[0.07] px-2 text-slate-300 focus-within:border-white/20 focus-within:bg-white/[0.06]">
@@ -1344,19 +1343,19 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
               <button
                 type="button"
                 onClick={onToggleRaiden}
-                title={raidenTitle}
-                aria-label={raidenName}
+                title={dotTitle}
+                aria-label={dotLabel}
                 aria-pressed={Boolean(dotsOpen)}
                 className={`relative h-7 w-7 inline-flex items-center justify-center rounded-md transition-colors ${
                   dotsOpen
                     ? 'bg-white/[0.12] text-white'
-                    : raidenCallActive
+                    : dotCallActive
                       ? 'bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
                       : 'text-slate-300 hover:bg-white/[0.08] hover:text-white'
                 }`}
               >
-                <Cat className="w-4 h-4" />
-                {raidenCallActive ? (
+                <DotIcon className="w-4 h-4" />
+                {dotCallActive ? (
                   <span
                     className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-emerald-400"
                     title="Call active"
@@ -1365,7 +1364,7 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
                   <span
                     style={{ backgroundColor: 'var(--accent)' }}
                     className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full opacity-85"
-                    title={`${raidenName} session active in background`}
+                    title={`${dotLabel} session active in background`}
                   />
                 ) : null}
               </button>

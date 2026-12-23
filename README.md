@@ -11,6 +11,12 @@ Windows desktop control center for **Claude Code**, **Codex (GPT)**, **Antigravi
 - **ChatGPT Dots:** a floating widget with call controls and image copying.
 - **Also new:** project display names, an Ultracode switch for Claude chats, and auto-compact for Gemini and local chats before the next message.
 
+## ChatGPT Dot Avatar
+The floating widget shows your Dot's own name with a neutral picture. To use your own, open **Settings → Themes & Backgrounds → Custom Dot avatar** and choose a PNG, JPEG, GIF or WebP image: up to 8 MB, each side 16 to 4096 pixels. **Reset to Default** removes it.
+- **Still images** are fitted into the avatar. Animated GIF and WebP images play by themselves.
+- **Sprite sheets** must be exactly 1536 × 2288 pixels: 8 columns and 11 rows of 192 × 208 cells. The top row is the idle animation, played left to right at about 5 frames a second. It stops at the first fully transparent cell, so shorter animations work. The other rows aren't used.
+- The image is copied into `%APPDATA%\ChudCode` and is only shown on this PC.
+
 ## Security & Storage
 - Sandboxed Electron renderer (`contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, strict CSP).
 - Each official CLI authenticates directly with its own provider using your existing logins.

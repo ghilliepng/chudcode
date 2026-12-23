@@ -4,6 +4,8 @@ import http from 'node:http';
 import path from 'node:path';
 import type { ChatFileAttachment, CreateSessionRequest, Project, Session } from '../shared/types';
 
+// "Raiden" in this file's identifiers, the descriptor name and the CLI is the original name of the
+// ChatGPT Dot local control bridge. They are a compatibility contract with existing clients: don't rename.
 export const RAIDEN_BRIDGE_FILE = 'raiden-control.json';
 export function raidenThreadPermissions(provider: CreateSessionRequest['provider'], ownerOptIn: boolean) {
   return { permissionMode: ownerOptIn ? 'auto' as const : 'manual' as const, codexFullAccess: ownerOptIn && provider === 'codex' };
@@ -77,7 +79,7 @@ export class RaidenBridge {
       if (!this.desired) { await this.stopServer(); return; }
       if (this.server) return;
       try { await this.startServer(); }
-      catch { this.deps.log?.('Raiden local bridge failed to start'); await this.stopServer(); }
+      catch { this.deps.log?.('Dot local control bridge failed to start'); await this.stopServer(); }
     });
     return this.syncing;
   }
@@ -107,7 +109,7 @@ export class RaidenBridge {
     // Same-user AppData directory inherits the owner's Windows ACL; on Unix also use mode 0600.
     fs.rmSync(this.file, { force: true });
     fs.writeFileSync(this.file, JSON.stringify({ version: 1, port: this.port, token: this.token }), { mode: 0o600, flag: 'wx' });
-    this.deps.log?.('Raiden local bridge enabled');
+    this.deps.log?.('Dot local control bridge enabled');
   }
   private async stopServer(): Promise<void> {
     this.token = '';
@@ -133,7 +135,7 @@ export class RaidenBridge {
       crypto.timingSafeEqual(Buffer.from(actual), Buffer.from(expected));
   }
   private async handle(req: http.IncomingMessage): Promise<Result> {
-    if (!this.permitted(req)) return fail(403, 'Raiden connection disabled or not authorized.');
+    if (!this.permitted(req)) return fail(403, 'ChatGPT Dot local control is disabled or not authorized.');
     const route = req.url;
     if (req.method === 'GET' && route === '/v1/projects') {
       return ok({ projects: this.deps.projects().map(p => ({ id: p.id, name: p.displayName || p.name })) });
@@ -159,7 +161,7 @@ export class RaidenBridge {
       body = JSON.parse(buffer.toString('utf8'));
       if (!body || typeof body !== 'object' || Array.isArray(body)) return fail(400, 'Expected an object.');
     } catch { return fail(400, 'Invalid JSON.'); }
-    if (!this.permitted(req)) return fail(403, 'Raiden connection disabled.');
+    if (!this.permitted(req)) return fail(403, 'ChatGPT Dot local control is disabled.');
     const key = body.requestId;
     if (typeof key !== 'string' || !idPattern.test(key)) return fail(400, 'A unique requestId is required.');
     const hash = crypto.createHash('sha256').update(route + '\n' + buffer.toString('utf8')).digest('hex');
@@ -168,7 +170,7 @@ export class RaidenBridge {
     // Do not evict receipts during this bridge lifetime: a retry must not start another turn.
     if (this.requests.size >= 1000) return fail(429, 'Request receipt limit reached; turn the bridge off and on to renew it.');
     const result = Promise.resolve().then(() => {
-      if (!this.desired || !this.deps.enabled()) return fail(403, 'Raiden connection disabled.');
+      if (!this.desired || !this.deps.enabled()) return fail(403, 'ChatGPT Dot local control is disabled.');
       return route === '/v1/threads' ? this.create(body) : this.send(body);
     });
     this.requests.set(key, { hash, result });
@@ -192,7 +194,7 @@ export class RaidenBridge {
     if (queueIfBusy !== undefined && typeof queueIfBusy !== 'boolean') return fail(400, 'queueIfBusy must be boolean.');
     const target = this.deps.getSession(threadId);
     if (!target || target.archived || target.originToolUseId) return fail(404, 'Thread not found or archived; reopen it yourself first.');
-    if (!['claude','codex','antigravity'].includes(target.provider)) return fail(400, 'Thread provider not supported by the Raiden bridge.');
+    if (!['claude','codex','antigravity'].includes(target.provider)) return fail(400, 'Thread provider not supported by ChatGPT Dot local control.');
     let images: ReturnType<typeof validateImages>;
     try { images = validateImages(body.images); } catch (error) { return fail(400, (error as Error).message); }
     // For attachments use only an idle destination; never queue large files or interrupt active work.

@@ -1,3 +1,4 @@
+import type { DotAvatarImage, DotAvatarPickResult } from './dotAvatar';
 import type { VoiceDictationSettings, VoiceModelKey } from './voice';
 import type { CodexSkillInfo, CodexStatus } from './codex';
 import type { ClaudePlanSnapshot, OpenClaudeResetPageRequest, OpenClaudeResetPageResult } from './claudePlan';
@@ -803,9 +804,9 @@ export interface AppSettings {
   idleCompactStatus?: IdleCompactStatus;
   discordRpc?: DiscordRpcSettings;
   remoteControl?: RemoteControlSettings;
-  /** Opt-in, same-PC Raiden control capability; disabled unless explicitly enabled. */
+  /** Opt-in, same-PC ChatGPT Dot control capability (legacy key name, kept so existing consent stays valid); disabled unless explicitly enabled. */
   raidenControlEnabled?: boolean;
-  /** Owner-selected permission defaults only for newly created Raiden threads. */
+  /** Owner-selected permission defaults only for threads newly created through local control (legacy key name). */
   raidenPreferredPermissions?: boolean;
   ollamaBaseUrl?: string;
   /** Local Qwen backend: 'ollama' (default) or an OpenAI-compatible server such as Unsloth Studio. */
@@ -1278,11 +1279,17 @@ export interface DotsState {
   hydrating?: boolean;
   audible: boolean;
   onDotsPage: boolean;
+  /** The signed-in user's own Dot name read from the official view; '' while unknown. */
   dotName: string;
   callStatus: DotsCallStatus;
+  /**
+   * A confirmed call whose mute and hang-up controls have been missing for several seconds. With callStatus
+   * 'unknown' the call can no longer be confirmed either: it may still be live, and must not be shown as ended.
+   */
+  callControlsLost?: boolean;
   muted: boolean;
   timerText: string;
-  /** Epoch ms anchored only when callStatus === 'active' is verified (reconciled with official timer). */
+  /** Epoch ms anchored only when an active call is verified (reconciled with official timer); kept while callControlsLost. */
   callStartedAt?: number;
   controls: DotsBridgeControls;
   url: string;
@@ -1490,5 +1497,10 @@ export interface CommandDeckAPI {
   dotsGoForward: () => Promise<void>;
   dotsCallAction: (action: DotsCallAction) => Promise<DotsBridgeActionResult>;
   dotsOpenExternalApp: () => Promise<DotsFallbackResult>;
+  /** Asks for an image file and validates it; nothing is stored until dotsAvatarCommit. */
+  dotsAvatarPick: () => Promise<DotAvatarPickResult>;
+  dotsAvatarCommit: () => Promise<boolean>;
+  dotsAvatarLoad: () => Promise<DotAvatarImage | null>;
+  dotsAvatarReset: () => Promise<void>;
   onStreamEvent: (cb: (event: StreamEventPayload) => void) => () => void;
 }

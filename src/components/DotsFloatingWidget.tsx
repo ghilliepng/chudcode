@@ -15,7 +15,8 @@ import {
   X,
 } from 'lucide-react';
 import type { DotsCallAction, DotsState } from '../../shared/types';
-import { deriveDotsCompactPresentation } from '../../shared/dotsUi';
+import { deriveDotsCompactPresentation, dotDisplayName } from '../../shared/dotsUi';
+import { DotAvatar } from './DotIcon';
 
 interface Props {
   dotsState: DotsState;
@@ -39,16 +40,6 @@ const MIN_EXPANDED_H = 440;
 const MAX_EXPANDED_H = 860;
 const TITLEBAR_TOP_MIN = 42;
 const EDGE_MARGIN = 10;
-
-// Supplied Raiden sprite sheet: 1536×2288 (8×11 grid of 192×208 RGBA cells).
-// Row 0 contains 7 populated idle animation frames (columns 0..6; column 7 is transparent/empty).
-// Exact 1/4 integer divisor: 48×52 cell on a 384×572 sheet.
-const SPRITE_CELL_W = 48;
-const SPRITE_CELL_H = 52;
-const SPRITE_SHEET_W = 384;
-const SPRITE_SHEET_H = 572;
-const IDLE_ROW_FRAMES = 7;
-const IDLE_FRAME_MS = 185;
 
 interface Pos {
   x: number;
@@ -130,44 +121,6 @@ function loadInitialPos(width: number, height: number): Pos {
   // 16px sidebar inset + 20px gap
   return clampPos({ x: savedSidebarW + 36, y: TITLEBAR_TOP_MIN + 10 }, width, height);
 }
-
-/** Animated transparent Raiden cat using row 0 (7 idle frames, 192×208 cells) of the supplied sprite sheet. */
-const RaidenSpriteAvatar: React.FC<{ label: string; size?: 'card' | 'header' }> = ({
-  label,
-  size = 'card',
-}) => {
-  const [frame, setFrame] = useState(0);
-
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      setFrame((f) => (f + 1) % IDLE_ROW_FRAMES);
-    }, IDLE_FRAME_MS);
-    return () => window.clearInterval(id);
-  }, []);
-
-  const scale = size === 'header' ? 0.42 : 1;
-  const cellW = SPRITE_CELL_W * scale;
-  const cellH = SPRITE_CELL_H * scale;
-  const sheetW = SPRITE_SHEET_W * scale;
-  const sheetH = SPRITE_SHEET_H * scale;
-
-  return (
-    <div
-      role="img"
-      aria-label={label}
-      style={{
-        width: `${cellW}px`,
-        height: `${cellH}px`,
-        backgroundImage: "url('./raiden-spritesheet.png')",
-        backgroundRepeat: 'no-repeat',
-        backgroundSize: `${sheetW}px ${sheetH}px`,
-        backgroundPosition: `${-frame * cellW}px 0px`,
-        imageRendering: 'auto',
-      }}
-      className="shrink-0 pointer-events-none"
-    />
-  );
-};
 
 export const DotsFloatingWidget: React.FC<Props> = ({
   dotsState,
@@ -251,7 +204,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
     }
   }, [resizing, expandedSize]);
 
-  // Keep the isolated WebContentsView hidden (while keeping Raiden + active calls alive) when compact,
+  // Keep the isolated WebContentsView hidden (while keeping the Dot session + active calls alive) when compact,
   // occluded, or embedFailed — without re-firing on every compact drag coordinate update.
   useEffect(() => {
     if (!expanded || occluded || dotsState.embedFailed) {
@@ -438,7 +391,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
     setResizing(false);
   };
 
-  const dotName = dotsState.dotName || 'Raiden';
+  const dotName = dotDisplayName(dotsState.dotName);
 
   const verifiedTimerDisplay =
     isCallActive && dotsState.callStartedAt !== undefined
@@ -467,7 +420,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
           </div>
         )}
 
-        {/* Top Row (draggable header region: Raiden sprite + name + verified mm:ss timer + quiet window controls) */}
+        {/* Top Row (draggable header region: Dot avatar + name + verified mm:ss timer + quiet window controls) */}
         <div
           onPointerDown={onDragPointerDown}
           onPointerMove={onDragPointerMove}
@@ -484,7 +437,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
               className="p-0 m-0 bg-transparent border-0 flex items-center justify-center shrink-0 rounded-lg focus:outline-none hover:opacity-95 transition-opacity"
               title={`Expand ${dotName} conversation & profile`}
             >
-              <RaidenSpriteAvatar label={dotName} size="card" />
+              <DotAvatar dotName={dotsState.dotName} size="card" />
             </button>
             <div className="min-w-0">
               <div className="text-[15.5px] font-semibold tracking-[-0.01em] text-white leading-[20px] truncate">
@@ -536,6 +489,16 @@ export const DotsFloatingWidget: React.FC<Props> = ({
                 Retry
               </button>
             </div>
+          ) : compact.mode === 'call-controls-lost' ? (
+            <button
+              type="button"
+              onClick={() => onSetExpanded(true)}
+              className="floating-theme-pill-btn w-full h-[42px] rounded-full flex items-center justify-center gap-2 text-[13px] font-medium transition-colors"
+              title="Mute and hang-up can't be used from here right now. Your call may still be running: open the official view to mute or end it."
+            >
+              <Phone className="w-4 h-4" />
+              <span>Open Call Controls</span>
+            </button>
           ) : isCallActive ? (
             <div className="flex items-center gap-2.5">
               <button
@@ -601,7 +564,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
               type="button"
               disabled
               className="floating-theme-pill-btn w-full h-[42px] rounded-full flex items-center justify-center gap-2 text-[13px] font-medium opacity-80 cursor-default"
-              title="Connecting to Raiden…"
+              title={`Connecting to ${dotName}…`}
             >
               <Loader2 className="w-4 h-4 animate-spin text-slate-400" />
               <span>Connecting…</span>
@@ -613,7 +576,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
               className="floating-theme-pill-btn w-full h-[42px] rounded-full flex items-center justify-center gap-2 text-[13px] font-medium transition-colors"
               title="Open the official ChatGPT Dots interface for sign-in, permissions, or controls"
             >
-              <span>{compact.mode === 'sign-in' ? 'Sign in to Raiden' : 'Open Official View'}</span>
+              <span>{compact.mode === 'sign-in' ? 'Sign in to ChatGPT Dots' : 'Open Official View'}</span>
             </button>
           )}
         </div>
@@ -657,7 +620,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
         }`}
       >
         <div className="flex items-center gap-2 min-w-0">
-          <RaidenSpriteAvatar label={dotName} size="header" />
+          <DotAvatar dotName={dotsState.dotName} size="header" />
           <span className="text-[12.5px] font-semibold text-white truncate">{dotName}</span>
           {isCallActive && verifiedTimerDisplay && (
             <span className="text-[12px] text-slate-400 tabular-nums shrink-0">{verifiedTimerDisplay}</span>
@@ -724,7 +687,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
             type="button"
             onClick={onHide}
             className="p-1.5 rounded-md hover:bg-white/[0.12] text-slate-400 hover:text-white transition-colors"
-            title="Hide Raiden widget (keeps session & active call alive)"
+            title={`Hide ${dotName} widget (keeps session & active call alive)`}
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -774,12 +737,12 @@ export const DotsFloatingWidget: React.FC<Props> = ({
             </div>
           ) : occluded ? (
             <div className="px-4 text-center text-[12px] text-slate-500">
-              Paused visually while overlay is open — Raiden &amp; audio stay live
+              Paused visually while overlay is open — {dotName} &amp; audio stay live
             </div>
           ) : !dotsState.visible ? (
             <div className="flex items-center gap-2 text-[12px] text-slate-400">
               <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400" />
-              <span>Loading Raiden…</span>
+              <span>Loading {dotName}…</span>
             </div>
           ) : null}
         </div>

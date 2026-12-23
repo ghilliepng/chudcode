@@ -184,6 +184,10 @@ const api: CommandDeckAPI = {
   dotsGoForward: () => ipcRenderer.invoke('dots:forward'),
   dotsCallAction: (action) => ipcRenderer.invoke('dots:call-action', action),
   dotsOpenExternalApp: () => ipcRenderer.invoke('dots:open-external-app'),
+  dotsAvatarPick: () => ipcRenderer.invoke('dots:avatar-pick'),
+  dotsAvatarCommit: () => ipcRenderer.invoke('dots:avatar-commit'),
+  dotsAvatarLoad: () => ipcRenderer.invoke('dots:avatar-load'),
+  dotsAvatarReset: () => ipcRenderer.invoke('dots:avatar-reset'),
   onStreamEvent: (cb: (event: StreamEventPayload) => void) => {
     const listener = (_evt: Electron.IpcRendererEvent, payload: StreamEventPayload) => cb(payload);
     ipcRenderer.on('stream:event', listener);

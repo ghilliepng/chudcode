@@ -37,6 +37,7 @@ import {
 import type { WallpaperThemeStatus } from '../utils/useWallpaperTheme';
 import { VoiceDictationCard } from './VoiceDictationCard';
 import { ClaudeAccountsCard } from './ClaudeAccountsCard';
+import { DotAvatarCard } from './DotAvatarCard';
 
 interface Props {
   initialTab: 'themes' | 'clis' | 'discord' | 'remote';
@@ -617,6 +618,8 @@ export const SettingsModal: React.FC<Props> = ({
                 </div>
 
               </section>
+
+              <DotAvatarCard />
             </>
           )}
 
@@ -1271,13 +1274,13 @@ export const SettingsModal: React.FC<Props> = ({
             <div className="space-y-4">
               <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] flex items-center justify-between gap-4">
                 <div className="space-y-1">
-                  <div className="text-[13.5px] font-semibold text-white">Raiden local control</div>
+                  <div className="text-[13.5px] font-semibold text-white">ChatGPT Dot local control</div>
                   <p className="text-[12px] text-slate-400 leading-relaxed">Allow a trusted local client under your Windows account to list projects and threads, create new Claude/Gemini threads in Auto and GPT threads in Full Access, and send or queue messages. GPT Full Access permits unrestricted filesystem access and no approval prompts. No LAN or internet access. Existing threads are unchanged; turning this off revokes local control.</p>
                 </div>
-                <button type="button" role="switch" aria-label="Raiden local control" aria-checked={settings.raidenControlEnabled === true && settings.raidenPreferredPermissions === true}
+                <button type="button" role="switch" aria-label="ChatGPT Dot local control" aria-checked={settings.raidenControlEnabled === true && settings.raidenPreferredPermissions === true}
                   onClick={() => {
                     const on = settings.raidenControlEnabled === true && settings.raidenPreferredPermissions === true;
-                    if (on || window.confirm('Enable Raiden local control? New Claude and Gemini threads will use Auto, and new GPT threads will use Full Access (unrestricted filesystem access and no approval prompts). Messages can use your model allowance.')) void onUpdateSettings({ raidenControlEnabled: !on, raidenPreferredPermissions: !on });
+                    if (on || window.confirm('Enable ChatGPT Dot local control? New Claude and Gemini threads will use Auto, and new GPT threads will use Full Access (unrestricted filesystem access and no approval prompts). Messages can use your model allowance.')) void onUpdateSettings({ raidenControlEnabled: !on, raidenPreferredPermissions: !on });
                   }}
                   style={settings.raidenControlEnabled && settings.raidenPreferredPermissions ? { backgroundColor: 'var(--accent)' } : undefined}
                   className={"relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors " + (settings.raidenControlEnabled && settings.raidenPreferredPermissions ? '' : 'bg-white/[0.15]')}>

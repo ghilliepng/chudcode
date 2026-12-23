@@ -24,3 +24,10 @@ export const safeStorage = {
 export const nativeImage = {
   createFromBuffer: (_buf: Buffer) => ({ isEmpty: () => true }),
 };
+
+// Named only so modules that import them can be bundled; no unit test may reach the real thing.
+export const Menu = {};
+export const WebContentsView = class {};
+export const clipboard = {};
+export const session = {};
+export const shell = {};

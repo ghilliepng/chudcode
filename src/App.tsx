@@ -6,7 +6,6 @@ import { FinishedToasts, type FinishedToastItem, type FinishedToastKind } from '
 import { addConfirmation, removeConfirmation } from '../shared/confirmationQueue';
 import {
   ArrowRightLeft,
-  Cat,
   Columns2,
   Download,
   FolderTree,
@@ -68,6 +67,8 @@ import type { CompareImageItem } from './components/ImageCompareModal';
 import { COMPARE_IMAGES_EVENT, type CompareImagesDetail } from './components/MarkdownView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { DotsFloatingWidget } from './components/DotsFloatingWidget';
+import { DotIcon } from './components/DotIcon';
+import { DOTS_VIEW_TITLE, dotDisplayName } from '../shared/dotsUi';
 import { lazyChunk } from './utils/lazyChunk';
 import { shareSession, upsertSession } from './utils/sessionShare';
 import { useStableArray, useStableHandler } from './utils/reactHooks';
@@ -297,13 +298,13 @@ export default function App() {
     hydrating: false,
     audible: false,
     onDotsPage: false,
-    dotName: 'Raiden',
+    dotName: '',
     callStatus: 'unknown',
     muted: false,
     timerText: '',
     controls: { canStart: false, canMute: false, canEnd: false },
     url: 'https://chatgpt.com/dots',
-    title: 'Raiden · ChatGPT Dots',
+    title: DOTS_VIEW_TITLE,
     canGoBack: false,
     canGoForward: false,
     embedFailed: false,
@@ -447,7 +448,7 @@ export default function App() {
     setHomeOpen(true);
     setFocusedPane('primary');
   });
-  /** Toggles the floating Raiden companion widget; if embedded loading failed, uses the managed browser app window. */
+  /** Toggles the floating ChatGPT Dot widget; if embedded loading failed, uses the managed browser app window. */
   const handleToggleRaiden = useStableHandler(() => {
     if (dotsStateRef.current.embedFailed) {
       void window.commandDeck.dotsOpenExternalApp().catch(() => {});
@@ -472,7 +473,7 @@ export default function App() {
   const handleCloseDots = useStableHandler(() => {
     setDotsOpen(false);
   });
-  // Keep the WebContentsView hidden (while keeping Raiden + voice calls alive!) whenever the floating widget is hidden.
+  // Keep the WebContentsView hidden (while keeping the Dot session + voice calls alive!) whenever the floating widget is hidden.
   useEffect(() => {
     if (!dotsOpen) {
       void window.commandDeck
@@ -3027,8 +3028,8 @@ export default function App() {
                   className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
                 >
                   <span className="flex items-center gap-2 min-w-0">
-                    <Cat className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                    <span className="truncate">{dotsState.dotName || 'Raiden'}</span>
+                    <DotIcon className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span className="truncate">{dotDisplayName(dotsState.dotName)}</span>
                     {dotsState.callStatus === 'active' && (
                       <span className="text-[10.5px] text-emerald-300 tabular-nums shrink-0">
                         {dotsState.timerText || 'Live'}
@@ -3444,9 +3445,9 @@ export default function App() {
         </div>
       </div>
 
-      {/* Draggable floating Raiden companion widget (never replaces the coding workspace) */}
+      {/* Draggable floating ChatGPT Dot widget (never replaces the coding workspace) */}
       {dotsOpen && (
-        <ErrorBoundary label="raiden widget" className="fixed top-12 right-4 z-40" onDismiss={handleCloseDots}>
+        <ErrorBoundary label="dots widget" className="fixed top-12 right-4 z-40" onDismiss={handleCloseDots}>
           <Suspense fallback={null}>
             <DotsFloatingWidget
               dotsState={dotsState}
@@ -3552,6 +3553,7 @@ export default function App() {
         onToggleFileBrowser={handleToggleFileBrowser}
         onOpenHome={handleOpenHome}
         onOpenDots={handleToggleRaiden}
+        dotName={dotsState.dotName}
         onOpenDotsExternal={handleOpenDotsExternal}
         onOpenImageCompare={() => void handleOpenCompareModal()}
         onSelectSession={(sid, split) => {
