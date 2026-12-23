@@ -60,6 +60,7 @@ export function TaskActions({
   pending,
   live,
   hold,
+  planHold,
   availableModels,
   update,
   triage,
@@ -76,6 +77,8 @@ export function TaskActions({
   pending: boolean;
   live: boolean;
   hold: string | null;
+  /** Set while the PM chat works an answer into the plan: nothing starts the task. */
+  planHold: string | null;
   availableModels?: readonly RoadmapModelKey[];
   update: (patch: RunSettings) => Promise<boolean>;
   triage?: (decision: TriageDecision) => void;
@@ -317,8 +320,9 @@ export function TaskActions({
             <Button
               size="xs"
               variant="outline"
-              disabled={pending || changed || !!startIssue}
+              disabled={pending || changed || !!startIssue || !!planHold}
               title={
+                planHold ??
                 startIssue ??
                 gt`Start it at once in its own chat, even if the queue is paused or full`
               }
@@ -344,8 +348,8 @@ export function TaskActions({
                 <Button
                   size="xs"
                   variant="outline"
-                  disabled={pending || changed || !!hold}
-                  title={hold ?? gt`Open a worker draft with these settings`}
+                  disabled={pending || changed || !!planHold || !!hold}
+                  title={planHold ?? hold ?? gt`Open a worker draft with these settings`}
                   onClick={kickOff}
                 >
                   <PlayIcon className="size-3" />

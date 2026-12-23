@@ -2,12 +2,15 @@ import type { VoiceDictationSettings, VoiceModelKey } from './voice';
 import type { CodexSkillInfo, CodexStatus } from './codex';
 import type { ModelCatalog } from './modelCatalog';
 import type {
+  RoadmapAnswerRequest,
   RoadmapHostStatus,
   RoadmapKickoffRequest,
   RoadmapKickoffResult,
+  RoadmapPlanStatus,
   RoadmapReadResult,
   RoadmapStartNowRequest,
   RoadmapStartNowResult,
+  RoadmapTaskRef,
   RoadmapWriteRequest,
   RoadmapWriteResult,
 } from './roadmapIpc';
@@ -907,11 +910,15 @@ export interface StreamEventPayload {
     | 'codex-status'
     | 'auto-update-status'
     | 'interrupted-chats'
+    | 'roadmap-changed'
+    | 'roadmap-plan-status'
     | 'dots-state';
   session?: Session;
   project?: Project;
   /** 'interrupted-chats': what the last close cut off and has not been resumed yet. */
   interruptedChats?: InterruptedChats;
+  /** 'roadmap-plan-status': the tasks waiting for a PM chat to update the plan. */
+  roadmapPlan?: RoadmapPlanStatus[];
   idleCompactStatus?: IdleCompactStatus;
   autoUpdateStatus?: AutoUpdateStatus;
   dotsState?: DotsState;
@@ -1328,6 +1335,14 @@ export interface CommandDeckAPI {
   roadmapRead: (projectId: string) => Promise<RoadmapReadResult>;
   /** Writes ROADMAP.json if it still matches expectedRoadmap; with roadmapStarts, also records auto-start approvals. */
   roadmapWrite: (req: RoadmapWriteRequest) => Promise<RoadmapWriteResult>;
+  /** Saves one design decision's answer into the file as it is now; a typed one also goes to the project's PM chat. */
+  roadmapAnswer: (req: RoadmapAnswerRequest) => Promise<RoadmapWriteResult>;
+  /** Tasks waiting for a PM chat to update the plan ('roadmap-plan-status' events follow). */
+  roadmapPlanStatus: () => Promise<RoadmapPlanStatus[]>;
+  /** "Start anyway": the task no longer waits for the PM chat. */
+  roadmapPlanRelease: (ref: RoadmapTaskRef) => Promise<RoadmapWriteResult>;
+  /** "Try again": sends the project's answers that didn't reach the PM chat once more. */
+  roadmapPlanRetry: (projectId: string) => Promise<RoadmapWriteResult>;
   /** "Start now": starts one task at once, past the queue's limits. */
   roadmapStartNow: (req: RoadmapStartNowRequest) => Promise<RoadmapStartNowResult>;
   /** Direct "Kick off": a worker chat in its own worktree (nothing is sent). */

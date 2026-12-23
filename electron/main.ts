@@ -40,7 +40,13 @@ import { RemoteControlService } from './remoteServer';
 import { SessionMgmtService } from './sessionMgmt';
 import { RoadmapService } from './roadmap/service';
 import { publishDryRun, type PublishRequest } from './roadmap/pullRequest';
-import { validateRoadmapKickoff, validateRoadmapStartNow, validateRoadmapWrite } from '../shared/roadmapIpc';
+import {
+  validateRoadmapAnswer,
+  validateRoadmapKickoff,
+  validateRoadmapStartNow,
+  validateRoadmapTaskRef,
+  validateRoadmapWrite,
+} from '../shared/roadmapIpc';
 import { AutoResumeService } from './autoResume';
 import { RestartResumeService } from './restartResume';
 import {
@@ -311,6 +317,7 @@ function broadcast(event: StreamEventPayload): void {
   sessionMgmt?.observe(event);
   autoResume?.observe(event);
   restartResume?.observe(event);
+  roadmap?.observe(event);
 }
 
 initCrashLogger(() => ({
@@ -384,6 +391,12 @@ roadmap = new RoadmapService({
   runner,
   worktrees: sessionMgmt,
   emit: broadcast,
+  notify: (event) => rendererEvents.push(event),
+  interrupted: (sessionId) => {
+    const { chats, auto } = restartResume?.state() ?? { chats: [], auto: false };
+    const chat = chats.find((c) => c.sessionId === sessionId);
+    return chat ? (auto || chat.resuming ? 'resuming' : 'offered') : null;
+  },
   stateDir: store.getDataDir(),
   policyPath: process.env.CHUD_ROADMAP_CONFIG?.trim() || undefined,
   log: (line) => logEvent('roadmap', line),
@@ -407,7 +420,14 @@ autoResume = new AutoResumeService({
       : (await getClaudeUsage()).limits,
   emit: broadcast,
 });
-runner.setAutoResumeHooks(autoResume);
+runner.setAutoResumeHooks({
+  onRateLimited: (hit) => autoResume?.onRateLimited(hit),
+  onUserMessage: (sessionId) => autoResume?.onUserMessage(sessionId),
+  onUserStop: (sessionId) => {
+    roadmap?.noteStop(sessionId);
+    autoResume?.onUserStop(sessionId);
+  },
+});
 // Chats the last close cut off: resumed once the window is up (InterruptedChatsCard shows them).
 restartResume = new RestartResumeService({
   store,
@@ -1156,6 +1176,23 @@ function registerIpcHandlers(): void {
     const req = validateRoadmapWrite(raw);
     if (typeof req === 'string') return { ok: false, error: req };
     return roadmap ? roadmap.write(req) : { ok: false, error: 'Roadmap host unavailable' };
+  });
+  handle('roadmap:answer', async (_e, raw: unknown) => {
+    const req = validateRoadmapAnswer(raw);
+    if (typeof req === 'string') return { ok: false, error: req };
+    return roadmap ? roadmap.answer(req) : { ok: false, error: 'Roadmap host unavailable' };
+  });
+  handle('roadmap:plan-status', () => roadmap?.planStatus() ?? []);
+  handle('roadmap:plan-release', (_e, raw: unknown) => {
+    const ref = validateRoadmapTaskRef(raw);
+    if (typeof ref === 'string') return { ok: false, error: ref };
+    roadmap?.releasePlanHold(ref);
+    return { ok: true };
+  });
+  handle('roadmap:plan-retry', (_e, projectId: unknown) => {
+    if (typeof projectId !== 'string' || !projectId || projectId.length > 200) return { ok: false, error: 'Invalid project' };
+    roadmap?.retryPlan(projectId);
+    return { ok: true };
   });
   handle('roadmap:start-now', async (_e, raw: unknown) => {
     const req = validateRoadmapStartNow(raw);

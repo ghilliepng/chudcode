@@ -454,6 +454,51 @@ function stringList(raw: unknown): readonly string[] {
   return raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
 }
 
+/** Which of several overlapping reads of a project's roadmap may be shown: never an older one after a newer. */
+export class RoadmapReadOrder {
+  private readonly begun = new Map<string, number>();
+  private readonly shown = new Map<string, number>();
+
+  /** Call when the read starts. */
+  begin(key: string): number {
+    const ticket = (this.begun.get(key) ?? 0) + 1;
+    this.begun.set(key, ticket);
+    return ticket;
+  }
+
+  /** Call with a read that can be shown; false when something newer is already on screen. */
+  accept(key: string, ticket: number): boolean {
+    if (ticket <= (this.shown.get(key) ?? 0)) return false;
+    this.shown.set(key, ticket);
+    return true;
+  }
+
+  /** The dashboard wrote the file itself: reads that began before now may still show it as it was. */
+  supersede(key: string): void {
+    this.shown.set(key, this.begun.get(key) ?? 0);
+  }
+}
+
+/**
+ * What to show after a read, or null to keep `shown`: nothing changed, or the file is missing or
+ * half-written for a moment. Only a project that never had a readable roadmap gets the empty one.
+ * `raw` is the file behind a document (null = no file, undefined = it could not be read).
+ */
+export function documentAfterRead(
+  shown: { readonly raw: string | null | undefined } | null,
+  read: { readonly exists: boolean; readonly contents: string | null } | null,
+  projectName: string,
+): { readonly doc: ProjectRoadmapDocument; readonly raw: string | null | undefined } | null {
+  if (read?.exists && read.contents) {
+    if (shown?.raw === read.contents) return null;
+    const doc = parseRoadmapDocument(read.contents, projectName);
+    if (doc) return { doc, raw: read.contents };
+  }
+  const raw = read !== null && !read.exists ? null : undefined;
+  if (shown && (shown.raw || shown.raw === raw)) return null;
+  return { doc: createEmptyRoadmapDocument(projectName), raw };
+}
+
 export function createEmptyRoadmapDocument(projectName: string): ProjectRoadmapDocument {
   return {
     version: 1,

@@ -182,6 +182,8 @@ export async function tick(
   sampleHost: typeof telemetry = telemetry,
   publish?: (req: PublishRequest) => Promise<string>,
   prState?: (url: string, cwd: string) => Promise<PullRequestState | null>,
+  /** The task waits for the PM chat to update the plan: its worker doesn't start. */
+  held?: (projectId: string, taskId: string) => boolean,
 ): Promise<void> {
   if (configPath && !isAbsolute(configPath)) throw Error("Use an absolute host policy path");
   const ledger = await readLedger(approvalsPath);
@@ -200,7 +202,8 @@ export async function tick(
     task: Job;
     score: number;
     stageRank: number;
-    run: () => Promise<void>;
+    /** "held": waits for the PM chat (planSync), so the next one gets its turn. */
+    run: () => Promise<void | "held">;
   }[] = [];
   const quota = { ...cfg.quota };
   const now = new Date().toISOString();
@@ -619,6 +622,7 @@ export async function tick(
           score,
           stageRank: forced ? 3 : verify ? 1 : 0,
           run: async () => {
+            if (!verify && held?.(project.id, t.id)) return "held";
             if (cfg.paused && !forced) {
               if (t.queueReason !== "Queue paused") {
                 t.queueReason = "Queue paused";
@@ -675,6 +679,7 @@ export async function tick(
               ? t.report!.commit
               : (delivery?.baseCommit ??
                 (await git(root, "rev-parse", "refs/heads/" + policy.target)));
+            if (!verify && held?.(project.id, t.id)) return "held"; // answered meanwhile
             if (verify) {
               t.reviewThreadId = id;
               if (t.report) t.report.reviews = (t.report.reviews ?? 0) + 1;
@@ -762,7 +767,7 @@ export async function tick(
   for (const write of flush) await write();
   if (!(Date.parse(cfg.expiresAt) > Date.now())) return;
   for (const entry of queued.sort(compareQueueItems)) {
-    await entry.run();
+    if ((await entry.run()) === "held") continue;
     if (!entry.task.queueReason) break;
   }
 }

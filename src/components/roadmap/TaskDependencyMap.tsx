@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 
+import { PlanUpdateNotice, planHoldText, usePlanStatusOf } from "./PlanUpdateNotice";
 import { cn } from "./ui";
 import { ProviderInstanceIcon } from "./ui";
 import { Button } from "./ui";
@@ -182,15 +183,18 @@ function MapTaskNode({
   const issue = autoStartIssue(task);
   const startKind = startable(task, activity);
   const startIssue = startNowIssue(task);
+  const planHold = planHoldText(usePlanStatusOf()(project, task));
   // Its chat stopped without the task moving on: it may be finished, so offer the chat, not a new start.
   const maybeFinished = phase === "running" && activity === "completed";
   const startNowButton = (
     <Button
       size="xs"
       variant="outline"
-      disabled={saving || launching || !!startIssue}
+      disabled={saving || launching || !!startIssue || !!planHold}
       title={
-        startIssue ?? gt`Start it at once in its own chat, even if the queue is paused or full`
+        planHold ??
+        startIssue ??
+        gt`Start it at once in its own chat, even if the queue is paused or full`
       }
       onClick={onStartNow}
       className="h-6 px-2"
@@ -418,6 +422,8 @@ function MapTaskNode({
           ) : null}
         </div>
       ) : null}
+
+      <PlanUpdateNotice project={project} task={task} />
 
       {/* Bottom Row: Model + Quota + Load + Direct 1-Click Action */}
       <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">

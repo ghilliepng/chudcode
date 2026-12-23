@@ -11,6 +11,8 @@
  *   explicit host policy (CHUD_ROADMAP_CONFIG) allows.
  * - One host per workspace: each pass holds a heartbeat lock in the repository's git directory and
  *   skips projects another live host holds (a second Chud Code profile, a dev build).
+ * - Answers to design decisions are saved here (`answer`). Typed ones go to the project's PM chat, and
+ *   their task doesn't start until it has updated the plan (./planSync).
  * - stop() (app quit) clears the timer, refuses any launch still in flight and releases the locks.
  */
 import fs from 'node:fs';
@@ -18,12 +20,15 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Project as ChudProject, Session, StreamEventPayload } from '../../shared/types';
 import type {
+  RoadmapAnswerRequest,
   RoadmapHostStatus,
   RoadmapKickoffRequest,
   RoadmapKickoffResult,
+  RoadmapPlanStatus,
   RoadmapReadResult,
   RoadmapStartNowRequest,
   RoadmapStartNowResult,
+  RoadmapTaskRef,
   RoadmapWriteRequest,
   RoadmapWriteResult,
 } from '../../shared/roadmapIpc';
@@ -40,16 +45,21 @@ import {
 } from '../../shared/roadmap';
 import { sessionActivityWithDescendants } from '../../shared/roadmapSession';
 import type { RoadmapTaskLink } from '../../shared/roadmapTaskChat';
+import { applyAnswer, type RawRoadmap } from './answer';
 import { approvalPath, readLedger, registerStarts } from './approvals';
 import { git, telemetry, type Telemetry } from './host';
 import { LoadSampler } from './loadSampler';
+import { PlanSync, type PlanSyncDeps } from './planSync';
 import { publishWithGh, pullRequestStateWithGh, type PublishRequest, type PullRequestState } from './pullRequest';
 import { tick, type LaunchInput, type WorkerShell } from './runner';
 import { readRoadmap, saveRoadmap } from './store';
+import { RoadmapWatcher } from './watcher';
 
 export const ROADMAP_FILE = 'ROADMAP.json';
 const PASS_INTERVAL_MS = 20_000;
 const LOCK_STALE_MS = 90_000;
+/** An answer is written again this often when the PM chat or the scheduler wrote the file first. */
+const ANSWER_ATTEMPTS = 6;
 const ALREADY_RUNNING = 'This task already has a chat working on it.';
 
 type RoadmapDoc = { updatedAt?: string; milestones: { tasks: Job[] }[] };
@@ -60,6 +70,7 @@ interface StoreLike {
   getSnapshot(): { projects: ChudProject[]; sessions?: Session[] };
   getProject(projectId: string): ChudProject | undefined;
   getSessionSummary(sessionId: string): Session | undefined;
+  getSession(sessionId: string): Session | undefined;
   createSession(req: {
     id?: string;
     projectId: string;
@@ -80,6 +91,8 @@ interface RunnerLike {
     internal?: { origin?: 'human' | 'peer' | 'side_event' | 'brief' | 'auto' }
   ): Promise<{ ok: boolean; error?: string }>;
   getPendingConfirmationForSession(sessionId: string): unknown;
+  isSessionBusy(sessionId: string): boolean;
+  getBackgroundTaskCount(sessionId: string): number;
 }
 
 interface WorktreeMaker {
@@ -95,6 +108,10 @@ export interface RoadmapServiceDeps {
   runner: RunnerLike;
   worktrees: WorktreeMaker;
   emit: (event: StreamEventPayload) => void;
+  /** News for the dashboard only; `emit` when unset. */
+  notify?: (event: StreamEventPayload) => void;
+  /** See PlanSyncDeps. */
+  interrupted?: PlanSyncDeps['interrupted'];
   /** Chud Code's data folder (roadmap-approvals.json lives here). */
   stateDir: string;
   /** Absolute path of an optional host policy JSON (CHUD_ROADMAP_CONFIG). */
@@ -104,7 +121,18 @@ export interface RoadmapServiceDeps {
   prState?: (url: string, cwd: string) => Promise<PullRequestState | null>;
   sampleHost?: (root: string) => Promise<Telemetry>;
   intervalMs?: number;
+  planClock?: Pick<PlanSyncDeps, 'now' | 'setTimer' | 'clearTimer'>;
   log?: (line: string) => void;
+}
+
+/** The project's PM chat (`git config ch.pmChat`), as a bare session id. */
+async function pmChatOf(root: string): Promise<string | null> {
+  try {
+    return (await git(root, 'config', '--get', 'ch.pmChat')).replace(/^local_/, '') || null;
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 1) return null; // not set
+    throw error;
+  }
 }
 
 function slug(text: string): string {
@@ -132,7 +160,34 @@ export class RoadmapService {
   private lane: Promise<unknown> = Promise.resolve();
   private readonly prCache = new Map<string, { at: number; value: PullRequestState | null }>();
 
-  constructor(private readonly deps: RoadmapServiceDeps) {}
+  /** Answers on their way to the PM chat, and the tasks waiting for them. */
+  readonly plan: PlanSync;
+  private readonly watcher: RoadmapWatcher;
+  private readonly answering = new Map<string, Promise<unknown>>();
+
+  constructor(private readonly deps: RoadmapServiceDeps) {
+    this.plan = new PlanSync({
+      stateDir: deps.stateDir,
+      store: deps.store,
+      runner: deps.runner,
+      pmChat: pmChatOf,
+      readRoadmap: (root) => readRoadmap(path.join(root, ROADMAP_FILE)),
+      roadmapFile: (root) => path.join(root, ROADMAP_FILE),
+      interrupted: deps.interrupted,
+      changed: (roadmapPlan) => this.notify({ type: 'roadmap-plan-status', roadmapPlan }),
+      released: () => this.kick(),
+      log: (line) => this.log(line),
+      ...deps.planClock,
+    });
+    this.watcher = new RoadmapWatcher(ROADMAP_FILE, (projectId) => {
+      this.notify({ type: 'roadmap-changed', projectId });
+      this.plan.roadmapChanged(projectId);
+    });
+  }
+
+  private notify(event: StreamEventPayload): void {
+    (this.deps.notify ?? this.deps.emit)(event);
+  }
 
   get approvalsFile(): string {
     return approvalPath(this.deps.stateDir);
@@ -152,6 +207,7 @@ export class RoadmapService {
   async read(projectId: string): Promise<RoadmapReadResult> {
     const root = this.projectRoot(projectId);
     if (!root) throw new Error('Unknown project');
+    this.watchProjects();
     const contents = await readRoadmap(path.join(root, ROADMAP_FILE));
     return { exists: contents !== null, contents };
   }
@@ -195,6 +251,106 @@ export class RoadmapService {
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
+  }
+
+  // ── Design decisions ───────────────────────────────────────────────────────────────────────────
+
+  /** Saves one answer. Never fails because another write is going on: it is put into the newest file. */
+  answer(req: RoadmapAnswerRequest): Promise<RoadmapWriteResult> {
+    const run = (this.answering.get(req.projectId) ?? Promise.resolve()).then(() => this.saveAnswer(req));
+    this.answering.set(
+      req.projectId,
+      run.catch(() => {})
+    );
+    return run.catch((error) => ({ ok: false as const, error: messageOf(error) }));
+  }
+
+  private async saveAnswer(req: RoadmapAnswerRequest): Promise<RoadmapWriteResult> {
+    const root = this.projectRoot(req.projectId);
+    if (!root) return { ok: false, error: 'Unknown project' };
+    this.plan.touch();
+    // The hold comes first: once the answer is in the file, nothing else keeps the task from starting.
+    const sending = req.typed ? await this.plan.begin(req) : null;
+    try {
+      const changed = await this.writeAnswer(root, req);
+      if (sending && changed) this.plan.commit(sending);
+      else if (sending) this.plan.abort(sending);
+      else if (changed || !req.typed) this.plan.supersede(req);
+      return { ok: true };
+    } catch (error) {
+      if (sending) this.plan.abort(sending);
+      throw error;
+    } finally {
+      this.plan.touch();
+    }
+  }
+
+  /** False when the file already had this answer. */
+  private async writeAnswer(root: string, req: RoadmapAnswerRequest): Promise<boolean> {
+    const file = path.join(root, ROADMAP_FILE);
+    for (let attempt = 1; ; attempt++) {
+      let applied: ReturnType<typeof applyAnswer>;
+      let raw: string | null;
+      let next: string;
+      try {
+        raw = await readRoadmap(file);
+        const doc = JSON.parse(raw ?? '{}') as RawRoadmap;
+        applied = applyAnswer(doc, req, req.answer, new Date().toISOString());
+        next = JSON.stringify(doc, null, 2) + '\n';
+        if (typeof applied !== 'string' && applied.changed) await saveRoadmap(file, raw, next);
+      } catch (error) {
+        // Written by someone else in between, or caught half-written.
+        if (attempt >= ANSWER_ATTEMPTS) throw error instanceof SyntaxError ? new Error('ROADMAP.json is not valid JSON right now.') : error;
+        await new Promise((r) => setTimeout(r, 40 * attempt));
+        continue;
+      }
+      if (raw === null) throw new Error('This project has no roadmap');
+      if (typeof applied === 'string') throw new Error(applied);
+      if (applied.revoked !== undefined) {
+        try {
+          await registerStarts(this.approvalsFile, root, next, { ...req.settings, ids: [applied.revoked] });
+        } catch (error) {
+          const undone = await saveRoadmap(file, next, raw).then(
+            () => true,
+            () => false
+          );
+          if (undone) throw error;
+          // Changed again since, with the answer in it. The task has no approval in the file, so its old ticket is dead.
+          this.log(`Could not record the withdrawn approval: ${messageOf(error)}`);
+        }
+        this.kick();
+      }
+      return applied.changed;
+    }
+  }
+
+  planStatus(): RoadmapPlanStatus[] {
+    return this.plan.status();
+  }
+
+  /** "Start anyway" on a task that waits for the PM chat. */
+  releasePlanHold(ref: RoadmapTaskRef): void {
+    this.plan.lift(ref.projectId, ref.taskId);
+  }
+
+  /** "Try again": sends the project's failed answers to the PM chat once more. */
+  retryPlan(projectId: string): void {
+    this.plan.retry(projectId);
+  }
+
+  /** Wired to the app's broadcast. */
+  observe(event: StreamEventPayload): void {
+    this.plan.observe(event);
+  }
+
+  /** The user is stopping this chat. */
+  noteStop(sessionId: string): void {
+    this.plan.noteStop(sessionId);
+  }
+
+  private watchProjects(): void {
+    if (this.stopped) return;
+    this.watcher.sync(this.deps.store.getSnapshot().projects.filter((p) => !!p));
   }
 
   // ── Starting tasks ─────────────────────────────────────────────────────────────────────────────
@@ -262,6 +418,8 @@ export class RoadmapService {
       if (activity === 'waiting') return { ok: false, error: "This task's chat is waiting for you. Open it to carry on." };
       return { ok: false, error: `This task is ${phaseOf(t)}. Reopen or restore it first.` };
     }
+    const hold = this.plan.holdText(req.projectId, t.id);
+    if (hold) return { ok: false, error: hold };
     const open = openDecisions(t).length;
     if (open) return { ok: false, error: `Answer ${open} design ${open === 1 ? 'decision' : 'decisions'} first` };
     if (!t.acceptance.length) return { ok: false, error: 'Add acceptance criteria first' };
@@ -304,7 +462,7 @@ export class RoadmapService {
     const chat = after?.linkedThreadId ? this.deps.store.getSessionSummary(after.linkedThreadId) : undefined;
     if (after && chat && phaseOf(after) === 'running') return { ok: true, sessionId: chat.id };
     if (after && phaseOf(after) === 'blocked') return { ok: false, error: after.note ?? 'The chat could not be started' };
-    const why = after?.queueReason ?? failed ?? 'the scheduler could not reach this project';
+    const why = this.plan.holdText(req.projectId, t.id) ?? after?.queueReason ?? failed ?? 'the scheduler could not reach this project';
     return { ok: false, error: `Not started yet: ${why}. It is first in the queue and starts as soon as that clears.` };
   }
 
@@ -312,6 +470,8 @@ export class RoadmapService {
   async kickoff(req: RoadmapKickoffRequest): Promise<RoadmapKickoffResult> {
     const project = this.deps.store.getProject(req.projectId);
     if (!project) return { ok: false, error: 'Unknown project' };
+    const hold = this.plan.holdText(req.projectId, req.taskId);
+    if (hold) return { ok: false, error: hold };
     try {
       const head = await git(project.path, 'rev-parse', 'HEAD');
       const wt = await this.deps.worktrees.createRoadmapWorktree(project.path, slug(req.title), { baseCommit: head });
@@ -372,11 +532,15 @@ export class RoadmapService {
     if (!this.stopped) return;
     this.stopped = false;
     this.sampler.start();
+    this.plan.start();
+    this.watchProjects();
     this.schedule(5_000);
   }
 
   stop(): void {
     this.stopped = true;
+    this.plan.stop();
+    this.watcher.close();
     this.sampler.stop();
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
@@ -411,6 +575,7 @@ export class RoadmapService {
   runPass(): Promise<void> {
     if (this.passing) return this.again ? this.passing.then(() => this.runPass()) : this.passing;
     this.again = false;
+    this.watchProjects();
     this.passing = this.inLane(() => this.pass())
       .then(() => {
         this.lastError = null;
@@ -455,7 +620,8 @@ export class RoadmapService {
         return { load: this.sampler.window(), ...t };
       },
       this.deps.publish ?? ((req) => publishWithGh(req)),
-      (url, cwd) => this.cachedPrState(url, cwd)
+      (url, cwd) => this.cachedPrState(url, cwd),
+      (projectId, taskId) => this.plan.held(projectId, taskId)
     );
   }
 

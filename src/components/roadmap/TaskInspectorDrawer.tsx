@@ -21,6 +21,7 @@ import { ScrollArea } from "./ui";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "./ui";
 import { Sheet, SheetDescription, SheetHeader, SheetPopup, SheetTitle } from "./ui";
 import { TaskDecisionsBlock } from "./DesignDecisionsPanel";
+import { PlanUpdateNotice, planHoldText, usePlanStatusOf } from "./PlanUpdateNotice";
 import {
   categoryAccentColor,
   formatPriority,
@@ -99,7 +100,11 @@ export function TaskInspectorDrawer({
   readonly availableModels?: readonly RoadmapModelKey[];
   readonly onJumpToTask: (project: EnvironmentProject, task: RoadmapTask) => void;
   readonly onChangeTask: (fn: (job: Job) => void) => Promise<void>;
-  readonly onAnswerDecision: (decisionId: string, answer: string) => Promise<boolean>;
+  readonly onAnswerDecision: (
+    decisionId: string,
+    answer: string,
+    typed: boolean,
+  ) => Promise<boolean>;
   readonly onUpdateSettings: (patch: RunSettings) => Promise<boolean>;
   readonly onTriage: (decision: TriageDecision) => void;
   readonly onDecideStart: (approve: boolean) => void;
@@ -109,6 +114,7 @@ export function TaskInspectorDrawer({
 }) {
   const gt = useGT();
   const openThread = useOpenThread();
+  const planStatusOf = usePlanStatusOf();
 
   if (!project || !milestone || !task) {
     return <Sheet open={false} onOpenChange={onOpenChange} />;
@@ -119,6 +125,7 @@ export function TaskInspectorDrawer({
   const autoQueued = scheduled(task, now);
   const editable = task.status === "todo" && !live;
   const hold = holdReason(task, allProjectTasks, busyTasks);
+  const planHold = planHoldText(planStatusOf(project, task));
   const category = inferTaskCategory(task, milestone.title);
   const catColor = categoryAccentColor(category);
   const pendingDecisions = openDecisions(task);
@@ -283,18 +290,19 @@ export function TaskInspectorDrawer({
             <TaskDecisionsBlock
               project={project}
               task={task}
-              saving={saving}
               onAnswerDecision={onAnswerDecision}
             />
 
             {/* Primary Controls (Model, Effort, Load, Priority, Triage, Prompt Editor, Queue) */}
             <div className="rounded-xl border border-border/80 bg-card/40 p-3">
+              <PlanUpdateNotice project={project} task={task} className="mb-2" />
               <TaskActions
                 task={task}
                 now={now}
                 pending={saving || launching}
                 live={live}
                 hold={hold ?? admissionReason}
+                planHold={planHold}
                 {...(availableModels ? { availableModels } : {})}
                 update={onUpdateSettings}
                 triage={onTriage}
