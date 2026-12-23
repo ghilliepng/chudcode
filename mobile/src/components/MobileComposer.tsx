@@ -18,7 +18,9 @@ import type {
   PermissionMode,
   ProjectCommandItem,
   ProviderId,
+  ProviderStatus,
 } from '../../../shared/types';
+import { filterModelOptions } from '../../../shared/providerAvailability';
 
 export interface MobileQueuedItem {
   id: string;
@@ -42,6 +44,7 @@ interface Props {
   selectedEffort: EffortLevel;
   selectedPerm: PermissionMode;
   ollamaModels: string[];
+  providerStatuses: ProviderStatus[];
   onChangeModel: (provider: ProviderId, model: string) => void;
   onChangeEffort: (effort: EffortLevel) => void;
   onChangePerm: (perm: PermissionMode) => void;
@@ -97,6 +100,7 @@ export const MobileComposer: React.FC<Props> = React.memo(({
   selectedEffort,
   selectedPerm,
   ollamaModels,
+  providerStatuses,
   onChangeModel,
   onChangeEffort,
   onChangePerm,
@@ -135,15 +139,20 @@ export const MobileComposer: React.FC<Props> = React.memo(({
   };
 
   const modelChoices = useMemo(
-    () => [
-      ...MODEL_CHOICES,
-      ...ollamaModels.map((m) => ({
-        provider: 'ollama' as ProviderId,
-        model: m,
-        label: `Qwen · ${m}`,
-      })),
-    ],
-    [ollamaModels]
+    () =>
+      filterModelOptions(
+        [
+          ...MODEL_CHOICES,
+          ...ollamaModels.map((m) => ({
+            provider: 'ollama' as ProviderId,
+            model: m,
+            label: `Qwen · ${m}`,
+          })),
+        ],
+        providerStatuses,
+        { provider: selectedProvider, model: selectedModel }
+      ),
+    [ollamaModels, providerStatuses, selectedProvider, selectedModel]
   );
 
   // Live slash-command suggestions when typing `/` at start of prompt

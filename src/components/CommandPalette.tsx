@@ -21,7 +21,8 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import type { Project, ProviderId, Session } from '../../shared/types';
+import type { Project, ProviderId, ProviderStatus, Session } from '../../shared/types';
+import { isProviderOffered } from '../../shared/providerAvailability';
 import { getProjectDisplayName } from '../../shared/projectName';
 
 export interface PaletteItem {
@@ -64,6 +65,7 @@ interface Props {
   onOpenImportClaude: () => void;
   onRelaunchApp: () => void;
   onSwitchModel: (provider: ProviderId, model: string) => void;
+  providerStatuses: ProviderStatus[];
 }
 
 const CommandPaletteInner: React.FC<Props> = ({
@@ -96,6 +98,7 @@ const CommandPaletteInner: React.FC<Props> = ({
   onOpenImportClaude,
   onRelaunchApp,
   onSwitchModel,
+  providerStatuses,
 }) => {
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -323,6 +326,7 @@ const CommandPaletteInner: React.FC<Props> = ({
       })),
     ];
     for (const mc of modelChoices) {
+      if (!isProviderOffered(providerStatuses, mc.provider)) continue;
       out.push({
         id: `model:${mc.provider}:${mc.model}`,
         group: 'Models',
@@ -376,6 +380,7 @@ const CommandPaletteInner: React.FC<Props> = ({
     projectFiles,
     projectMap,
     projects,
+    providerStatuses,
     sessions,
   ]);
 

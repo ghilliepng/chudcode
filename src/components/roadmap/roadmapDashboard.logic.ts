@@ -403,8 +403,13 @@ export function resolveAvailableModels(
         )
       : [];
 
-  // Fallback to the full list while providers are still loading or when none match.
-  const models = matched.length > 0 ? matched : ROADMAP_MODEL_ORDER;
+  // The full list while providers are still loading; with none connected only Claude's, the app's base provider.
+  const models =
+    matched.length > 0
+      ? matched
+      : available
+        ? ROADMAP_MODEL_ORDER.filter((key) => ROADMAP_MODELS[key].instanceId === "claude")
+        : ROADMAP_MODEL_ORDER;
   const distinctInstances = new Set(models.map((k) => ROADMAP_MODELS[k].instanceId));
   const defaultModel = models[0] ?? "astra";
   return {

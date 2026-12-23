@@ -9,6 +9,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import QRCode from 'qrcode';
 import { safeStorage } from 'electron';
 import { DEFAULT_REMOTE_CONTROL, resolveThemeColors } from '../shared/pricing';
+import { pickDraftModel } from '../shared/providerAvailability';
 import { cleanSessionTitle } from '../shared/sessionTitle';
 import { sessionOrderKey } from '../shared/sessionOrder';
 import {
@@ -52,6 +53,7 @@ import type {
   RemotePairedDevice,
   RemotePairRequestInfo,
   RemoteTunnelProvider,
+  ProviderStatus,
   SendMessageRequest,
   Session,
   StreamEventPayload,
@@ -429,7 +431,8 @@ export class RemoteControlService {
     private readonly runner: CliRunner,
     private readonly emitDesktop: (event: StreamEventPayload) => void,
     private readonly staticDirOverride?: string,
-    private readonly analytics?: UsageAnalyticsService
+    private readonly analytics?: UsageAnalyticsService,
+    private readonly providers?: { getStatuses: () => Promise<ProviderStatus[]> }
   ) {}
 
   private getConfig(): RemoteControlSettings {
@@ -1147,10 +1150,15 @@ export class RemoteControlService {
         const sortedSessions = [...snap.sessions].sort((a, b) => sessionOrderKey(b) - sessionOrderKey(a));
         const recentIds = new Set(sortedSessions.slice(0, 6).map((s) => s.id));
         const [providerStatuses, ollamaModels] = await Promise.all([
-          this.runner.getProviderStatuses().catch(() => []),
+          (this.providers ? this.providers.getStatuses() : this.runner.getProviderStatuses()).catch(() => [] as ProviderStatus[]),
           this.runner.getOllamaModels().catch(() => []),
         ]);
         const themeColors = resolveThemeColors(snap.settings);
+        const draftModel = pickDraftModel({
+          statuses: providerStatuses,
+          lastUsed: { provider: snap.settings.lastUsedProvider || 'claude', model: snap.settings.lastUsedModel || 'claude-opus-5-6' },
+          recent: [],
+        });
         return json(200, {
           ok: true,
           projects: snap.projects,
@@ -1164,8 +1172,8 @@ export class RemoteControlService {
           pendingConfirmations: this.runner.getPendingConfirmations(),
           theme: themeColors,
           defaults: {
-            provider: snap.settings.lastUsedProvider || 'claude',
-            model: snap.settings.lastUsedModel || 'claude-opus-5-6',
+            provider: draftModel.provider,
+            model: draftModel.model,
             effort: snap.settings.lastUsedEffort || 'high',
             permissionMode: snap.settings.lastUsedPermissionMode || 'auto',
           },

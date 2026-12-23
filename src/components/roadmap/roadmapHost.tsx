@@ -4,7 +4,7 @@
  * the same things through this context, and the ported components call `useRoadmapHost()`.
  */
 import React, { createContext, useContext } from 'react';
-import type { ProviderId, Session, UsageAnalyticsResponse } from '../../../shared/types';
+import type { ProviderId, ProviderStatus, Session, UsageAnalyticsResponse } from '../../../shared/types';
 import type { GitActionMode, ProjectGitWorkflowMode } from '../../../shared/gitActions';
 import type { ResolvedVoiceSettings } from '../../../shared/voice';
 import type { RoadmapActivity } from '../../../shared/roadmapSession';
@@ -55,8 +55,10 @@ export interface EmbeddedChatOptions {
 export interface RoadmapHostValue {
   readonly projects: readonly EnvironmentProject[];
   readonly threadShells: readonly RoadmapThreadShell[];
-  /** Providers installed and signed in; null while still loading (the fork then offers every model). */
+  /** Providers whose models are offered; null while still loading (the fork then offers every model). */
   readonly availableProviders: ReadonlySet<RoadmapProviderId> | null;
+  /** Decides whose usage is shown (shared/providerAvailability.ts). */
+  readonly providerStatuses: readonly ProviderStatus[];
   readonly voice: ResolvedVoiceSettings;
   /** App's usage summary (plan limit bars for Gemini and GPT, daily token series). */
   readonly usageSummary: UsageAnalyticsResponse | null;

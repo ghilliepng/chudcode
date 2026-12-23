@@ -46,9 +46,11 @@ import {
   buildInitialSettingsFromCache,
   readCachedAppearance,
   readCachedDraftContext,
+  readCachedProviderStatuses,
   readCachedUsageSummary,
   writeCachedAppearance,
   writeCachedDraftContext,
+  writeCachedProviderStatuses,
   writeCachedUsageSummary,
 } from './utils/startupCache';
 import { useWallpaperTheme } from './utils/useWallpaperTheme';
@@ -76,6 +78,13 @@ import { useLineageSessions } from './utils/lineageSessions';
 import { contextTurnMarkerOf } from '../shared/contextTurn';
 import { hasRunningBackgroundTask, resolveRootThreadId } from '../shared/threadList';
 import { buildLineageTree } from '../shared/lineage';
+import {
+  isProviderConfirmed,
+  isProviderDisconnected,
+  isProviderOffered,
+  offeredProviderSet,
+  pickDraftModel,
+} from '../shared/providerAvailability';
 import { resolveVoiceSettings } from '../shared/voice';
 import { sessionActivityWithDescendants } from '../shared/roadmapSession';
 import {
@@ -232,7 +241,7 @@ export default function App() {
   const [lineagePanelHistory, setLineagePanelHistory] = useState<string[]>([]);
   const [focusedPane, setFocusedPane] = useState<'primary' | 'secondary'>('primary');
   const [draftProjectId, setDraftProjectId] = useState<string | null>(null);
-  const [providerStatuses, setProviderStatuses] = useState<ProviderStatus[]>([]);
+  const [providerStatuses, setProviderStatuses] = useState<ProviderStatus[]>(() => readCachedProviderStatuses());
   const [ollamaModels, setOllamaModels] = useState<string[]>([]);
   const [connectors, setConnectors] = useState<ConnectorInfo[]>([]);
   const [gitInfo, setGitInfo] = useState<GitInfo | null>(null);
@@ -352,7 +361,6 @@ export default function App() {
   const [homeOpen, setHomeOpen] = useState(true);
   const [pmThreads] = usePmThreads();
   const [showPmChats] = useShowPmChats();
-  const [codexSignedIn, setCodexSignedIn] = useState<boolean | null>(null);
 
   const queuedRef = useRef(queuedBySession);
   queuedRef.current = queuedBySession;
@@ -608,16 +616,6 @@ export default function App() {
       })
       .catch(() => {});
 
-    // GPT models are offered on the dashboard only when Codex is installed and signed in
-    void window.commandDeck
-      .getCodexStatus()
-      .then((st) => {
-        if (mounted) setCodexSignedIn(st.state === 'ok');
-      })
-      .catch(() => {
-        if (mounted) setCodexSignedIn(false);
-      });
-
     const unsub = window.commandDeck.onStreamEvent((ev) => {
       if (ev.type === 'project-updated' && ev.project) {
         applyRenamedProject(ev.project);
@@ -657,6 +655,8 @@ export default function App() {
         }
       } else if (ev.type === 'ledger-added' && ev.entry) {
         setLedger((prev) => [...prev, ev.entry!]);
+      } else if (ev.type === 'provider-status' && ev.providerStatuses) {
+        setProviderStatuses(ev.providerStatuses);
       } else if (ev.type === 'usage-updated' && ev.usageSummary) {
         setUsageSummary(ev.usageSummary);
         writeCachedUsageSummary(ev.usageSummary);
@@ -821,7 +821,10 @@ export default function App() {
             'gemini',
           ];
           const fallback = candidateOrder.find(
-            (p) => p !== limitedProv && statuses.some((st) => st.provider === p && st.available)
+            (p) =>
+              p !== limitedProv &&
+              isProviderConfirmed(statuses, p) &&
+              statuses.some((st) => st.provider === p && st.available)
           );
           if (fallback) {
             autoHandoffTriggeredRef.current.add(ev.sessionId);
@@ -936,16 +939,22 @@ export default function App() {
     };
   }, [usageSummary]);
 
+  useEffect(() => {
+    if (providerStatuses.length > 0) writeCachedProviderStatuses(providerStatuses);
+  }, [providerStatuses]);
+
   const lastProviderScanRef = useRef<number>(0);
 
-  // Auto-detect newly installed or signed-in CLIs whenever the user switches back to Chud Code.
+  // Notice installed, signed-in and signed-out CLIs whenever the user switches back to Chud Code
+  // (less often while everything is connected).
   useEffect(() => {
     const onFocusCheckClis = () => {
       if (document.visibilityState === 'hidden') return;
       const statuses = providerStatusesRef.current;
-      const anyMissing = statuses.length === 0 || statuses.some((p) => !p.available);
+      const anyMissing =
+        statuses.length === 0 || statuses.some((p) => !p.available || (p.connection && p.connection.state !== 'connected'));
       const now = Date.now();
-      if (!anyMissing || now - lastProviderScanRef.current < 15_000) return;
+      if (now - lastProviderScanRef.current < (anyMissing ? 15_000 : 120_000)) return;
       lastProviderScanRef.current = now;
       const ollamaMissing = statuses.some((p) => p.provider === 'ollama' && !p.available);
       void window.commandDeck
@@ -1511,30 +1520,20 @@ export default function App() {
   } => {
     const effort = settings.lastUsedEffort || 'high';
     const permissionMode = settings.lastUsedPermissionMode || 'auto';
-    if (settings.lastUsedProvider && settings.lastUsedModel) {
-      return {
-        provider: settings.lastUsedProvider,
-        model: settings.lastUsedModel,
-        effort,
-        permissionMode,
-      };
-    }
-    const latestSession = [...sessions].sort((a, b) => b.updatedAt - a.updatedAt)[0];
-    if (latestSession) {
-      return {
-        provider: latestSession.provider,
-        model: latestSession.model,
-        effort: latestSession.effort || effort,
-        permissionMode: latestSession.permissionMode || permissionMode,
-      };
-    }
-    const claudeAvail = providerStatuses.find((p) => p.provider === 'claude')?.available;
-    if (claudeAvail) return { provider: 'claude', model: 'claude-opus-5-6', effort, permissionMode };
-    const agyAvail = providerStatuses.find((p) => p.provider === 'antigravity')?.available;
-    if (agyAvail) return { provider: 'antigravity', model: 'gemini-4-neon', effort, permissionMode };
-    const gemAvail = providerStatuses.find((p) => p.provider === 'gemini')?.available;
-    if (gemAvail) return { provider: 'gemini', model: 'gemini-2.5-pro', effort, permissionMode };
-    return { provider: 'claude', model: 'claude-opus-5-6', effort, permissionMode };
+    const hasLastUsed = Boolean(settings.lastUsedProvider && settings.lastUsedModel);
+    const recent = [...sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+    const picked = pickDraftModel({
+      statuses: providerStatuses,
+      lastUsed: { provider: settings.lastUsedProvider, model: settings.lastUsedModel },
+      recent,
+    });
+    // Without a saved choice, the newest chat's effort and mode go with its model.
+    const from = hasLastUsed ? undefined : recent.find((s) => s.provider === picked.provider && s.model === picked.model);
+    return {
+      ...picked,
+      effort: from?.effort || effort,
+      permissionMode: from?.permissionMode || permissionMode,
+    };
   }, [
     providerStatuses,
     sessions,
@@ -1621,13 +1620,15 @@ export default function App() {
   const handleNewSession = async (projectId: string, parentId?: string) => {
     const parent = parentId ? sessions.find((s) => s.id === parentId) : undefined;
     const def = pickDefaultProvider();
+    // A sub-session takes its parent's model, unless that provider isn't connected any more.
+    const modelFrom = parent && !isProviderDisconnected(providerStatuses, parent.provider) ? parent : def;
     const sess = await window.commandDeck.createSession({
       projectId,
       parentId,
       title: parent ? `Sub-session of ${parent.title.slice(0, 26)}` : 'New session',
       subagentRole: parent ? 'Manual Sub-session' : undefined,
-      provider: parent ? parent.provider : def.provider,
-      model: parent ? parent.model : def.model,
+      provider: modelFrom.provider,
+      model: modelFrom.model,
       effort: parent ? parent.effort : def.effort,
       permissionMode: parent ? parent.permissionMode : def.permissionMode,
     });
@@ -2389,15 +2390,10 @@ export default function App() {
     roadmapShellsRef.current = { key, shells };
     return shells;
   }, [showHome, sessions, pendingConfirmations]);
-  const roadmapProviders = useMemo<ReadonlySet<RoadmapProviderId> | null>(() => {
-    if (providerStatuses.length === 0 || codexSignedIn === null) return null;
-    const out = new Set<RoadmapProviderId>();
-    for (const st of providerStatuses) {
-      if (st.available && (st.provider === 'claude' || st.provider === 'antigravity')) out.add(st.provider);
-    }
-    if (codexSignedIn) out.add('codex');
-    return out;
-  }, [providerStatuses, codexSignedIn]);
+  const roadmapProviders = useMemo<ReadonlySet<RoadmapProviderId> | null>(
+    () => offeredProviderSet(providerStatuses, ['claude', 'antigravity', 'codex'] as const),
+    [providerStatuses]
+  );
   const roadmapVoice = useMemo(() => resolveVoiceSettings(settings.voiceDictation), [settings.voiceDictation]);
 
   // The PM pane's embedded chat: one session at a time, so its handlers read the id from a ref.
@@ -2445,6 +2441,7 @@ export default function App() {
       projects: roadmapProjects,
       threadShells: roadmapThreadShells,
       availableProviders: roadmapProviders,
+      providerStatuses,
       voice: roadmapVoice,
       usageSummary,
       refreshUsage: async () => {
@@ -2716,17 +2713,21 @@ export default function App() {
     [activeGitCwd]
   );
 
+  // The picked handoff target, or the first one offered when it isn't connected.
+  const handoffTargets = (['antigravity', 'claude', 'ollama'] as const).filter((p) => isProviderOffered(providerStatuses, p));
+  const handoffTo = handoffTargets.includes(handoffTarget) ? handoffTarget : handoffTargets[0];
+
   const handleRunHandoff = async () => {
-    if (!activeSession) return;
+    if (!activeSession || !handoffTo) return;
     const targetModel =
-      handoffTarget === 'antigravity'
+      handoffTo === 'antigravity'
         ? 'gemini-4-neon'
-        : handoffTarget === 'ollama'
+        : handoffTo === 'ollama'
           ? ollamaModels[0] || ''
           : 'claude-sonnet-5-6';
     const next = await window.commandDeck.createHandoff({
       fromSessionId: activeSession.id,
-      targetProvider: handoffTarget,
+      targetProvider: handoffTo,
       targetModel,
       asSubsession: handoffAsSub,
       extraNotes: handoffNotes,
@@ -3285,6 +3286,7 @@ export default function App() {
                   connectors={connectors}
                   ledger={ledger}
                   usageSummary={usageSummary}
+                  providerStatuses={providerStatuses}
                   contextBreakdown={contextBreakdown}
                   contextLoading={contextLoading}
                   settings={settings}
@@ -3516,7 +3518,7 @@ export default function App() {
       {usageDashboardOpen && (
         <ErrorBoundary label="modal" className="fixed bottom-4 right-4 z-[60]" onDismiss={() => setUsageDashboardOpen(false)}>
 <Suspense fallback={null}>
-          <UsageDashboardModal onClose={() => setUsageDashboardOpen(false)} />
+          <UsageDashboardModal onClose={() => setUsageDashboardOpen(false)} providerStatuses={providerStatuses} />
         </Suspense>
 </ErrorBoundary>
       )}
@@ -3535,6 +3537,7 @@ export default function App() {
         isBrowserOpen={dockTabs.some((t) => t.kind === 'browser')}
         isFileBrowserOpen={fileBrowserOpen}
         ollamaModels={ollamaModels}
+        providerStatuses={providerStatuses}
         projectFiles={paletteProjectFiles}
         onPreviewFile={(fp) => handleOpenFilePath(fp, activeProject?.path)}
         onToggleBrowser={handleToggleBrowser}
@@ -3702,15 +3705,21 @@ export default function App() {
               <label className="block space-y-1">
                 <span className="text-slate-300">Target provider</span>
                 <select
-                  value={handoffTarget}
+                  value={handoffTo ?? ''}
+                  disabled={!handoffTo}
                   onChange={(e) => setHandoffTarget(e.target.value as 'antigravity' | 'claude' | 'ollama')}
                   className="w-full bg-white/[0.06] border border-white/10 rounded-lg px-3 py-2 text-white"
                 >
-                  <option value="antigravity" className="bg-popover">Gemini (Gemini 4 Neon)</option>
-                  <option value="claude" className="bg-popover">Claude (Sonnet)</option>
-                  <option value="ollama" className="bg-popover">
-                    Local Qwen ({ollamaModels[0] || 'no model'})
-                  </option>
+                  {handoffTargets.map((p) => (
+                    <option key={p} value={p} className="bg-popover">
+                      {p === 'antigravity'
+                        ? 'Gemini (Gemini 4 Neon)'
+                        : p === 'claude'
+                          ? 'Claude (Sonnet)'
+                          : `Local Qwen (${ollamaModels[0] || 'no model'})`}
+                    </option>
+                  ))}
+                  {!handoffTo && <option value="" className="bg-popover">No provider connected</option>}
                 </select>
               </label>
 
@@ -3746,8 +3755,9 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleRunHandoff()}
+                disabled={!handoffTo}
                 style={{ backgroundColor: 'var(--accent)' }}
-                className="px-4 py-1.5 rounded-lg text-[12.5px] font-semibold text-primary-foreground hover:opacity-90"
+                className="px-4 py-1.5 rounded-lg text-[12.5px] font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50"
               >
                 Create Handoff Session
               </button>

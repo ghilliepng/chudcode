@@ -20,9 +20,11 @@ import type {
   PendingConfirmationRequest,
   Project,
   Session,
+  ProviderStatus,
   UsageAnalyticsResponse,
 } from '../../../shared/types';
 import { formatCountdown } from '../../../shared/pricing';
+import { filterUsageLimits } from '../../../shared/providerAvailability';
 import { ProviderIcon } from '../../../src/components/ProviderIcon';
 
 interface Props {
@@ -33,6 +35,7 @@ interface Props {
   pendingConfirmations: Record<string, PendingConfirmationRequest[]>;
   unreadBySession: Record<string, 'finished' | 'needs_input'>;
   usageSummary: UsageAnalyticsResponse | null;
+  providerStatuses: ProviderStatus[];
   notificationsEnabled: boolean;
   connectMachineName?: string;
   connectUserEmail?: string;
@@ -56,6 +59,7 @@ export const SessionDrawer: React.FC<Props> = ({
   pendingConfirmations,
   unreadBySession,
   usageSummary,
+  providerStatuses,
   notificationsEnabled,
   connectMachineName,
   connectUserEmail,
@@ -258,7 +262,7 @@ export const SessionDrawer: React.FC<Props> = ({
     );
   };
 
-  const mainLimits = (usageSummary?.limits || []).filter(
+  const mainLimits = filterUsageLimits(usageSummary?.limits || [], providerStatuses).filter(
     (l) => l.id === 'claude:main' || l.id === 'antigravity:main' || l.id === 'antigravity:session'
   );
 

@@ -39,6 +39,7 @@ import type {
   ContextCategoryRow,
   GitInfo,
   Project,
+  ProviderStatus,
   Session,
   SessionContextBreakdown,
   UsageAnalyticsResponse,
@@ -70,6 +71,8 @@ export interface InspectorPanelProps {
   connectors: ConnectorInfo[];
   ledger: UsageLedgerEntry[];
   usageSummary: UsageAnalyticsResponse | null;
+  /** Usage rows are shown for the connected ones. */
+  providerStatuses: ProviderStatus[];
   contextBreakdown: SessionContextBreakdown | null;
   contextLoading: boolean;
   settings: AppSettings;
@@ -186,6 +189,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
   connectors,
   ledger,
   usageSummary,
+  providerStatuses,
   contextBreakdown,
   contextLoading,
   settings,
@@ -375,8 +379,9 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
         settings,
         nowTick,
         usageCapturedAt: usageCapturedAtRef.current,
+        providerStatuses,
       }),
-    [ledger, settings, usageSummary, nowTick]
+    [ledger, settings, usageSummary, providerStatuses, nowTick]
   );
 
   // Fallback instant context breakdown before live /context finishes
@@ -1877,6 +1882,9 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
 
         {/* Provider Usage Bars: Claude (Session, Weekly, Fable), Gemini, GPT (Codex) */}
         <div className="pt-2 border-t border-white/[0.08] space-y-2">
+          {providerUsageBlocks.length === 0 && providerStatuses.length > 0 && (
+            <p className="px-1 text-[12px] text-slate-500">Usage limits show here once a provider is connected.</p>
+          )}
           {providerUsageBlocks.map((block, blockIdx) => {
             const isExpanded = expandedProvider === block.provider;
             const detailSlots = [...block.primarySlots, ...block.extraSlots];

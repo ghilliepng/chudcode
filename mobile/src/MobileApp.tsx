@@ -809,6 +809,7 @@ export const MobileApp: React.FC = () => {
     []
   );
   const [ollamaModels, setOllamaModels] = useState<string[]>([]);
+  const [providerStatuses, setProviderStatuses] = useState<ProviderStatus[]>([]);
   const [usageSummary, setUsageSummary] = useState<UsageAnalyticsResponse | null>(null);
   const [commands, setCommands] = useState<ProjectCommandItem[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -1273,6 +1274,7 @@ export const MobileApp: React.FC = () => {
         setSessions(data.sessions || []);
         sessionsRef.current = data.sessions || [];
         setOllamaModels(data.ollamaModels || []);
+        setProviderStatuses(data.providerStatuses || []);
         // An open session keeps its own model / effort / permission mode; only a new chat takes the defaults.
         const composerCfg = composerConfigAfterSnapshot(
           data.defaults,
@@ -1412,6 +1414,8 @@ export const MobileApp: React.FC = () => {
             if (ev.type === 'project-updated' && ev.project) {
               const updatedProj = ev.project;
               setProjects((prev) => prev.map((p) => (p.id === updatedProj.id ? updatedProj : p)));
+            } else if (ev.type === 'provider-status' && ev.providerStatuses) {
+              setProviderStatuses(ev.providerStatuses);
             } else if (ev.type === 'session-created' && ev.session) {
               const created = ev.session;
               sessionsRef.current = sessionsRef.current.some((s) => s.id === created.id)
@@ -2418,6 +2422,7 @@ export const MobileApp: React.FC = () => {
           selectedEffort={selectedEffort}
           selectedPerm={selectedPerm}
           ollamaModels={ollamaModels}
+          providerStatuses={providerStatuses}
           onChangeModel={(prov, mod) => {
             setSelectedProvider(prov);
             setSelectedModel(mod);
@@ -2456,6 +2461,7 @@ export const MobileApp: React.FC = () => {
         pendingConfirmations={pendingConfirmations}
         unreadBySession={unreadBySession}
         usageSummary={usageSummary}
+        providerStatuses={providerStatuses}
         notificationsEnabled={alertsEnabled}
         connectMachineName={connectMode ? selectedMachine?.name : undefined}
         connectUserEmail={connectMode ? connectUser?.email : undefined}

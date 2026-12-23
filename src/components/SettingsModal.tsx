@@ -34,6 +34,7 @@ import {
   DEFAULT_REMOTE_CONTROL,
   THEME_PRESETS, resolveThemeColors,
 } from '../../shared/pricing';
+import { isProviderOffered, providerConnectionLabel } from '../../shared/providerAvailability';
 import type { WallpaperThemeStatus } from '../utils/useWallpaperTheme';
 import { VoiceDictationCard } from './VoiceDictationCard';
 
@@ -952,10 +953,20 @@ export const SettingsModal: React.FC<Props> = ({
                     className="bg-white/[0.06] border border-white/10 rounded-md px-2.5 py-1 text-[12px] text-white"
                   >
                     <option value="" className="bg-popover">Auto (best available)</option>
-                    <option value="antigravity" className="bg-popover">Gemini 4 Neon (Antigravity)</option>
-                    <option value="claude" className="bg-popover">Claude Sonnet</option>
-                    <option value="ollama" className="bg-popover">Local Qwen</option>
-                    <option value="gemini" className="bg-popover">Gemini CLI</option>
+                    {(
+                      [
+                        ['antigravity', 'Gemini 4 Neon (Antigravity)'],
+                        ['claude', 'Claude Sonnet'],
+                        ['ollama', 'Local Qwen'],
+                        ['gemini', 'Gemini CLI'],
+                      ] as const
+                    )
+                      .filter(([p]) => p === settings.autoHandoffFallbackProvider || isProviderOffered(providerStatuses, p))
+                      .map(([p, label]) => (
+                        <option key={p} value={p} className="bg-popover">
+                          {label}
+                        </option>
+                      ))}
                   </select>
                 </label>
               </div>
@@ -987,7 +998,11 @@ export const SettingsModal: React.FC<Props> = ({
                     <div className="flex items-center gap-2 min-w-0">
                       <span
                         className={`w-2 h-2 rounded-full shrink-0 ${
-                          p.available ? 'bg-emerald-400' : 'bg-rose-400'
+                          !p.available
+                            ? 'bg-rose-400'
+                            : !p.connection || p.connection.state === 'connected'
+                              ? 'bg-emerald-400'
+                              : 'bg-amber-400'
                         }`}
                       />
                       <span className="font-semibold text-white truncate">{p.label}</span>
@@ -1028,8 +1043,8 @@ export const SettingsModal: React.FC<Props> = ({
                           <span>{loginBusy ? 'Opening…' : 'Sign in'}</span>
                         </button>
                       ) : null}
-                      <span className="text-[11px] text-slate-400">
-                        {p.available ? 'Detected' : 'Not found'}
+                      <span className="text-[11px] text-slate-400" title={p.connection?.message}>
+                        {providerConnectionLabel(p)}
                       </span>
                     </div>
                   </div>

@@ -1158,10 +1158,6 @@ export class CliRunner {
     );
   }
 
-  prewarmStatuses(): void {
-    void this.getProviderStatuses().catch(() => {});
-  }
-
   private browserBridgeStarting: Promise<void> | null = null;
 
   /**
