@@ -94,6 +94,8 @@ import {
   UsageAnalyticsService,
 } from './usageAnalytics';
 import { ContextInspectorService } from './contextInspector';
+import { ClaudeAccountsService, parseClaudeAccountAction } from './claudeAccounts';
+import { MAIN_CLAUDE_ACCOUNT } from '../shared/claudeAccounts';
 import { getClaudeUsage, peekClaudeUsage, setLiveClaudeUsageProvider } from '../src/services/claudeUsage';
 import { liveClaudeRoadmapQuota } from './roadmap/quota';
 import { LimitLog } from './limitLog';
@@ -260,6 +262,8 @@ function clearStaleRateLimit(provider: ProviderId, why: string): void {
 function clearRateLimitAfterGoodTurn(sessionId: string | undefined): void {
   const s = sessionId ? store.getSession(sessionId) : undefined;
   if (!s || s.status === 'rate_limited' || s.status === 'error') return;
+  // A good turn on an added Claude account says nothing about this PC's login.
+  if (s.provider === 'claude' && s.claudeAccountId) return;
   const lastAssistant = [...s.messages].reverse().find((m) => m.role === 'assistant');
   if (!lastAssistant || lastAssistant.isError) return;
   clearStaleRateLimit(s.provider, 'a turn succeeded');
@@ -381,6 +385,30 @@ function refreshCodexUsage(): void {
 store.setSessionBusyCheck((sessionId) => runner.isSessionBusy(sessionId));
 // Claude limits come from an idle live Claude process when one exists (OAuth endpoint otherwise)
 setLiveClaudeUsageProvider(() => runner.requestLiveClaudeUsage());
+// Added Claude accounts: each its own Claude Code config folder, signed in through the CLI itself.
+const claudeAccounts = new ClaudeAccountsService({
+  dataDir: store.getDataDir(),
+  getSettings: () => store.getSettings(),
+  updateSettings: (patch) => store.updateSettings(patch),
+  sessions: () => store.getSnapshot().sessions,
+  getSession: (id) => store.getSessionSummary(id) ?? undefined,
+  isBusy: (id) => runner.isSessionBusy(id) || runner.getBackgroundTaskCount(id) > 0,
+  releaseIdle: (id) => runner.releaseIdleProcess(id),
+  saveSession: (session) => {
+    store.scheduleSave();
+    broadcast({ type: 'session-updated', session });
+  },
+  resolveLaunch: async () => (await resolveProviderBinary('claude', store.getSettings().customCliPaths.claude))?.launch ?? null,
+  liveUsage: (id) => runner.requestLiveClaudeUsage(5000, id),
+  // Straight to the windows, not broadcast(): that also reaches paired phones, and this holds emails.
+  onChanged: () => {
+    const { claudeAccounts: list, defaultClaudeAccountId } = store.getSettings();
+    rendererEvents.push({ type: 'claude-accounts-changed', claudeAccounts: list, defaultClaudeAccountId });
+  },
+});
+/** Plan limits of the account a Claude session runs on. */
+const claudeLimitsFor = async (session: Session) =>
+  (await (session.claudeAccountId ? claudeAccounts.getUsage(session.claudeAccountId) : getClaudeUsage())).limits;
 const limitLog = new LimitLog(() => store.getDataDir());
 /** Also catches what other apps spend while Chud Code is open, for `npm run limit:report`. */
 const logClaudeLimits = (): void => {
@@ -393,13 +421,12 @@ const logClaudeLimits = (): void => {
   );
 };
 // Claude-desktop-compatible session tools (ccd_session / ccd_session_mgmt), served in-process.
-const getClaudeLimitsForTools = async () => (await getClaudeUsage()).limits;
 const getLocalGeminiBarsForTools = async () =>
   (await analytics.getAnalytics({ timeframe: '90d', providerFilter: 'all', projectFilter: 'all' })).limits.filter(
     (b) => b.provider === 'antigravity' || b.provider === 'gemini'
   );
 sessionMgmt = new SessionMgmtService(store, runner, broadcast, {
-  getClaudeLimits: getClaudeLimitsForTools,
+  getClaudeLimits: claudeLimitsFor,
   // Local tracking plus the latest `agy usage` reading (getAnalytics may run `agy usage`, never `agy -p`).
   getLocalGeminiBars: getLocalGeminiBarsForTools,
   getCodexModels: () => codexService.getModels().map((m) => m.id),
@@ -441,7 +468,7 @@ autoResume = new AutoResumeService({
     session.provider === 'codex'
       ? // account/rateLimits/read runs no model turn.
         codexLimitsForAutoResume(await codexService.refreshRateLimits(0))
-      : (await getClaudeUsage()).limits,
+      : claudeLimitsFor(session),
   emit: broadcast,
 });
 runner.setAutoResumeHooks({
@@ -1498,6 +1525,8 @@ function registerIpcHandlers(): void {
       model: req.targetModel,
       effort: from.effort,
       permissionMode: from.permissionMode,
+      // A handoff continues the same work, so it stays on the same Claude account.
+      claudeAccountId: from.claudeAccountId ?? null,
     });
     broadcast({ type: 'session-created', session: next });
     // Queue the handoff prompt immediately if target CLI is available; otherwise pre-populate as system note
@@ -1522,6 +1551,26 @@ function registerIpcHandlers(): void {
   handle('usage:import-claude', () => importClaudeLocalHistory(store));
   handle('usage:analytics', (_e, req: UsageAnalyticsRequest) => analytics.getAnalytics(req));
   handle('claude:usage', () => getClaudeUsage());
+  handle('claude-accounts:list', (_e, force?: boolean) => claudeAccounts.list(force === true));
+  handle('claude-accounts:act', async (event, raw: unknown) => {
+    const action = parseClaudeAccountAction(raw);
+    if (!action) return { ok: false, error: 'Unsupported action.', accounts: await claudeAccounts.list() };
+    if (action.type !== 'add' || !action.existingFolder) return claudeAccounts.act(action);
+    const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+    const picked = win
+      ? await dialog.showOpenDialog(win, { title: "Select the account's Claude config folder", properties: ['openDirectory', 'showHiddenFiles'] })
+      : null;
+    if (!picked || picked.canceled || !picked.filePaths[0]) return { ok: false, accounts: await claudeAccounts.list() };
+    return claudeAccounts.act(action, picked.filePaths[0]);
+  });
+  handle('claude-accounts:usage', (_e, id: unknown, force?: boolean) =>
+    id === MAIN_CLAUDE_ACCOUNT ? getClaudeUsage() : claudeAccounts.getUsage(String(id || 'unknown'), force === true)
+  );
+  handle('session:set-claude-account', (_e, sessionId: unknown, id: unknown) =>
+    typeof sessionId === 'string' && typeof id === 'string'
+      ? claudeAccounts.setSessionAccount(sessionId, id)
+      : { ok: false, error: 'Unsupported action.' }
+  );
   handle('antigravity:open-usage', () => analytics.openAntigravityUsage());
   handle('antigravity:save-usage', (_e, input: GeminiManualUsageInput) =>
     analytics.saveGeminiManualUsage(input)
@@ -1547,6 +1596,9 @@ function registerIpcHandlers(): void {
   handle('voice:delete-models', () => deleteVoiceModels(voiceModelsDir));
   handle('settings:update', (_e, patch: Partial<AppSettings>) => {
     const safePatch: Partial<AppSettings> = { ...patch };
+    // Changed only through claude-accounts:act.
+    delete safePatch.claudeAccounts;
+    delete safePatch.defaultClaudeAccountId;
     if ('raidenPreferredPermissions' in safePatch && typeof safePatch.raidenPreferredPermissions !== 'boolean') delete safePatch.raidenPreferredPermissions;
     if ('raidenControlEnabled' in safePatch && typeof safePatch.raidenControlEnabled !== 'boolean') delete safePatch.raidenControlEnabled;
     if ('projectGroups' in safePatch) safePatch.projectGroups = sanitizeProjectGroups(safePatch.projectGroups);

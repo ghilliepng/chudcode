@@ -83,6 +83,7 @@ interface StoreLike {
     effort?: Session['effort'];
     codexEffort?: string;
     permissionMode?: Session['permissionMode'];
+    claudeAccountId?: string | null;
   }): Session;
   scheduleSave(): void;
 }
@@ -520,6 +521,8 @@ export class RoadmapService {
       // The fork launches workers in full-access mode; Chud Code's highest offered mode is "auto",
       // and GPT sessions also get Full access (no sandbox) as the fork's Codex workers had.
       permissionMode: 'auto',
+      // The roadmap's quota checks read this PC's Claude login, so its workers run on it too.
+      claudeAccountId: null,
     });
     session.roadmapTask = input.link;
     session.cwd = input.worktree.path;

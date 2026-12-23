@@ -40,6 +40,8 @@ import {
   XCircle,
   X,
 } from 'lucide-react';
+import { ClaudeAccountPicker } from './ClaudeAccountPicker';
+import { MAIN_CLAUDE_ACCOUNT, accountForNewSession, canChangeClaudeAccount, claudeAccountProblem } from '../../shared/claudeAccounts';
 import type {
   AppSettings,
   BackgroundTaskInfo,
@@ -233,6 +235,8 @@ interface Props {
       effort: EffortLevel;
       ultracode?: boolean;
       permissionMode: PermissionMode;
+      /** Claude account picked for this chat; unset = the default for new chats. */
+      claudeAccountId?: string;
       attachments?: ChatFileAttachment[];
     }
   ) => Promise<void>;
@@ -2066,6 +2070,11 @@ interface ChatComposerProps {
   sessionEffort?: EffortLevel;
   sessionUltracode?: boolean;
   sessionPermissionMode?: PermissionMode;
+  sessionClaudeAccountId?: string;
+  /** The chat has started, so its Claude account is fixed. */
+  claudeAccountLocked: boolean;
+  claudeAccounts?: AppSettings['claudeAccounts'];
+  defaultClaudeAccountId?: string;
   sessionCodexEffort?: string;
   sessionCodexServiceTier?: string;
   sessionCodexFullAccess?: boolean;
@@ -2120,6 +2129,10 @@ const ChatComposer = React.memo<ChatComposerProps>(function ChatComposer({
   sessionEffort,
   sessionUltracode,
   sessionPermissionMode,
+  sessionClaudeAccountId,
+  claudeAccountLocked,
+  claudeAccounts,
+  defaultClaudeAccountId,
   sessionCodexEffort,
   sessionCodexServiceTier,
   sessionCodexFullAccess,
@@ -2185,7 +2198,9 @@ const ChatComposer = React.memo<ChatComposerProps>(function ChatComposer({
   // Ultracode is picked per chat, so a new chat always starts with it off.
   const [draftUltracode, setDraftUltracode] = useState(false);
   const [draftMode, setDraftMode] = useState<PermissionMode>(defaultDraftConfig.permissionMode);
-  const [openMenu, setOpenMenu] = useState<'model' | 'mode' | null>(null);
+  const [openMenu, setOpenMenu] = useState<'model' | 'mode' | 'account' | null>(null);
+  /** Account picked for the next new chat only (null: the default for new chats). */
+  const [draftClaudeAccount, setDraftClaudeAccount] = useState<string | null>(null);
   // Full access (GPT chats): the one-line confirm shown in the picker, and the chats that already confirmed it.
   const [fullAccessAsk, setFullAccessAsk] = useState(false);
   const fullAccessConfirmedRef = useRef<Set<string>>(new Set());
@@ -2573,6 +2588,13 @@ const ChatComposer = React.memo<ChatComposerProps>(function ChatComposer({
     activeProvider === 'codex'
       ? `${codexPersistentOn ? '∞ ' : ''}${codexEffortLabel(activeCodexEffort || '')}${codexFastOn ? ' · Fast' : ''}`
       : `${formatEffortLabel(activeEffort, activeProvider)}${ultracodeOn ? ' · Ultracode' : ''}`;
+  const accountSettings = useMemo(() => ({ claudeAccounts, defaultClaudeAccountId }), [claudeAccounts, defaultClaudeAccountId]);
+  // A picked account that was removed meanwhile no longer counts as a choice.
+  const draftAccountChoice =
+    draftClaudeAccount && (draftClaudeAccount === MAIN_CLAUDE_ACCOUNT || !claudeAccountProblem(accountSettings, draftClaudeAccount))
+      ? draftClaudeAccount
+      : undefined;
+  const activeClaudeAccountId = hasSession ? sessionClaudeAccountId : accountForNewSession(accountSettings, undefined, draftAccountChoice);
   const activeMode: PermissionMode = hasSession ? (sessionPermissionMode || 'auto') : draftMode;
   // "Full access" is a GPT chat's own setting (not a mode a new chat or the defaults can hold).
   const fullAccessOffered = hasSession && activeProvider === 'codex';
@@ -2896,9 +2918,11 @@ const ChatComposer = React.memo<ChatComposerProps>(function ChatComposer({
               effort: draftEffort,
               ultracode: ultracodeOn,
               permissionMode: draftMode,
+              claudeAccountId: draftAccountChoice,
               attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
             });
             setDraftUltracode(false);
+            setDraftClaudeAccount(null);
           }
         } catch (err) {
           onSendingError(err instanceof Error ? err.message : String(err));
@@ -2946,9 +2970,11 @@ const ChatComposer = React.memo<ChatComposerProps>(function ChatComposer({
           effort: draftEffort,
           ultracode: ultracodeOn,
           permissionMode: draftMode,
+          claudeAccountId: draftAccountChoice,
           attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
         });
         setDraftUltracode(false);
+        setDraftClaudeAccount(null);
       }
     } catch (err) {
       onSendingError(err instanceof Error ? err.message : String(err));
@@ -3409,6 +3435,26 @@ const ChatComposer = React.memo<ChatComposerProps>(function ChatComposer({
               </div>
             )}
           </div>
+
+          {activeProvider === 'claude' && (
+            <ClaudeAccountPicker
+              settings={accountSettings}
+              accountId={activeClaudeAccountId}
+              locked={claudeAccountLocked}
+              open={openMenu === 'account'}
+              onToggle={() => setOpenMenu((m) => (m === 'account' ? null : 'account'))}
+              onPick={(id) => {
+                setOpenMenu(null);
+                if (!sessionId) setDraftClaudeAccount(id);
+                else {
+                  void window.commandDeck
+                    .setSessionClaudeAccount(sessionId, id)
+                    .then((res) => onSendingError(res.ok ? null : res.error || "The account couldn't be changed."))
+                    .catch(() => onSendingError("The account couldn't be changed."));
+                }
+              }}
+            />
+          )}
 
           {/* Permission Mode Selector */}
           <div className="relative">
@@ -4620,6 +4666,10 @@ const ChatCanvasInner: React.FC<Props> = ({
           sessionEffort={session?.effort}
           sessionUltracode={session?.ultracode}
           sessionPermissionMode={session?.permissionMode}
+          sessionClaudeAccountId={session?.claudeAccountId}
+          claudeAccountLocked={Boolean(session && !canChangeClaudeAccount(session))}
+          claudeAccounts={settings.claudeAccounts}
+          defaultClaudeAccountId={settings.defaultClaudeAccountId}
           sessionCodexEffort={session?.codexEffort}
           sessionCodexServiceTier={session?.codexServiceTier}
           sessionCodexFullAccess={session?.codexFullAccess}
