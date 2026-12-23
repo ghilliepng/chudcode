@@ -1214,9 +1214,14 @@ export interface DotsState {
   /** The signed-in user's own Dot name read from the official view; '' while unknown. */
   dotName: string;
   callStatus: DotsCallStatus;
+  /**
+   * A confirmed call whose mute and hang-up controls have been missing for several seconds. With callStatus
+   * 'unknown' the call can no longer be confirmed either: it may still be live, and must not be shown as ended.
+   */
+  callControlsLost?: boolean;
   muted: boolean;
   timerText: string;
-  /** Epoch ms anchored only when callStatus === 'active' is verified (reconciled with official timer). */
+  /** Epoch ms anchored only when an active call is verified (reconciled with official timer); kept while callControlsLost. */
   callStartedAt?: number;
   controls: DotsBridgeControls;
   url: string;

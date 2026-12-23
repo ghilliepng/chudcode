@@ -45,6 +45,7 @@ export function dotShortcutTitle(s: {
 export type DotsCompactMode =
   | 'embed-failed'
   | 'active-call'
+  | 'call-controls-lost'
   | 'ready'
   | 'connecting'
   | 'sign-in'
@@ -73,6 +74,16 @@ export function deriveDotsCompactPresentation(
     return {
       mode: 'embed-failed',
       subtitle: 'Unavailable',
+      isConnecting: false,
+      canStartCall: false,
+    };
+  }
+
+  // Checked before sign-in/connecting: a call that may still be running must never look like it ended.
+  if (dotsState.callControlsLost) {
+    return {
+      mode: 'call-controls-lost',
+      subtitle: dotsState.callStatus === 'active' ? verifiedTimerDisplay || '00:00' : 'Call may be on',
       isConnecting: false,
       canStartCall: false,
     };

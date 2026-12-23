@@ -56,17 +56,21 @@ import {
   isCallTimerText,
   isDotsPageUrl,
   isDotsSafeNavUrl,
+  isOnCall,
+  nextCallTrack,
   nextDotName,
+  NO_CALL,
   parseDotNameFromProfileLabel,
   reconcileCallStartedAt,
   safeDotsUrlForLog,
   sanitizeDotsBounds,
   type DotsBounds,
+  type DotsCallRead,
+  type DotsCallTrack,
 } from './dotsPolicy';
 import type {
   DotsBridgeActionResult,
   DotsCallAction,
-  DotsCallStatus,
   DotsFallbackResult,
   DotsState,
 } from '../shared/types';
@@ -126,8 +130,9 @@ function buildIsVisibleFnJs(viewHidden: boolean): string {
  * Queries ONLY the allowlisted call control aria-labels, the timer inside the call controls header,
  * and the Dot's profile label ("Open <Name>’s profile"). Never reads chat history, message text,
  * inputs, cookies, or storage, and never screenshots/crops the page.
+ * `hidden` names why matching call controls aren't usable, from a fixed list of words (diagnostics only).
  */
-function buildReadScopedStateJs(viewHidden: boolean): string {
+export function buildReadScopedStateJs(viewHidden: boolean): string {
   return `(() => {
   ${buildIsVisibleFnJs(viewHidden)}
   const info = (el) => ({
@@ -139,6 +144,17 @@ function buildReadScopedStateJs(viewHidden: boolean): string {
     const list = Array.from(document.querySelectorAll(sel)).filter(isVisible);
     return { count: list.length, el: list.length === 1 ? list[0] : null };
   };
+  const whyHidden = (el) => {
+    if (el.closest('[aria-hidden="true"]')) return 'aria-hidden';
+    if (el.closest('[inert]')) return 'inert';
+    if (el.closest('[hidden]')) return 'hidden';
+    const s = getComputedStyle(el);
+    if (s.display === 'none' || s.visibility === 'hidden') return 'css';
+    if (s.pointerEvents === 'none') return 'no-pointer';
+    return 'size-or-opacity';
+  };
+  const hiddenReasons = (sel) =>
+    Array.from(document.querySelectorAll(sel)).filter((el) => !isVisible(el)).slice(0, 4).map(whyHidden);
 
   const startP = pickUnique(${JSON.stringify(ALLOWLISTED_SELECTORS.start)});
   const muteP = pickUnique(${JSON.stringify(ALLOWLISTED_SELECTORS['toggle-mute'])});
@@ -171,6 +187,11 @@ function buildReadScopedStateJs(viewHidden: boolean): string {
     end: endP.el ? { found: true, count: endP.count, ...info(endP.el) } : { found: false, count: endP.count, disabled: false, label: '' },
     timerText,
     profileLabel,
+    hidden: {
+      start: hiddenReasons(${JSON.stringify(ALLOWLISTED_SELECTORS.start)}),
+      mute: hiddenReasons(${JSON.stringify(ALLOWLISTED_SELECTORS['toggle-mute'])}),
+      end: hiddenReasons(${JSON.stringify(ALLOWLISTED_SELECTORS.end)}),
+    },
   };
 })()`;
 }
@@ -276,6 +297,7 @@ interface ScopedUiRead {
   end: { found: boolean; count: number; disabled: boolean; label: string };
   timerText: string;
   profileLabel: string;
+  hidden?: { start: string[]; mute: string[]; end: string[] };
 }
 
 interface DotsImageHitTarget {
@@ -306,6 +328,9 @@ export class DotsService {
   private actionInFlight = false;
   private syncTimer: NodeJS.Timeout | null = null;
   private syncPromise: Promise<DotsState> | null = null;
+  private call: DotsCallTrack = NO_CALL;
+  /** Bumped when the page is replaced or a call action succeeds, so a read from before that is dropped. */
+  private readGen = 0;
   private readinessWatchGen = 0;
   private readinessWatchInFlight = false;
   private viewCreatedAt = 0;
@@ -573,6 +598,8 @@ export class DotsService {
       }
     });
     wc.on('did-navigate', (_e, url, httpResponseCode) => {
+      // A new page (unlike did-navigate-in-page) ends any call the old one was running.
+      this.pageReplaced();
       if (httpResponseCode >= 200 && httpResponseCode < 400) {
         this.patchState({ embedFailed: false, errorMessage: undefined });
       }
@@ -603,6 +630,7 @@ export class DotsService {
     wc.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL, isMainFrame) => {
       if (!isMainFrame || errorCode === -3) return;
       this.cancelReadinessWatch();
+      this.pageReplaced();
       this.deps.log?.(`main-frame load failed code=${errorCode} desc=${errorDescription} url=${safeDotsUrlForLog(validatedURL)}`);
       this.patchState({
         loading: false,
@@ -616,13 +644,11 @@ export class DotsService {
       if (details.reason === 'clean-exit') return;
       this.cancelReadinessWatch();
       this.deps.log?.(`render-process-gone reason=${details.reason} exitCode=${details.exitCode}`);
+      this.pageReplaced();
       this.patchState({
         loading: false,
         hydrating: false,
         audible: false,
-        callStatus: 'unknown',
-        callStartedAt: undefined,
-        timerText: '',
         embedFailed: true,
         errorMessage: `Embedded Dots view stopped (${details.reason}).`,
       });
@@ -1013,13 +1039,84 @@ export class DotsService {
       this.syncTimer = setInterval(() => {
         if (!this.view || this.view.webContents.isDestroyed()) return;
         if (this.actionInFlight) return;
+        // The previous read never came back (busy page): that is a missed read, not proof the call is still on.
+        if (this.syncPromise && isOnCall(this.call)) this.applyCall(null, 'read pending');
         const readName = this.state.onDotsPage && !this.state.dotName && this.nameReadsLeft > 0;
-        if (this.widgetActive || this.state.callStatus === 'active' || this.state.audible || readName) {
+        if (this.widgetActive || isOnCall(this.call) || this.state.audible || readName) {
           if (readName) this.nameReadsLeft -= 1;
           void this.syncBridgeState();
         }
       }, 1000);
     }
+  }
+
+  /** The page that could be running a call is gone. */
+  private pageReplaced(): void {
+    this.readGen += 1;
+    this.syncPromise = null;
+    this.call = NO_CALL;
+    this.patchState({
+      callStatus: 'unknown',
+      callControlsLost: false,
+      muted: false,
+      timerText: '',
+      callStartedAt: undefined,
+      controls: { canStart: false, canMute: false, canEnd: false },
+    });
+  }
+
+  /**
+   * Moves the call state on by one read; null = the page couldn't be read. Returns what to publish.
+   * Without a read the controls are off: nothing may be clicked that wasn't just seen.
+   */
+  private callPatch(snap: ScopedUiRead | null, why: string, now = Date.now()): Partial<DotsState> {
+    const read: DotsCallRead | null = snap && {
+      start: snap.start.count,
+      mute: snap.mute.count,
+      end: snap.end.count,
+      usable: (snap.mute.found && !snap.mute.disabled) || (snap.end.found && !snap.end.disabled),
+    };
+    const prev = this.call;
+    const next = nextCallTrack(prev, read, now);
+    this.call = next;
+
+    const describe = (kind: 'start' | 'mute' | 'end') =>
+      `${kind}=${snap?.[kind].count ?? '-'}${snap?.hidden?.[kind].length ? `[${snap.hidden[kind].join(',')}]` : ''}`;
+    const detail = `${describe('end')} ${describe('mute')} ${describe('start')} viewVisible=${this.appliedVisible} audible=${this.state.audible}`;
+    if (next.missingSince !== undefined && prev.missingSince === undefined) {
+      this.deps.log?.(`call-controls missing (${why}) ${detail}`);
+    } else if (next.controlsLost && !prev.controlsLost) {
+      this.deps.log?.(`call-controls lost (${why}) status=${next.status} ${detail}`);
+    } else if (prev.missingSince !== undefined && next.missingSince === undefined) {
+      this.deps.log?.(`call-controls back status=${next.status} afterMs=${now - prev.missingSince}`);
+    }
+
+    const onCall = isOnCall(next);
+    const officialTimer = snap && isCallTimerText(snap.timerText) ? snap.timerText.trim() : '';
+    const callStartedAt =
+      next.status === 'active'
+        ? reconcileCallStartedAt(this.state.callStartedAt, officialTimer || undefined, now)
+        : onCall
+          ? this.state.callStartedAt
+          : undefined;
+    const muted = snap?.mute.found ? deriveMutedState(snap.mute.label, snap.mute.ariaPressed) : null;
+    return {
+      callStatus: next.status,
+      callControlsLost: next.controlsLost,
+      muted: onCall ? (muted ?? this.state.muted) : false,
+      timerText:
+        next.status === 'active' ? officialTimer || formatCallTimer(Math.floor((now - (callStartedAt ?? now)) / 1000)) : '',
+      callStartedAt,
+      controls: {
+        canStart: next.status === 'idle' && Boolean(snap?.start.found && !snap.start.disabled),
+        canMute: next.status === 'active' && Boolean(snap?.mute.found && !snap.mute.disabled),
+        canEnd: next.status === 'active' && Boolean(snap?.end.found && !snap.end.disabled),
+      },
+    };
+  }
+
+  private applyCall(snap: ScopedUiRead | null, why: string): void {
+    this.patchState(this.callPatch(snap, why));
   }
 
   private stopSyncTimer(): void {
@@ -1037,21 +1134,23 @@ export class DotsService {
     const audible = wc.isCurrentlyAudible();
 
     if (!onDotsPage) {
+      // An in-page move away from /dots leaves the page, and so a call, running. Its controls aren't read there.
+      const callState = this.callPatch(null, 'off /dots');
       this.patchState({
         onDotsPage: false,
         // Preserve hydrating while initial navigation to /dots is still in flight (e.g. about:blank -> /dots).
         hydrating: this.state.loading ? this.state.hydrating : false,
         audible,
-        dotName: nextDotName(this.state.dotName, null, { onDotsPage: false, loading: this.state.loading }),
-        callStatus: 'unknown',
-        muted: false,
-        timerText: '',
-        callStartedAt: undefined,
-        controls: { canStart: false, canMute: false, canEnd: false },
+        dotName: nextDotName(this.state.dotName, null, {
+          onDotsPage: false,
+          loading: this.state.loading || isOnCall(this.call),
+        }),
+        ...callState,
       });
       return this.getState();
     }
 
+    const gen = this.readGen;
     const run = (async (): Promise<DotsState> => {
       try {
         const tExec0 = Date.now();
@@ -1063,28 +1162,11 @@ export class DotsService {
         if (execMs >= 60) {
           this.deps.log?.(`sync-bridge-slow execMs=${execMs}`);
         }
+        if (gen !== this.readGen) return this.getState();
         const now = Date.now();
-        let callStatus: DotsCallStatus = 'unknown';
-        let muted = this.state.muted;
-        if (snap.end.found || snap.mute.found) {
-          callStatus = 'active';
-          const derivedMuted = snap.mute.found ? deriveMutedState(snap.mute.label, snap.mute.ariaPressed) : null;
-          if (derivedMuted !== null) muted = derivedMuted;
-        } else if (snap.start.found) {
-          callStatus = 'idle';
-          muted = false;
-        }
-
+        const callState = this.callPatch(snap, 'on /dots', now);
+        const callStatus = callState.callStatus;
         const parsedName = parseDotNameFromProfileLabel(snap.profileLabel);
-        const officialTimer = isCallTimerText(snap.timerText) ? snap.timerText.trim() : '';
-        const callStartedAt =
-          callStatus === 'active'
-            ? reconcileCallStartedAt(this.state.callStartedAt, officialTimer || undefined, now)
-            : undefined;
-        const timerText =
-          callStatus === 'active'
-            ? officialTimer || formatCallTimer(Math.floor((now - (callStartedAt ?? now)) / 1000))
-            : '';
 
         if (callStatus !== 'unknown' && !this.firstReadyLogged && this.viewCreatedAt > 0) {
           this.firstReadyLogged = true;
@@ -1101,20 +1183,13 @@ export class DotsService {
           hydrating: callStatus !== 'unknown' ? false : this.state.hydrating,
           audible,
           dotName: nextDotName(this.state.dotName, parsedName, { onDotsPage: true, loading: this.state.loading }),
-          callStatus,
-          muted,
-          timerText,
-          callStartedAt,
-          controls: {
-            canStart: snap.start.found && !snap.start.disabled,
-            canMute: snap.mute.found && !snap.mute.disabled,
-            canEnd: snap.end.found && !snap.end.disabled,
-          },
+          ...callState,
         });
       } catch {
-        // ignore transient page reload errors
+        // A failed read (e.g. mid-reload) says nothing about the call
+        if (gen === this.readGen && isOnCall(this.call)) this.applyCall(null, 'read failed');
       } finally {
-        this.syncPromise = null;
+        if (gen === this.readGen) this.syncPromise = null;
       }
       return this.getState();
     })();
@@ -1270,13 +1345,18 @@ export class DotsService {
       const bridgeTotalMs = Date.now() - tStart;
       // Commit verified state atomically with matching controls (timer starts ONLY after active call is verified!)
       if (res?.ok) {
+        this.readGen += 1;
+        this.syncPromise = null;
         const now = Date.now();
         if (action === 'toggle-mute' && typeof res.muted === 'boolean') {
-          this.patchState({ callStatus: 'active', muted: res.muted });
+          this.call = { status: 'active', controlsLost: false };
+          this.patchState({ callStatus: 'active', callControlsLost: false, muted: res.muted });
         } else if (action === 'start') {
           const startedAt = this.state.callStartedAt ?? now;
+          this.call = { status: 'active', controlsLost: false };
           this.patchState({
             callStatus: 'active',
+            callControlsLost: false,
             hydrating: false,
             muted: false,
             callStartedAt: startedAt,
@@ -1284,8 +1364,10 @@ export class DotsService {
             controls: { canStart: false, canMute: true, canEnd: true },
           });
         } else if (action === 'end') {
+          this.call = { status: 'idle', controlsLost: false };
           this.patchState({
             callStatus: 'idle',
+            callControlsLost: false,
             hydrating: false,
             muted: false,
             callStartedAt: undefined,
@@ -1522,6 +1604,9 @@ export class DotsService {
     }
     this.view = null;
     this.attachedWindow = null;
+    this.readGen += 1;
+    this.syncPromise = null;
+    this.call = NO_CALL;
     this.state = {
       ...this.state,
       mounted: false,
@@ -1531,6 +1616,7 @@ export class DotsService {
       audible: false,
       onDotsPage: false,
       callStatus: 'unknown',
+      callControlsLost: false,
       muted: false,
       timerText: '',
       callStartedAt: undefined,
@@ -1550,6 +1636,7 @@ export class DotsService {
       next.onDotsPage !== this.state.onDotsPage ||
       next.dotName !== this.state.dotName ||
       next.callStatus !== this.state.callStatus ||
+      Boolean(next.callControlsLost) !== Boolean(this.state.callControlsLost) ||
       next.muted !== this.state.muted ||
       next.timerText !== this.state.timerText ||
       next.callStartedAt !== this.state.callStartedAt ||

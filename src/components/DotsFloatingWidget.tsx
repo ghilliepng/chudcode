@@ -489,6 +489,16 @@ export const DotsFloatingWidget: React.FC<Props> = ({
                 Retry
               </button>
             </div>
+          ) : compact.mode === 'call-controls-lost' ? (
+            <button
+              type="button"
+              onClick={() => onSetExpanded(true)}
+              className="floating-theme-pill-btn w-full h-[42px] rounded-full flex items-center justify-center gap-2 text-[13px] font-medium transition-colors"
+              title="Mute and hang-up can't be used from here right now. Your call may still be running: open the official view to mute or end it."
+            >
+              <Phone className="w-4 h-4" />
+              <span>Open Call Controls</span>
+            </button>
           ) : isCallActive ? (
             <div className="flex items-center gap-2.5">
               <button

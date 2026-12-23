@@ -4,6 +4,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import type { DotsCallStatus } from '../shared/types';
 
 export const DOTS_URL = 'https://chatgpt.com/dots';
 export const DOTS_PARTITION = 'persist:chud-dots';
@@ -125,6 +126,59 @@ export function reconcileCallStartedAt(
     return Math.abs(localSec - officialSec) >= 2 ? officialStart : prevStartedAt;
   }
   return prevStartedAt !== undefined ? prevStartedAt : nowMs;
+}
+
+/** How long a confirmed call survives reads that show no usable call control. */
+export const CALL_CONTROLS_GRACE_MS = 5000;
+/** How long Start call must stay visible (with no call control) before a confirmed call counts as ended. */
+export const CALL_IDLE_CONFIRM_MS = 800;
+
+export interface DotsCallTrack {
+  status: DotsCallStatus;
+  /** See DotsState.callControlsLost. */
+  controlsLost: boolean;
+  /** When usable call controls were first missed, or Start call first seen, during a confirmed call. */
+  missingSince?: number;
+  idleSince?: number;
+}
+
+export const NO_CALL: DotsCallTrack = { status: 'unknown', controlsLost: false };
+
+/** Visible controls of each kind in one read, and whether mute or hang-up can be operated. null = the page couldn't be read. */
+export interface DotsCallRead {
+  start: number;
+  mute: number;
+  end: number;
+  usable: boolean;
+}
+
+export function isOnCall(track: DotsCallTrack): boolean {
+  return track.status === 'active' || track.controlsLost;
+}
+
+/**
+ * Next call state after a read of the official page. Only real controls start or end a call here:
+ * a missing button is not evidence that a confirmed call ended, and it never makes a call look active.
+ */
+export function nextCallTrack(prev: DotsCallTrack, read: DotsCallRead | null, nowMs: number): DotsCallTrack {
+  const onCall = isOnCall(prev);
+  // Several matching hang-up buttons still prove a call, though none of them may be clicked.
+  // Several mute buttons only do so during a call that was already confirmed.
+  const callVisible = read !== null && (read.end > 0 || read.mute === 1 || (onCall && read.mute > 0));
+
+  if (!callVisible && read !== null && read.start > 0) {
+    if (!onCall) return { status: 'idle', controlsLost: false };
+    const idleSince = prev.idleSince ?? nowMs;
+    return nowMs - idleSince >= CALL_IDLE_CONFIRM_MS
+      ? { status: 'idle', controlsLost: false }
+      : { ...prev, idleSince };
+  }
+  if (callVisible && read?.usable) return { status: 'active', controlsLost: false };
+  if (!callVisible && !onCall) return NO_CALL;
+
+  const missingSince = prev.missingSince ?? nowMs;
+  const controlsLost = prev.controlsLost || nowMs - missingSince >= CALL_CONTROLS_GRACE_MS;
+  return { status: callVisible || !controlsLost ? 'active' : 'unknown', controlsLost, missingSince };
 }
 
 /** Derives muted boolean from the real verified mute/unmute button's accessible label & aria-pressed. */
