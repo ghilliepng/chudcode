@@ -1,0 +1,657 @@
+/**
+ * Shared types and pure logic for the dedicated Pull Requests view, remote PR status mapping,
+ * persisted project filter selection, and conflict-resolution prompt/guardrails.
+ */
+import {
+  derivePrDisplayState,
+  isValidPrUrl,
+  type PullRequestDisplayState,
+  type ProjectGitWorkflowMode,
+} from './gitActions';
+import type { Phase, RoadmapPrConflictRepair } from './roadmap';
+
+export type PullRequestMergeability =
+  | 'mergeable'
+  | 'conflicting'
+  | 'checking'
+  | 'unknown'
+  | 'not_applicable';
+
+export type PullRequestChecksState = 'passing' | 'failing' | 'pending' | 'none' | 'unknown';
+
+export interface PullRequestChecksSummary {
+  state: PullRequestChecksState;
+  total: number;
+  passed: number;
+  failed: number;
+  pending: number;
+}
+
+export type PullRequestStateFilter = 'open' | 'merged' | 'closed' | 'all';
+
+export type PullRequestSourceStatusKind =
+  | 'ready'
+  | 'no_git'
+  | 'no_remote'
+  | 'not_github'
+  | 'gh_missing'
+  | 'gh_unauthenticated'
+  | 'error';
+
+export interface ProjectPullRequestSourceStatus {
+  projectId: string;
+  projectName: string;
+  projectPath: string;
+  gitWorkflowMode: ProjectGitWorkflowMode;
+  status: PullRequestSourceStatusKind;
+  repoSlug?: string;
+  remoteUrl?: string;
+  error?: string;
+  prCount: number;
+  openCount: number;
+  conflictingCount: number;
+  fetchedAt?: string;
+  fromCache?: boolean;
+  backoffUntil?: string;
+  /** Other configured project IDs pointing at the same GitHub repository slug. */
+  sharedWithProjectIds?: string[];
+}
+
+export interface PullRequestWorkerMatch {
+  /** True only when an exact original Chud Code worker exists on the PR head branch and is ready to receive dispatch. */
+  canResolve: boolean;
+  /** True when a valid original worker was found (even if currently busy or repair already in flight). */
+  hasWorker: boolean;
+  workerSessionId?: string;
+  workerTitle?: string;
+  workerProvider?: string;
+  workerModel?: string;
+  workerActivity?: string;
+  workerCwd?: string;
+  workerBranch?: string;
+  workerHeadSha?: string;
+  /** Clear human-readable reason whenever Resolve conflicts is disabled. */
+  disabledReason?: string;
+}
+
+export interface PullRequestTaskLink {
+  projectId: string;
+  taskId: string;
+  taskTitle: string;
+  phase: Phase;
+  note?: string;
+  queueReason?: string;
+  reviewThreadId?: string;
+  previousReviewThreadId?: string;
+  reviewedCommit?: string;
+  localReviewFailedCommit?: string;
+  /** True only when a fresh independent review has passed for a local commit different from the remote PR headOid. */
+  hasFreshReviewedCommitForPr: boolean;
+  conflictRepair?: RoadmapPrConflictRepair;
+  reviewHistoryCount: number;
+}
+
+export interface PullRequestItem {
+  /** Stable identifier `${repoSlug.toLowerCase()}#${number}` */
+  id: string;
+  projectId: string;
+  projectName: string;
+  matchedProjectIds: string[];
+  repoSlug: string;
+  number: number;
+  url: string;
+  title: string;
+  state: 'open' | 'closed' | 'merged';
+  isDraft: boolean;
+  reviewDecision?: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | '' | null;
+  displayState: PullRequestDisplayState;
+  headRefName: string;
+  baseRefName: string;
+  headRefOid?: string;
+  authorLogin?: string;
+  updatedAt?: string;
+  createdAt?: string;
+  mergedAt?: string;
+  closedAt?: string;
+  mergeableRaw?: string;
+  mergeStateStatus?: string;
+  mergeability: PullRequestMergeability;
+  mergeabilityDetail?: string;
+  checks: PullRequestChecksSummary;
+  taskLink?: PullRequestTaskLink;
+  workerMatch: PullRequestWorkerMatch;
+  /** True when the existing Update PR confirmation flow should be surfaced (after fresh passed review on updated commit). */
+  canUpdatePr: boolean;
+  /** Explains why Update PR is held (e.g. awaiting fresh review of local commit). */
+  updatePrBlockedReason?: string;
+}
+
+export interface PullRequestsListRequest {
+  /** Specific project ID, or 'all' / omitted for all configured projects. */
+  projectId?: string;
+  /** Bypass cache and backoff for an explicit user refresh. */
+  force?: boolean;
+}
+
+export interface PullRequestsListResponse {
+  ok: boolean;
+  fetchedAt: string;
+  projects: ProjectPullRequestSourceStatus[];
+  pullRequests: PullRequestItem[];
+  ghAvailable: boolean;
+  ghAuthenticated: boolean;
+  error?: string;
+}
+
+export interface ResolvePrConflictsRequest {
+  projectId: string;
+  prNumber: number;
+  prUrl: string;
+  headBranch: string;
+  baseBranch: string;
+  expectedHeadOid?: string;
+  expectedWorkerSessionId: string;
+  taskId?: string;
+  confirmed: boolean;
+}
+
+export interface ResolvePrConflictsResult {
+  ok: boolean;
+  workerSessionId?: string;
+  taskId?: string;
+  alreadyInProgress?: boolean;
+  error?: string;
+  errorKind?:
+    | 'confirmation_required'
+    | 'not_conflicting'
+    | 'pr_closed'
+    | 'no_worker'
+    | 'reviewer_rejected'
+    | 'branch_mismatch'
+    | 'protected_branch'
+    | 'worker_busy'
+    | 'duplicate_in_flight'
+    | 'dispatch_failed'
+    | 'unknown';
+}
+
+// ── Remote mergeability & checks mapping ────────────────────────────────────────────────────────
+
+/**
+ * Maps GitHub's `mergeable` and `mergeStateStatus` into an explicit mergeability state.
+ * NEVER treats UNKNOWN, checking, empty, or unrecognized values as a conflict.
+ */
+export function mapRemoteMergeability(input: {
+  state: 'open' | 'closed' | 'merged';
+  mergeable?: unknown;
+  mergeStateStatus?: unknown;
+}): { mergeability: PullRequestMergeability; detail?: string } {
+  if (input.state !== 'open') {
+    return { mergeability: 'not_applicable' };
+  }
+  const mergeable = typeof input.mergeable === 'string' ? input.mergeable.trim().toUpperCase() : '';
+  const mergeState = typeof input.mergeStateStatus === 'string' ? input.mergeStateStatus.trim().toUpperCase() : '';
+
+  // Only verified GitHub conflict states map to 'conflicting'.
+  if (mergeable === 'CONFLICTING' || mergeState === 'DIRTY') {
+    return { mergeability: 'conflicting', detail: 'Merge conflicts with base branch' };
+  }
+
+  // Explicitly distinguish GitHub's lazy UNKNOWN / computing state from conflict.
+  if (mergeable === 'UNKNOWN' || mergeState === 'UNKNOWN') {
+    return { mergeability: 'checking', detail: 'GitHub is checking mergeability' };
+  }
+
+  if (mergeable === 'MERGEABLE') {
+    if (mergeState === 'BEHIND') {
+      return { mergeability: 'mergeable', detail: 'Behind base branch (no conflicts reported)' };
+    }
+    if (mergeState === 'BLOCKED') {
+      return { mergeability: 'mergeable', detail: 'Merge blocked by branch rules or required checks' };
+    }
+    if (mergeState === 'UNSTABLE') {
+      return { mergeability: 'mergeable', detail: 'No conflicts (failing or unstable checks)' };
+    }
+    if (mergeState === 'DRAFT') {
+      return { mergeability: 'mergeable', detail: 'Draft PR (no conflicts reported)' };
+    }
+    return { mergeability: 'mergeable', detail: 'No conflicts with base branch' };
+  }
+
+  if (mergeState === 'CLEAN' || mergeState === 'HAS_HOOKS') {
+    return { mergeability: 'mergeable', detail: 'No conflicts with base branch' };
+  }
+  if (mergeState === 'BEHIND') {
+    return { mergeability: 'mergeable', detail: 'Behind base branch (no conflicts reported)' };
+  }
+  if (mergeState === 'BLOCKED') {
+    return { mergeability: 'mergeable', detail: 'Merge blocked by branch rules or required checks' };
+  }
+  if (mergeState === 'UNSTABLE') {
+    return { mergeability: 'mergeable', detail: 'No conflicts (failing or unstable checks)' };
+  }
+  if (mergeState === 'DRAFT') {
+    return { mergeability: 'unknown', detail: 'Draft PR — mergeability not reported' };
+  }
+
+  return { mergeability: 'unknown', detail: 'Mergeability status unknown' };
+}
+
+const FAILING_CHECK_CONCLUSIONS = new Set([
+  'FAILURE',
+  'TIMED_OUT',
+  'ACTION_REQUIRED',
+  'STARTUP_FAILURE',
+  'CANCELLED',
+  'STALE',
+  'ERROR',
+]);
+const PASSING_CHECK_CONCLUSIONS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+const PENDING_CHECK_STATUSES = new Set(['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQUESTED', 'EXPECTED']);
+
+/** Summarizes GitHub's `statusCheckRollup` array without inventing passing status for unknowns. */
+export function mapStatusCheckRollup(raw: unknown): PullRequestChecksSummary {
+  if (raw === undefined || raw === null) {
+    return { state: 'unknown', total: 0, passed: 0, failed: 0, pending: 0 };
+  }
+  if (!Array.isArray(raw)) {
+    return { state: 'unknown', total: 0, passed: 0, failed: 0, pending: 0 };
+  }
+  if (raw.length === 0) {
+    return { state: 'none', total: 0, passed: 0, failed: 0, pending: 0 };
+  }
+
+  let passed = 0;
+  let failed = 0;
+  let pending = 0;
+  let unrecognized = 0;
+
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') {
+      unrecognized++;
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const conclusion = typeof rec.conclusion === 'string' ? rec.conclusion.trim().toUpperCase() : '';
+    const status = typeof rec.status === 'string' ? rec.status.trim().toUpperCase() : '';
+    const state = typeof rec.state === 'string' ? rec.state.trim().toUpperCase() : '';
+
+    if (FAILING_CHECK_CONCLUSIONS.has(conclusion) || FAILING_CHECK_CONCLUSIONS.has(state)) {
+      failed++;
+    } else if (PENDING_CHECK_STATUSES.has(status) || PENDING_CHECK_STATUSES.has(state)) {
+      pending++;
+    } else if (PASSING_CHECK_CONCLUSIONS.has(conclusion) || PASSING_CHECK_CONCLUSIONS.has(state)) {
+      passed++;
+    } else if (status === 'COMPLETED' && !conclusion) {
+      unrecognized++;
+    } else {
+      unrecognized++;
+    }
+  }
+
+  const total = raw.length;
+  let rollupState: PullRequestChecksState;
+  if (failed > 0) rollupState = 'failing';
+  else if (pending > 0) rollupState = 'pending';
+  else if (unrecognized > 0 && passed === 0) rollupState = 'unknown';
+  else if (passed > 0 && unrecognized === 0) rollupState = 'passing';
+  else rollupState = 'unknown';
+
+  return { state: rollupState, total, passed, failed, pending };
+}
+
+export interface RawGhListedPr {
+  number?: unknown;
+  url?: unknown;
+  title?: unknown;
+  state?: unknown;
+  isDraft?: unknown;
+  reviewDecision?: unknown;
+  headRefName?: unknown;
+  baseRefName?: unknown;
+  headRefOid?: unknown;
+  mergeable?: unknown;
+  mergeStateStatus?: unknown;
+  statusCheckRollup?: unknown;
+  author?: { login?: unknown } | null;
+  updatedAt?: unknown;
+  createdAt?: unknown;
+  mergedAt?: unknown;
+  closedAt?: unknown;
+}
+
+export interface ParsedGhListedPr {
+  number: number;
+  url: string;
+  title: string;
+  state: 'open' | 'closed' | 'merged';
+  isDraft: boolean;
+  reviewDecision?: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | '' | null;
+  displayState: PullRequestDisplayState;
+  headRefName: string;
+  baseRefName: string;
+  headRefOid?: string;
+  authorLogin?: string;
+  updatedAt?: string;
+  createdAt?: string;
+  mergedAt?: string;
+  closedAt?: string;
+  mergeableRaw?: string;
+  mergeStateStatus?: string;
+  mergeability: PullRequestMergeability;
+  mergeabilityDetail?: string;
+  checks: PullRequestChecksSummary;
+}
+
+export function parseGhListedPr(raw: RawGhListedPr | null | undefined): ParsedGhListedPr | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const num = typeof raw.number === 'number' ? raw.number : Number(raw.number);
+  const url = typeof raw.url === 'string' ? raw.url.trim() : '';
+  const stateRaw = String(raw.state || '').toLowerCase();
+  if (!Number.isFinite(num) || num <= 0 || !isValidPrUrl(url)) return null;
+  if (stateRaw !== 'open' && stateRaw !== 'closed' && stateRaw !== 'merged') return null;
+
+  const isDraft = raw.isDraft === true;
+  const reviewDecision =
+    raw.reviewDecision === 'APPROVED' ||
+    raw.reviewDecision === 'CHANGES_REQUESTED' ||
+    raw.reviewDecision === 'REVIEW_REQUIRED'
+      ? raw.reviewDecision
+      : raw.reviewDecision === '' || raw.reviewDecision === null
+        ? raw.reviewDecision
+        : undefined;
+
+  const mergeableRaw = typeof raw.mergeable === 'string' && raw.mergeable.trim() ? raw.mergeable.trim() : undefined;
+  const mergeStateStatus =
+    typeof raw.mergeStateStatus === 'string' && raw.mergeStateStatus.trim() ? raw.mergeStateStatus.trim() : undefined;
+  const { mergeability, detail: mergeabilityDetail } = mapRemoteMergeability({
+    state: stateRaw,
+    mergeable: mergeableRaw,
+    mergeStateStatus,
+  });
+
+  const authorLogin =
+    raw.author && typeof raw.author === 'object' && typeof raw.author.login === 'string' && raw.author.login.trim()
+      ? raw.author.login.trim()
+      : undefined;
+
+  return {
+    number: num,
+    url,
+    title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : `PR #${num}`,
+    state: stateRaw,
+    isDraft,
+    ...(reviewDecision !== undefined ? { reviewDecision } : {}),
+    displayState: derivePrDisplayState({ state: stateRaw, isDraft, reviewDecision }),
+    headRefName: typeof raw.headRefName === 'string' ? raw.headRefName.trim() : '',
+    baseRefName: typeof raw.baseRefName === 'string' ? raw.baseRefName.trim() : '',
+    ...(typeof raw.headRefOid === 'string' && raw.headRefOid.trim() ? { headRefOid: raw.headRefOid.trim() } : {}),
+    ...(authorLogin ? { authorLogin } : {}),
+    ...(typeof raw.updatedAt === 'string' && raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
+    ...(typeof raw.createdAt === 'string' && raw.createdAt ? { createdAt: raw.createdAt } : {}),
+    ...(typeof raw.mergedAt === 'string' && raw.mergedAt ? { mergedAt: raw.mergedAt } : {}),
+    ...(typeof raw.closedAt === 'string' && raw.closedAt ? { closedAt: raw.closedAt } : {}),
+    ...(mergeableRaw ? { mergeableRaw } : {}),
+    ...(mergeStateStatus ? { mergeStateStatus } : {}),
+    mergeability,
+    ...(mergeabilityDetail ? { mergeabilityDetail } : {}),
+    checks: mapStatusCheckRollup(raw.statusCheckRollup),
+  };
+}
+
+// ── Persisted project filter & view filtering ───────────────────────────────────────────────────
+
+export const PULL_REQUESTS_ALL_PROJECTS = 'all';
+export const PULL_REQUESTS_PROJECT_FILTER_STORAGE_KEY = 'chudcode:pull-requests-selected-project:v1';
+export const PULL_REQUESTS_STATE_FILTER_STORAGE_KEY = 'chudcode:pull-requests-state-filter:v1';
+
+interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+function getDefaultStorage(): StorageLike | null {
+  try {
+    return (globalThis as { localStorage?: StorageLike }).localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function readPullRequestsProjectFilter(storage: StorageLike | null = getDefaultStorage()): string {
+  try {
+    const saved = storage?.getItem(PULL_REQUESTS_PROJECT_FILTER_STORAGE_KEY)?.trim();
+    return saved || PULL_REQUESTS_ALL_PROJECTS;
+  } catch {
+    return PULL_REQUESTS_ALL_PROJECTS;
+  }
+}
+
+export function savePullRequestsProjectFilter(
+  projectId: string,
+  storage: StorageLike | null = getDefaultStorage()
+): void {
+  try {
+    const clean = projectId.trim() || PULL_REQUESTS_ALL_PROJECTS;
+    storage?.setItem(PULL_REQUESTS_PROJECT_FILTER_STORAGE_KEY, clean);
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
+/**
+ * Resolves the active Pull Requests project filter without resetting a saved project back to "all"
+ * while projects are still loading/hydrating at startup.
+ */
+export function resolvePullRequestsProjectFilter(
+  savedProjectId: string,
+  projects: readonly { id: string }[],
+  hydrated = true
+): string {
+  if (!savedProjectId || savedProjectId === PULL_REQUESTS_ALL_PROJECTS) {
+    return PULL_REQUESTS_ALL_PROJECTS;
+  }
+  if (!hydrated || projects.length === 0) {
+    return savedProjectId;
+  }
+  return projects.some((p) => p.id === savedProjectId) ? savedProjectId : PULL_REQUESTS_ALL_PROJECTS;
+}
+
+export function readPullRequestsStateFilter(
+  storage: StorageLike | null = getDefaultStorage()
+): PullRequestStateFilter {
+  try {
+    const saved = storage?.getItem(PULL_REQUESTS_STATE_FILTER_STORAGE_KEY);
+    if (saved === 'open' || saved === 'merged' || saved === 'closed' || saved === 'all') {
+      return saved;
+    }
+  } catch {
+    // ignore
+  }
+  return 'open';
+}
+
+export function savePullRequestsStateFilter(
+  state: PullRequestStateFilter,
+  storage: StorageLike | null = getDefaultStorage()
+): void {
+  try {
+    storage?.setItem(PULL_REQUESTS_STATE_FILTER_STORAGE_KEY, state);
+  } catch {
+    // ignore
+  }
+}
+
+export interface PullRequestFilterCounts {
+  all: number;
+  open: number;
+  merged: number;
+  closed: number;
+  conflicting: number;
+  needsAttention: number;
+  readyToUpdate: number;
+}
+
+export function isPullRequestNeedsAttention(pr: PullRequestItem): boolean {
+  if (pr.state !== 'open') return false;
+  if (pr.mergeability === 'conflicting') return true;
+  if (pr.displayState === 'changes_requested') return true;
+  if (pr.checks.state === 'failing') return true;
+  const repairStatus = pr.taskLink?.conflictRepair?.status;
+  if (repairStatus === 'blocked' || repairStatus === 'ready_to_update') return true;
+  if (pr.taskLink?.phase === 'blocked' || pr.taskLink?.phase === 'changes requested') return true;
+  return false;
+}
+
+export function countPullRequestStates(items: readonly PullRequestItem[]): PullRequestFilterCounts {
+  let open = 0;
+  let merged = 0;
+  let closed = 0;
+  let conflicting = 0;
+  let needsAttention = 0;
+  let readyToUpdate = 0;
+  for (const pr of items) {
+    if (pr.state === 'open') {
+      open++;
+      if (pr.mergeability === 'conflicting') conflicting++;
+      if (isPullRequestNeedsAttention(pr)) needsAttention++;
+      if (pr.canUpdatePr) readyToUpdate++;
+    } else if (pr.state === 'merged') {
+      merged++;
+    } else if (pr.state === 'closed') {
+      closed++;
+    }
+  }
+  return {
+    all: items.length,
+    open,
+    merged,
+    closed,
+    conflicting,
+    needsAttention,
+    readyToUpdate,
+  };
+}
+
+export function filterPullRequests(
+  items: readonly PullRequestItem[],
+  opts: {
+    projectId: string;
+    stateFilter: PullRequestStateFilter;
+    onlyConflicting?: boolean;
+    onlyNeedsAttention?: boolean;
+    searchQuery?: string;
+  }
+): PullRequestItem[] {
+  const q = (opts.searchQuery || '').trim().toLowerCase();
+  const filtered = items.filter((pr) => {
+    if (
+      opts.projectId !== PULL_REQUESTS_ALL_PROJECTS &&
+      pr.projectId !== opts.projectId &&
+      !pr.matchedProjectIds.includes(opts.projectId)
+    ) {
+      return false;
+    }
+    if (opts.stateFilter !== 'all' && pr.state !== opts.stateFilter) return false;
+    if (opts.onlyConflicting && !(pr.state === 'open' && pr.mergeability === 'conflicting')) return false;
+    if (opts.onlyNeedsAttention && !isPullRequestNeedsAttention(pr)) return false;
+    if (q) {
+      const hay = [
+        `#${pr.number}`,
+        pr.title,
+        pr.headRefName,
+        pr.baseRefName,
+        pr.repoSlug,
+        pr.projectName,
+        pr.authorLogin || '',
+        pr.taskLink?.taskId || '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  // Sort: open actionable items first (ready to update / conflicts / changes requested / failing checks), then most recently updated.
+  const priorityRank = (pr: PullRequestItem): number => {
+    if (pr.state !== 'open') return pr.state === 'merged' ? 50 : 60;
+    if (pr.canUpdatePr) return 1;
+    if (pr.taskLink?.conflictRepair?.status === 'in_progress' || pr.taskLink?.conflictRepair?.status === 'reviewing') return 2;
+    if (pr.mergeability === 'conflicting') return 3;
+    if (pr.displayState === 'changes_requested' || pr.taskLink?.phase === 'changes requested') return 4;
+    if (pr.checks.state === 'failing') return 5;
+    if (pr.displayState === 'approved') return 6;
+    if (pr.isDraft) return 8;
+    return 7;
+  };
+
+  return [...filtered].sort((a, b) => {
+    const rankDiff = priorityRank(a) - priorityRank(b);
+    if (rankDiff !== 0) return rankDiff;
+    const timeDiff = Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || '');
+    if (Number.isFinite(timeDiff) && timeDiff !== 0) return timeDiff;
+    return b.number - a.number;
+  });
+}
+
+// ── Conflict-resolution worker prompt ───────────────────────────────────────────────────────────
+
+export function buildConflictResolutionPrompt(input: {
+  prNumber: number;
+  prUrl: string;
+  repoSlug?: string;
+  headBranch: string;
+  baseBranch: string;
+  conflictHeadOid?: string;
+  task?: {
+    id: string;
+    title: string;
+    summary?: string;
+    acceptance: readonly string[];
+  };
+}): string {
+  const repoLabel = input.repoSlug ? ` in ${input.repoSlug}` : '';
+  const headOidLine = input.conflictHeadOid
+    ? `Current conflicting PR commit: \`${input.conflictHeadOid}\`.`
+    : '';
+  const lines: string[] = [
+    `GitHub Pull Request #${input.prNumber}${repoLabel} (${input.prUrl}) has verified merge conflicts between feature branch \`${input.headBranch}\` and target branch \`${input.baseBranch}\`.`,
+    headOidLine,
+    '',
+    'Resolve the conflicts in this exact worktree and branch by following every rule below:',
+    `1. Confirm you are checked out on exact feature branch \`${input.headBranch}\`. Never check out or modify \`${input.baseBranch}\` or any protected branch.`,
+    `2. Fetch the latest target branch: \`git fetch origin ${input.baseBranch}\`.`,
+    `3. Merge the latest target branch into \`${input.headBranch}\` using a normal merge: \`git merge origin/${input.baseBranch}\`. Do NOT rebase, do NOT amend/rewrite commits, and do NOT force-push.`,
+    `4. Resolve all merge conflicts carefully, preserving BOTH this PR's intended behavior and the latest \`${input.baseBranch}\` changes. If there is a genuine behavioral ambiguity or blocker that cannot be resolved safely without an owner decision, stop immediately, explain the exact conflict and decision needed, and do not guess.`,
+    '5. Run the relevant tests and build checks on the merged code and confirm they pass.',
+    `6. Commit the resolved merge on \`${input.headBranch}\` (do not modify ROADMAP.json).`,
+  ];
+
+  if (input.task) {
+    lines.push(
+      `7. Write fresh implementation evidence to the file returned by \`git rev-parse --git-path t3-report.json\` as JSON \`{"commit":"<full new HEAD>","criteria":[{"criterion":"...","evidence":"...","passed":true}],"remainingIssues":[],"artifacts":[]}\` using the exact new HEAD commit, exact original acceptance criteria for ${input.task.id} (${input.task.title}), and fresh post-merge test/build results. The Chud Code host review loop will automatically run an independent review on the new commit; do not start a separate reviewer yourself.`
+    );
+    if (input.task.acceptance.length > 0) {
+      lines.push('', `Original acceptance criteria for ${input.task.id}:`);
+      for (const criterion of input.task.acceptance) {
+        lines.push(`- ${criterion}`);
+      }
+    }
+  } else {
+    lines.push(
+      '7. Summarize the exact conflicts resolved, the new commit SHA, and the tests/build checks run so the owner can review and confirm Update PR.'
+    );
+  }
+
+  lines.push(
+    '',
+    'STRICT PROHIBITIONS:',
+    '- Do NOT run `git push` (no normal push and no force-push).',
+    '- Do NOT create, update, or merge any Pull Request.',
+    '- Do NOT deploy or modify any protected/target branch.',
+    '- Updating the PR will happen only after fresh independent review passes and the owner explicitly confirms Update PR.'
+  );
+
+  return lines.filter((line, idx) => !(line === '' && lines[idx - 1] === '')).join('\n');
+}

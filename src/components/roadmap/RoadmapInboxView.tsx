@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useOpenThread, useRoadmapHost, type EnvironmentProject } from "./roadmapHost";
-import { phaseOf, resetForNewChat, transition, type Job } from "../../../shared/roadmap";
+import { phaseOf, reopenPreservingLinks, transition, type Job } from "../../../shared/roadmap";
 import { formatPrStateLabel, type PullRequestDisplayState } from "../../../shared/gitActions";
 import { T, useGT, Var } from "./i18n";
 import {
@@ -9,7 +9,6 @@ import {
   ArrowUpRightIcon,
   CheckCircle2Icon,
   CheckIcon,
-  ClockIcon,
   ExternalLinkIcon,
   GitPullRequestIcon,
   InboxIcon,
@@ -28,9 +27,15 @@ export interface InboxEntry {
   readonly doc: ProjectRoadmapDocument;
   readonly task: RoadmapTask;
   readonly activity: string;
-  readonly bucket: "merge" | "remote_review" | "blocked" | "finished";
+  readonly bucket: "merge" | "blocked" | "finished";
 }
 
+/**
+ * Classifies roadmap tasks for the dashboard Review Inbox.
+ * Normal open/awaiting-remote-review PRs are passive waiting and live on the dedicated Pull Requests page,
+ * NOT in the Review Inbox. Inbox only holds decisions / action-required items (ready to merge/open/update PR,
+ * local review failures, blockers, changes requested, verified PR conflicts, or unreconciled finished threads).
+ */
 export function collectInboxEntries(
   projects: readonly EnvironmentProject[],
   docsByProject: Readonly<Record<string, ProjectRoadmapDocument>>,
@@ -47,7 +52,19 @@ export function collectInboxEntries(
         if (phase === "ready to merge") {
           entries.push({ project, doc, task, activity: act, bucket: "merge" });
         } else if (phase === "awaiting remote review") {
-          entries.push({ project, doc, task, activity: act, bucket: "remote_review" });
+          // Passive open/draft/approved/checking/unknown PRs belong on the dedicated Pull Requests page.
+          // Only verified conflicting PRs or remote changes_requested/closed blockers stay actionable here.
+          const pr = task.pullRequest;
+          const isActionablePrBlocker = Boolean(
+            pr &&
+              (pr.mergeability === "conflicting" ||
+                pr.state === "changes_requested" ||
+                pr.state === "closed" ||
+                pr.conflictRepair?.status === "blocked"),
+          );
+          if (isActionablePrBlocker) {
+            entries.push({ project, doc, task, activity: act, bucket: "blocked" });
+          }
         } else if (phase === "blocked" || phase === "changes requested") {
           entries.push({ project, doc, task, activity: act, bucket: "blocked" });
         } else if (
@@ -60,6 +77,26 @@ export function collectInboxEntries(
     }
   }
   return entries;
+}
+
+/** Counts passive awaiting-remote-review PR tasks across visible projects (for linking to the Pull Requests page). */
+export function countPassiveRemoteReviewPrs(
+  projects: readonly EnvironmentProject[],
+  docsByProject: Readonly<Record<string, ProjectRoadmapDocument>>,
+): number {
+  let count = 0;
+  for (const project of projects) {
+    const doc = docsByProject[`${project.environmentId}:${project.id}`];
+    if (!doc) continue;
+    for (const ms of doc.milestones) {
+      for (const task of ms.tasks) {
+        if (phaseOf(task) === "awaiting remote review" && task.pullRequest?.url) {
+          count++;
+        }
+      }
+    }
+  }
+  return count;
 }
 
 function prPillStyle(state: PullRequestDisplayState | undefined): string {
@@ -79,7 +116,8 @@ function prPillStyle(state: PullRequestDisplayState | undefined): string {
   }
 }
 
-const resetTaskForReopen = (job: Job) => resetForNewChat(job, "Reopened from Review Inbox");
+/** Non-destructive reopen: preserves original PR, worker thread, and review links whenever present. */
+export const reopenInboxTask = (job: Job) => reopenPreservingLinks(job, "Reopened from Review Inbox");
 
 function markTaskDone(job: Job) {
   delete job.queueReason;
@@ -117,9 +155,19 @@ export function RoadmapInboxView({
     .toSorted((a, b) => Date.parse(b.at) - Date.parse(a.at))[0];
 
   const mergeItems = entries.filter((e) => e.bucket === "merge");
-  const remoteReviewItems = entries.filter((e) => e.bucket === "remote_review");
   const blockedItems = entries.filter((e) => e.bucket === "blocked");
   const finishedItems = entries.filter((e) => e.bucket === "finished");
+  const passivePrCount = docs.reduce(
+    (sum, doc) =>
+      sum +
+      doc.milestones.reduce(
+        (msSum, ms) =>
+          msSum +
+          ms.tasks.filter((t) => phaseOf(t) === "awaiting remote review" && Boolean(t.pullRequest?.url)).length,
+        0,
+      ),
+    0,
+  );
 
   const openThread = (project: EnvironmentProject, threadId: string) => {
     openThreadById(threadId);
@@ -235,10 +283,25 @@ export function RoadmapInboxView({
                         />
                         <T>Refresh PR</T>
                       </Button>
-                      {task.pullRequest.state !== "merged" && task.pullRequest.state !== "closed" ? (
+                      {task.pullRequest.mergeability === "conflicting" && host.openPullRequests ? (
                         <Button
                           size="xs"
                           variant="outline"
+                          onClick={() => host.openPullRequests?.(project.id)}
+                          title={gt`Open Pull Requests view to resolve verified merge conflicts`}
+                        >
+                          <GitPullRequestIcon className="size-3" />
+                          <T>View in Pull Requests</T>
+                        </Button>
+                      ) : null}
+                      {task.pullRequest.state !== "merged" &&
+                      task.pullRequest.state !== "closed" &&
+                      task.pullRequest.conflictRepair?.status !== "in_progress" &&
+                      task.pullRequest.conflictRepair?.status !== "reviewing" &&
+                      (entry.bucket === "merge" || !task.localReviewFailedCommit) ? (
+                        <Button
+                          size="xs"
+                          variant={task.pullRequest.conflictRepair?.status === "ready_to_update" ? "default" : "outline"}
                           onClick={() =>
                             host.openTaskGitAction({
                               projectId: project.id,
@@ -284,8 +347,7 @@ export function RoadmapInboxView({
                       <T>Open thread</T>
                     </Button>
                   ) : null}
-                  {project.gitWorkflowMode !== "collaborative-pr" &&
-                  entry.bucket !== "remote_review" ? (
+                  {project.gitWorkflowMode !== "collaborative-pr" ? (
                     <Button
                       size="xs"
                       variant="secondary"
@@ -297,16 +359,22 @@ export function RoadmapInboxView({
                       <T>Mark done</T>
                     </Button>
                   ) : null}
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    disabled={saving}
-                    onClick={() => void onChangeTask(project, task, resetTaskForReopen)}
-                    title={gt`Clear error state and return task to Ready`}
-                  >
-                    <RotateCcwIcon className="size-3" />
-                    <T>Reopen</T>
-                  </Button>
+                  {!task.pullRequest?.url ? (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={saving}
+                      onClick={() => void onChangeTask(project, task, reopenInboxTask)}
+                      title={
+                        task.linkedThreadId || task.reviewThreadId
+                          ? gt`Clear blocker state while preserving original worker and review links`
+                          : gt`Clear error state and return task to Ready`
+                      }
+                    >
+                      <RotateCcwIcon className="size-3" />
+                      <T>Reopen</T>
+                    </Button>
+                  ) : null}
                 </div>
               </div>
             );
@@ -332,6 +400,14 @@ export function RoadmapInboxView({
                   Review Inbox · <Var>{entries.length}</Var>
                 </T>
               </div>
+              {host.openPullRequests ? (
+                <Button size="xs" variant="ghost" onClick={() => host.openPullRequests?.()}>
+                  <GitPullRequestIcon className="size-3.5" />
+                  <T>
+                    Pull Requests{passivePrCount > 0 ? ` · ${passivePrCount} awaiting review` : ""}
+                  </T>
+                </Button>
+              ) : null}
             </div>
             <div className="text-3xs text-muted-foreground tabular-nums">
               {latestHost && Date.now() - Date.parse(latestHost.at) < 120000 ? (
@@ -363,19 +439,13 @@ export function RoadmapInboxView({
             <div className="space-y-4">
               {renderSection(
                 gt`Ready to Merge / Open PR`,
-                gt`Reviewed tasks ready for local merge (solo) or Pull Request creation (collaborative PR)`,
+                gt`Reviewed tasks ready for local merge (solo), Pull Request creation, or owner-confirmed Update PR`,
                 <GitPullRequestIcon className="size-4 text-emerald-500" />,
                 mergeItems,
               )}
               {renderSection(
-                gt`Awaiting Remote Review`,
-                gt`Open Pull Requests waiting for remote reviewer approval and merge`,
-                <ClockIcon className="size-4 text-info" />,
-                remoteReviewItems,
-              )}
-              {renderSection(
                 gt`Blocked & Changes Requested`,
-                gt`Workers that hit an issue or need you to reopen / mark done`,
+                gt`Workers that hit an issue, failed local review, or have a verified PR blocker`,
                 <AlertTriangleIcon className="size-4 text-destructive" />,
                 blockedItems,
               )}

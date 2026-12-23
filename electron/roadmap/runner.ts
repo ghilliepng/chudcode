@@ -35,11 +35,20 @@ import {
 } from '../../shared/roadmapTaskChat';
 import { OPERATION_MS } from '../../shared/roadmapLoad';
 import { derivePrDisplayState } from '../../shared/gitActions';
+import { mapRemoteMergeability } from '../../shared/pullRequests';
 import { readRoadmap, saveRoadmap } from './store';
 import { git, admission, integrate, telemetry, type Config } from './host';
 import { commitLanding, mergeRefs, workerLanding, type Landing, type MergeRef } from './merged';
 import { prepareDelivery, checkDelivery, type PublishRequest, type Delivery, type PullRequestState } from './pullRequest';
-import { updateDelivery, consumeTicket, readLedger, ticketMatches, repairApprovalMatches, claimReviewRepair } from './approvals';
+import {
+  updateDelivery,
+  consumeTicket,
+  readLedger,
+  ticketMatches,
+  repairApprovalMatches,
+  claimReviewRepair,
+  conflictRepairApprovalMatches,
+} from './approvals';
 import { chargeEstimatedQuota } from './quota';
 import { normalizeReviewFindings } from './reviewFindings';
 
@@ -185,14 +194,38 @@ export interface ReconcilePrOptions {
   expectedBase?: string;
   expectedHead?: string;
   now?: string;
+  /** ISO timestamp when the remote PR snapshot read started; used to drop stale in-flight refresh races. */
+  snapshotStartedAt?: string;
   /** Legacy auto-published PR delivery kept `ready to merge` until merged for non-collaborative projects. */
   legacyPhase?: boolean;
+}
+
+function isLocalReviewFailureProtected(t: Job, snapshot: PullRequestState, workerHead?: string): boolean {
+  if (phaseOf(t) !== "changes requested") return false;
+  if (t.localReviewFailedCommit) return true;
+  if (t.pullRequest?.conflictRepair?.status === "blocked") return true;
+  const localCommit = t.report?.commit ?? workerHead;
+  if (
+    t.reviewThreadId &&
+    localCommit &&
+    t.reviewedCommit !== localCommit &&
+    snapshot.reviewDecision !== "CHANGES_REQUESTED"
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
  * Reconciles a task's `pullRequest` metadata and roadmap phase against live GitHub PR state.
  * Keeps tasks in `awaiting remote review` until actually merged, tracks draft/open/changes_requested/
  * approved/merged/closed states, and handles re-review and updated local/remote head SHAs accurately.
+ *
+ * Safety guards:
+ * - Never lets a stale refresh started before conflict repair overwrite active conflict repair.
+ * - Never lets an open remote PR refresh overwrite active local work (`running`, `verifying`, `blocked`),
+ *   active conflict repair (`in_progress`, `reviewing`, `ready_to_update`, `blocked`), local failed review
+ *   (`changes requested`), or a freshly reviewed local commit waiting for owner-confirmed Update PR.
  */
 export function reconcileTaskPullRequest(
   t: Job,
@@ -201,8 +234,32 @@ export function reconcileTaskPullRequest(
 ): boolean {
   const pr = t.pullRequest;
   if (!pr) return false;
-  const before = JSON.stringify({ phase: t.phase, status: t.status, note: t.note, pullRequest: t.pullRequest, finishedAt: t.finishedAt, integratedCommit: t.integratedCommit });
+  const before = JSON.stringify({
+    phase: t.phase,
+    status: t.status,
+    note: t.note,
+    pullRequest: t.pullRequest,
+    finishedAt: t.finishedAt,
+    integratedCommit: t.integratedCommit,
+    localReviewFailedCommit: t.localReviewFailedCommit,
+  });
   const now = options.now ?? new Date().toISOString();
+  const cr = pr.conflictRepair;
+  const snapshotStartedAt = options.snapshotStartedAt ?? snapshot.fetchedAt;
+
+  // Stale refresh race guard: if this PR read started before conflict repair began, never let it
+  // clobber the active repair state (unless GitHub already reports the PR merged).
+  if (
+    snapshot.state !== "merged" &&
+    cr?.startedAt &&
+    snapshotStartedAt &&
+    Number.isFinite(Date.parse(snapshotStartedAt)) &&
+    Number.isFinite(Date.parse(cr.startedAt)) &&
+    Date.parse(snapshotStartedAt) < Date.parse(cr.startedAt)
+  ) {
+    return false;
+  }
+
   const displayState = derivePrDisplayState({
     state: snapshot.state,
     isDraft: snapshot.isDraft,
@@ -216,6 +273,20 @@ export function reconcileTaskPullRequest(
   if (snapshot.headBranch) pr.headBranch = snapshot.headBranch;
   if (snapshot.baseBranch) pr.baseBranch = snapshot.baseBranch;
   if (snapshot.headOid) pr.headOid = snapshot.headOid;
+
+  if (snapshot.mergeability !== undefined) {
+    pr.mergeability = snapshot.mergeability;
+  } else if (snapshot.mergeable !== undefined || snapshot.mergeStateStatus !== undefined) {
+    pr.mergeability = mapRemoteMergeability({
+      state: snapshot.state,
+      mergeable: snapshot.mergeable,
+      mergeStateStatus: snapshot.mergeStateStatus,
+    }).mergeability;
+  } else if (snapshot.state !== "open") {
+    pr.mergeability = "not_applicable";
+  }
+  if (snapshot.mergeStateStatus) pr.mergeStateStatus = snapshot.mergeStateStatus;
+  if (snapshot.checksState) pr.checksState = snapshot.checksState;
 
   // When a newly committed local head has been pushed to the PR, record it as the latest submitted commit.
   if (options.workerHead && snapshot.headOid && options.workerHead === snapshot.headOid && pr.commit !== options.workerHead) {
@@ -231,45 +302,93 @@ export function reconcileTaskPullRequest(
     const baseOk = !expectedBase || !snapshot.baseBranch || snapshot.baseBranch === expectedBase;
     const headOk = !expectedHead || !snapshot.headBranch || snapshot.headBranch === expectedHead;
     if (baseOk && headOk) {
+      delete pr.conflictRepair;
+      delete t.localReviewFailedCommit;
       t.finishedAt = now;
       t.integratedCommit = snapshot.headOid || pr.commit;
       const label = snapshot.number ? `PR #${snapshot.number}` : "PR";
       transition(t, "done", `${label} merged into ${baseBranch}`, now);
     }
   } else if (snapshot.state === "closed") {
-    if (currentPhase !== "changes requested" || t.note !== "PR closed without merging") {
-      transition(t, "changes requested", "PR closed without merging", now);
+    if (currentPhase !== "running" && currentPhase !== "verifying") {
+      if (pr.conflictRepair) {
+        pr.conflictRepair = {
+          ...pr.conflictRepair,
+          status: "blocked",
+          reason: "PR closed without merging",
+          updatedAt: now,
+        };
+      }
+      if (currentPhase !== "changes requested" || t.note !== "PR closed without merging") {
+        transition(t, "changes requested", "PR closed without merging", now);
+      }
     }
   } else {
-    const hasUnpushedUpdates = Boolean(
-      options.workerHead && snapshot.headOid && options.workerHead !== snapshot.headOid,
+    // Check if an active conflict repair's resolved commit has now been pushed to the remote PR.
+    const repairPushedToRemote = Boolean(
+      cr?.resolvedCommit &&
+        snapshot.headOid &&
+        cr.resolvedCommit.toLowerCase() === snapshot.headOid.toLowerCase(),
     );
-    if (displayState === "changes_requested") {
-      const note = hasUnpushedUpdates
-        ? "PR changes requested — local fix commits ready to push for re-review"
-        : "PR changes requested by reviewer";
-      if (currentPhase !== "changes requested" || t.note !== note) {
-        transition(t, "changes requested", note, now);
-      }
-    } else {
-      const waitingPhase = options.legacyPhase ? "ready to merge" : "awaiting remote review";
-      const baseNote = options.legacyPhase
-        ? `PR opened to ${baseBranch}`
-        : displayState === "draft"
-          ? `Draft PR open to ${baseBranch}`
-          : displayState === "approved"
-            ? `PR approved; awaiting merge into ${baseBranch}`
-            : `PR awaiting remote review on ${baseBranch}`;
-      const note = hasUnpushedUpdates && !options.legacyPhase
-        ? `${baseNote} (local commits ready to push)`
-        : baseNote;
-      if (currentPhase !== waitingPhase || (!options.legacyPhase && t.note !== note)) {
-        transition(t, waitingPhase, note, now);
+    if (repairPushedToRemote && cr) {
+      pr.commit = cr.resolvedCommit!;
+      delete pr.conflictRepair;
+      delete t.localReviewFailedCommit;
+    }
+
+    const activeRepair = pr.conflictRepair;
+    const protectLocalPhase =
+      Boolean(activeRepair) ||
+      currentPhase === "running" ||
+      currentPhase === "verifying" ||
+      currentPhase === "blocked" ||
+      isLocalReviewFailureProtected(t, snapshot, options.workerHead) ||
+      Boolean(
+        currentPhase === "ready to merge" &&
+          t.reviewedCommit &&
+          snapshot.headOid &&
+          t.reviewedCommit.toLowerCase() !== snapshot.headOid.toLowerCase(),
+      );
+
+    if (!protectLocalPhase) {
+      const hasUnpushedUpdates = Boolean(
+        options.workerHead && snapshot.headOid && options.workerHead !== snapshot.headOid,
+      );
+      if (displayState === "changes_requested") {
+        const note = hasUnpushedUpdates
+          ? "PR changes requested — local fix commits ready to push for re-review"
+          : "PR changes requested by reviewer";
+        if (currentPhase !== "changes requested" || t.note !== note) {
+          transition(t, "changes requested", note, now);
+        }
+      } else {
+        const waitingPhase = options.legacyPhase ? "ready to merge" : "awaiting remote review";
+        const baseNote = options.legacyPhase
+          ? `PR opened to ${baseBranch}`
+          : displayState === "draft"
+            ? `Draft PR open to ${baseBranch}`
+            : displayState === "approved"
+              ? `PR approved; awaiting merge into ${baseBranch}`
+              : `PR awaiting remote review on ${baseBranch}`;
+        const note = hasUnpushedUpdates && !options.legacyPhase
+          ? `${baseNote} (local commits ready to push)`
+          : baseNote;
+        if (currentPhase !== waitingPhase || (!options.legacyPhase && t.note !== note)) {
+          transition(t, waitingPhase, note, now);
+        }
       }
     }
   }
 
-  const after = JSON.stringify({ phase: t.phase, status: t.status, note: t.note, pullRequest: t.pullRequest, finishedAt: t.finishedAt, integratedCommit: t.integratedCommit });
+  const after = JSON.stringify({
+    phase: t.phase,
+    status: t.status,
+    note: t.note,
+    pullRequest: t.pullRequest,
+    finishedAt: t.finishedAt,
+    integratedCommit: t.integratedCommit,
+    localReviewFailedCommit: t.localReviewFailedCommit,
+  });
   return before !== after;
 }
 
@@ -296,19 +415,30 @@ async function reconcileStandalonePrProjects(
       for (const t of m.tasks) {
         if (!t.pullRequest?.url) continue;
         const st = phaseOf(t);
-        if (st !== "awaiting remote review" && !(st === "changes requested" && t.pullRequest.state !== "closed" && t.pullRequest.state !== "merged")) {
+        if (
+          t.pullRequest.conflictRepair?.status === "in_progress" ||
+          t.pullRequest.conflictRepair?.status === "reviewing"
+        ) {
+          continue;
+        }
+        if (
+          st !== "awaiting remote review" &&
+          !(st === "changes requested" && !t.localReviewFailedCommit && t.pullRequest.state !== "closed" && t.pullRequest.state !== "merged")
+        ) {
           continue;
         }
         const worker = t.linkedThreadId ? await shell(t.linkedThreadId) : null;
-        if (active(worker)) continue;
+        const review = t.reviewThreadId ? await shell(t.reviewThreadId) : null;
+        if (active(worker) || active(review)) continue;
         const cwd = worker?.worktreePath && existsSync(worker.worktreePath) ? worker.worktreePath : project.workspaceRoot;
         const workerHead =
           worker?.worktreePath && existsSync(worker.worktreePath)
             ? await git(worker.worktreePath, "rev-parse", "HEAD").catch(() => undefined)
             : undefined;
+        const snapshotStartedAt = new Date().toISOString();
         const snapshot = await prState(t.pullRequest.url, cwd);
         if (!snapshot) continue;
-        if (reconcileTaskPullRequest(t, snapshot, { workerHead, now })) changed = true;
+        if (reconcileTaskPullRequest(t, snapshot, { workerHead, now, snapshotStartedAt })) changed = true;
       }
     }
     if (changed) {
@@ -417,25 +547,35 @@ export async function tick(
           review = await get(t.reviewThreadId);
         const receipt = t.startApproval ? ledger?.tickets[t.startApproval.token] : undefined;
         const forced = receipt?.forced === true;
+        const conflictRepairAllowed = conflictRepairApprovalMatches(ledger, root, t);
         const allowed =
-          policy.allowedTasks.includes(t.id) &&
-          (!!configPath ||
-            (!!receipt &&
-              receipt.root === root &&
-              receipt.id === t.id &&
-              !!receipt.worker &&
-              receipt.worker === t.linkedThreadId));
+          conflictRepairAllowed ||
+          (policy.allowedTasks.includes(t.id) &&
+            (!!configPath ||
+              (!!receipt &&
+                receipt.root === root &&
+                receipt.id === t.id &&
+                !!receipt.worker &&
+                receipt.worker === t.linkedThreadId)));
         if (!cfg.paused && t.queueReason === "Queue paused") {
           delete t.queueReason;
         }
         const state = phaseOf(t);
+        const activeConflictRepair =
+          t.pullRequest?.conflictRepair &&
+          (t.pullRequest.conflictRepair.status === "in_progress" ||
+            t.pullRequest.conflictRepair.status === "reviewing");
         // Reconcile collaborative / user-opened PRs before approval gating so remote review updates always flow.
+        // Never let remote refresh interrupt an active conflict repair or overwrite a local failed review.
         if (
           t.pullRequest?.url &&
+          !activeConflictRepair &&
+          !t.localReviewFailedCommit &&
           !active(worker) &&
           !active(review) &&
           (state === "awaiting remote review" ||
             (state === "changes requested" &&
+              t.pullRequest.conflictRepair?.status !== "blocked" &&
               t.pullRequest.state !== "closed" &&
               t.pullRequest.state !== "merged"))
         ) {
@@ -446,9 +586,10 @@ export async function tick(
               worker?.worktreePath && existsSync(worker.worktreePath)
                 ? await git(worker.worktreePath, "rev-parse", "HEAD").catch(() => undefined)
                 : undefined;
+            const snapshotStartedAt = new Date().toISOString();
             const snapshot = await prState(t.pullRequest.url, prCwd);
             if (snapshot) {
-              reconcileTaskPullRequest(t, snapshot, { workerHead, now });
+              reconcileTaskPullRequest(t, snapshot, { workerHead, now, snapshotStartedAt });
             }
           }
           continue;
@@ -472,9 +613,11 @@ export async function tick(
         if (active(worker) || active(review)) {
           busy.push(t);
           if (active(worker) && state !== "running") {
+            if (t.reviewThreadId) t.previousReviewThreadId = t.reviewThreadId;
             delete t.reviewThreadId;
             delete t.reviewedCommit;
             delete t.approvedCommit;
+            delete t.localReviewFailedCommit;
             delete t.report;
             transition(t, "running", "Worker resumed");
           } else if (active(review) && !active(worker) && state === "blocked") {
@@ -640,6 +783,7 @@ export async function tick(
         const published = receipt?.delivery;
         if (
           published?.url &&
+          !t.pullRequest?.conflictRepair &&
           receipt?.worker === t.linkedThreadId &&
           receipt?.root === root &&
           receipt.id === t.id &&
@@ -652,6 +796,7 @@ export async function tick(
             headBranch: published.branch,
             commit: published.publishing,
           };
+          const snapshotStartedAt = new Date().toISOString();
           const snapshot =
             prState && worker?.worktreePath ? await prState(published.url, worker.worktreePath) : null;
           if (snapshot) {
@@ -664,6 +809,7 @@ export async function tick(
               expectedBase: published.baseBranch,
               expectedHead: published.branch,
               now,
+              snapshotStartedAt,
               legacyPhase: !project.collaborativePr,
             });
           } else if (!project.collaborativePr && state !== "ready to merge") {
@@ -678,6 +824,31 @@ export async function tick(
           try {
             const dir = worker.worktreePath;
             const head = await git(dir, "rev-parse", "HEAD");
+            const cr = t.pullRequest?.conflictRepair;
+            if (cr && (cr.status === "in_progress" || cr.status === "reviewing")) {
+              // Fresh commit guard: conflict repair must produce a brand-new commit, never reusing
+              // the old conflicting commit or stale pre-conflict approval.
+              if (
+                head.toLowerCase() === cr.conflictHeadOid.toLowerCase() ||
+                (cr.previousCommit && head.toLowerCase() === cr.previousCommit.toLowerCase())
+              ) {
+                const reason =
+                  "Conflict resolution produced no new commit; open the worker to check what happened.";
+                cr.status = "blocked";
+                cr.reason = reason;
+                cr.updatedAt = now;
+                throw Error(reason);
+              }
+              if (
+                t.reviewedCommit &&
+                (t.reviewedCommit.toLowerCase() === cr.conflictHeadOid.toLowerCase() ||
+                  (cr.previousCommit && t.reviewedCommit.toLowerCase() === cr.previousCommit.toLowerCase()) ||
+                  t.reviewedCommit.toLowerCase() !== head.toLowerCase())
+              ) {
+                delete t.reviewedCommit;
+                delete t.approvedCommit;
+              }
+            }
             if (receipt?.repairs?.length && !t.reviewThreadId) {
               const tree = await git(dir, "rev-parse", "HEAD^{tree}");
               if (receipt.repairs.some(r => r.commit === head || r.tree === tree))
@@ -685,9 +856,11 @@ export async function tick(
             }
             if (t.reviewBase === head) throw Error("No implementation commit");
             if (t.report && t.report.commit !== head) {
+              if (t.reviewThreadId) t.previousReviewThreadId = t.reviewThreadId;
               delete t.reviewedCommit;
               delete t.approvedCommit;
               delete t.reviewThreadId;
+              delete t.localReviewFailedCommit;
               delete t.report;
               // The current commit may already have its own report on disk. Fall through and
               // verify it instead of stranding a completed worker in changes requested.
@@ -698,8 +871,12 @@ export async function tick(
               const issue = evidenceIssue({ ...t, report: data, reviewedCommit: head }, head);
               if (issue) throw Error(issue);
               t.report = data;
+              if (cr && cr.status === "in_progress") {
+                cr.resolvedCommit = head;
+                cr.updatedAt = now;
+              }
             }
-            if (!t.reviewThreadId && state !== "integrated") {
+            if (!t.reviewThreadId && state !== "integrated" && !cr) {
               const landed = await findMerge(root, merged, refs, t, worker, review);
               if (landed) {
                 t.integratedCommit = landed.sha;
@@ -735,14 +912,37 @@ export async function tick(
                   result.passed !== true ||
                   (await git(review.worktreePath, "rev-parse", "HEAD")) !== head
                 ) {
-                  transition(t, "changes requested", normalizeReviewFindings(result.findings).join("\n\n") || "Review failed");
+                  const findingsMsg = normalizeReviewFindings(result.findings).join("\n\n") || "Review failed";
+                  t.localReviewFailedCommit = head;
+                  if (cr) {
+                    cr.status = "blocked";
+                    cr.resolvedCommit = head;
+                    cr.reason = findingsMsg;
+                    cr.updatedAt = now;
+                  }
+                  transition(t, "changes requested", findingsMsg);
                   continue;
                 }
               }
               t.reviewedCommit = head;
+              delete t.localReviewFailedCommit;
               const issue = evidenceIssue(t, head);
               if (issue) throw Error(issue);
-              if (receipt?.delivery && receipt.origin && !project.collaborativePr) {
+              // Conflict repair on an existing PR NEVER auto-pushes or auto-merges:
+              // surface Update PR for explicit owner confirmation once fresh review passes.
+              if (cr && t.pullRequest) {
+                cr.status = "ready_to_update";
+                cr.resolvedCommit = head;
+                cr.updatedAt = now;
+                delete cr.reason;
+                const prLabel = t.pullRequest.number ? ` #${t.pullRequest.number}` : "";
+                const readyNote = `Conflict resolution passed independent review — ready to Update PR${prLabel}`;
+                if (state !== "ready to merge" || t.note !== readyNote) {
+                  transition(t, "ready to merge", readyNote, now);
+                }
+                continue;
+              }
+              if (receipt?.delivery && receipt.origin && !project.collaborativePr && !t.pullRequest) {
                 const d = receipt.delivery;
                 if (
                   !receipt.worker ||
@@ -889,6 +1089,11 @@ export async function tick(
             }
           } catch (err) {
             const msg = String(err).slice(0, 400);
+            if (t.pullRequest?.conflictRepair && t.pullRequest.conflictRepair.status !== "ready_to_update") {
+              t.pullRequest.conflictRepair.status = "blocked";
+              t.pullRequest.conflictRepair.reason = msg;
+              t.pullRequest.conflictRepair.updatedAt = now;
+            }
             if (state !== "blocked" || t.note !== msg) transition(t, "blocked", msg);
             continue;
           }
@@ -900,7 +1105,8 @@ export async function tick(
           }
           continue;
         }
-        if (!policy.allowedTasks.includes(t.id)) {
+        const isConflictRepairVerify = verify && conflictRepairAllowed;
+        if (!policy.allowedTasks.includes(t.id) && !isConflictRepairVerify) {
           t.queueReason = "Not enabled by host policy";
           continue;
         }
@@ -913,10 +1119,10 @@ export async function tick(
         queued.push({
           task: t,
           score,
-          stageRank: forced ? 3 : verify ? 1 : 0,
+          stageRank: forced || isConflictRepairVerify ? 3 : verify ? 1 : 0,
           run: async () => {
             if (!verify && held?.(project.id, t.id)) return "held";
-            if (cfg.paused && !forced) {
+            if (cfg.paused && !forced && !isConflictRepairVerify) {
               if (t.queueReason !== "Queue paused") {
                 t.queueReason = "Queue paused";
                 await save();
@@ -924,9 +1130,10 @@ export async function tick(
               return;
             }
             // No fixed number of tasks at once: the PC's live load (admission) decides.
-            const reason = forced
-              ? null
-              : (holdReason(t, local, busy) ?? admission(cfg, host, busy, t.resourceProfile));
+            const reason =
+              forced || isConflictRepairVerify
+                ? null
+                : (holdReason(t, local, busy) ?? admission(cfg, host, busy, t.resourceProfile));
             const model = verify ? t.verifier : t.model;
             const route = roadmapRoute(model);
             const paceBlocked =
@@ -943,7 +1150,7 @@ export async function tick(
                   ? "Waiting for positive pace delta vs target"
                   : !model || !route
                     ? "Model unavailable"
-                    : !forced && !(quota[model]! >= t.estimatedQuotaPercent)
+                    : !forced && !isConflictRepairVerify && !(quota[model]! >= t.estimatedQuotaPercent)
                       ? (Object.hasOwn(live, model) ? "Waiting for provider usage allowance" : "Waiting for estimated quota budget")
                     : !t.acceptance.length
                       ? "Define acceptance criteria"
@@ -978,6 +1185,12 @@ export async function tick(
             if (verify) {
               t.reviewThreadId = id;
               if (t.report) t.report.reviews = (t.report.reviews ?? 0) + 1;
+              if (t.pullRequest?.conflictRepair) {
+                t.pullRequest.conflictRepair.status = "reviewing";
+                t.pullRequest.conflictRepair.resolvedCommit = base;
+                t.pullRequest.conflictRepair.updatedAt = now;
+                delete t.pullRequest.conflictRepair.reason;
+              }
             } else {
               t.linkedThreadId = id;
               t.startedAt = now;
@@ -1026,7 +1239,7 @@ export async function tick(
                       " Unless this task or the project's rules have you get your own review and merge your own work, the server requests independent review."));
             try {
               if (!verify) await consumeTicket(approvalsPath, root, approvedTask, id, delivery);
-              else if (receipt?.delivery)
+              else if (receipt?.delivery && !t.pullRequest?.conflictRepair)
                 await updateDelivery(approvalsPath, root, t, (d) => {
                   if (d.publishing) throw Error("Already submitted");
                   d.review = { thread: id, head: base };

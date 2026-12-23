@@ -15,9 +15,17 @@ export function ReviewInbox({
   const tasks = doc.milestones.flatMap((m) => m.tasks);
   const pending = tasks.filter(
     (t) =>
-      ["blocked", "changes requested", "ready to merge", "awaiting remote review"].includes(phaseOf(t)) ||
+      ["blocked", "changes requested", "ready to merge"].includes(phaseOf(t)) ||
+      (phaseOf(t) === "awaiting remote review" &&
+        Boolean(
+          t.pullRequest &&
+            (t.pullRequest.mergeability === "conflicting" ||
+              t.pullRequest.state === "changes_requested" ||
+              t.pullRequest.state === "closed" ||
+              t.pullRequest.conflictRepair?.status === "blocked"),
+        )) ||
       (t.status === "done" && activity(t) === "active") ||
-      (t.status === "in-progress" && !["active", "draft"].includes(activity(t))),
+      (t.status === "in-progress" && phaseOf(t) !== "awaiting remote review" && !["active", "draft"].includes(activity(t))),
   );
   const h = doc.host;
   return (

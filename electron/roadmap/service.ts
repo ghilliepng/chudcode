@@ -46,7 +46,13 @@ import {
 import { sessionActivityWithDescendants } from '../../shared/roadmapSession';
 import type { RoadmapTaskLink } from '../../shared/roadmapTaskChat';
 import { applyAnswer, type RawRoadmap } from './answer';
-import { approvalPath, readLedger, registerStarts } from './approvals';
+import {
+  approvalPath,
+  clearConflictRepairApproval,
+  readLedger,
+  registerConflictRepairApproval,
+  registerStarts,
+} from './approvals';
 import { git, telemetry, type Telemetry } from './host';
 import { LoadSampler } from './loadSampler';
 import { PlanSync, type PlanSyncDeps } from './planSync';
@@ -804,6 +810,7 @@ export class RoadmapService {
       if (!t) return { ok: false, error: `Task ${taskId} was not found in ROADMAP.json.` };
       const now = new Date().toISOString();
       t.pullRequest = {
+        ...(t.pullRequest ?? {}),
         url: pr.url,
         number: pr.number,
         title: pr.title,
@@ -814,6 +821,9 @@ export class RoadmapService {
         state: pr.displayState,
         checkedAt: now,
       };
+      delete t.pullRequest.conflictRepair;
+      delete t.localReviewFailedCommit;
+      await clearConflictRepairApproval(this.approvalsFile, root, taskId).catch(() => {});
       reconcileTaskPullRequest(
         t,
         {
@@ -844,6 +854,221 @@ export class RoadmapService {
     return { ok: false, error: 'Could not update ROADMAP.json.' };
   }
 
+  /**
+   * Atomically marks PR conflict repair as in progress on the linked roadmap task before dispatching
+   * the original worker: preserves original PR link and prior review thread reference, invalidates
+   * stale review approval on the old conflicting commit, and registers host review-loop authorization.
+   */
+  async beginPrConflictRepair(input: {
+    projectId: string;
+    taskId: string;
+    workerId: string;
+    prNumber: number;
+    prUrl: string;
+    headBranch: string;
+    baseBranch: string;
+    conflictHeadOid: string;
+    previousCommit?: string;
+  }): Promise<{ ok: boolean; alreadyInProgress?: boolean; error?: string }> {
+    const root = this.projectRoot(input.projectId);
+    if (!root) return { ok: false, error: 'Unknown project.' };
+    const file = path.join(root, ROADMAP_FILE);
+    this.prCache.delete(input.prUrl);
+
+    for (let attempt = 1; attempt <= ANSWER_ATTEMPTS; attempt++) {
+      const raw = await readRoadmap(file);
+      if (!raw) return { ok: false, error: 'This project has no ROADMAP.json.' };
+      let doc: RoadmapDoc;
+      try {
+        doc = JSON.parse(raw) as RoadmapDoc;
+      } catch {
+        if (attempt >= ANSWER_ATTEMPTS) return { ok: false, error: 'ROADMAP.json is not valid JSON.' };
+        await new Promise((r) => setTimeout(r, 40 * attempt));
+        continue;
+      }
+      const t = tasksOf(doc).find((j) => j.id === input.taskId);
+      if (!t) return { ok: false, error: `Task ${input.taskId} was not found in ROADMAP.json.` };
+      if (t.linkedThreadId && t.linkedThreadId !== input.workerId) {
+        return {
+          ok: false,
+          error: `Task ${input.taskId} is linked to a different worker session (${t.linkedThreadId}).`,
+        };
+      }
+      const existingCr = t.pullRequest?.conflictRepair;
+      if (
+        existingCr &&
+        (existingCr.status === 'in_progress' || existingCr.status === 'reviewing') &&
+        existingCr.prNumber === input.prNumber
+      ) {
+        return { ok: false, alreadyInProgress: true, error: `Conflict resolution for PR #${input.prNumber} is already in progress.` };
+      }
+
+      const now = new Date().toISOString();
+      t.linkedThreadId = input.workerId;
+      if (t.reviewThreadId) {
+        t.previousReviewThreadId = t.reviewThreadId;
+      }
+      // Invalidate stale review approval on the old conflicting commit so the host review loop
+      // MUST run a fresh independent review against the new post-merge commit.
+      delete t.reviewThreadId;
+      delete t.reviewedCommit;
+      delete t.approvedCommit;
+      delete t.localReviewFailedCommit;
+      delete t.report;
+      delete t.queueReason;
+
+      t.pullRequest = {
+        ...(t.pullRequest ?? {
+          url: input.prUrl,
+          commit: input.conflictHeadOid || input.previousCommit || '',
+          baseBranch: input.baseBranch,
+        }),
+        url: input.prUrl,
+        number: input.prNumber,
+        headBranch: input.headBranch,
+        baseBranch: input.baseBranch,
+        ...(input.conflictHeadOid ? { headOid: input.conflictHeadOid } : {}),
+        mergeability: 'conflicting',
+        conflictRepair: {
+          status: 'in_progress',
+          startedAt: now,
+          updatedAt: now,
+          workerId: input.workerId,
+          prNumber: input.prNumber,
+          prUrl: input.prUrl,
+          headBranch: input.headBranch,
+          baseBranch: input.baseBranch,
+          conflictHeadOid: input.conflictHeadOid,
+          ...(input.previousCommit ? { previousCommit: input.previousCommit } : {}),
+        },
+      };
+      transition(t, 'running', `Resolving PR #${input.prNumber} merge conflicts with ${input.baseBranch}`, now);
+      doc.updatedAt = now;
+      const next = JSON.stringify(doc, null, 2) + '\n';
+      try {
+        await saveRoadmap(file, raw, next);
+      } catch {
+        if (attempt >= ANSWER_ATTEMPTS) return { ok: false, error: 'ROADMAP.json changed while starting conflict resolution.' };
+        await new Promise((r) => setTimeout(r, 40 * attempt));
+        continue;
+      }
+
+      try {
+        await registerConflictRepairApproval(this.approvalsFile, root, {
+          taskId: input.taskId,
+          workerId: input.workerId,
+          prNumber: input.prNumber,
+          prUrl: input.prUrl,
+          headBranch: input.headBranch,
+          baseBranch: input.baseBranch,
+          conflictHeadOid: input.conflictHeadOid,
+          targetBranch: input.baseBranch,
+        });
+      } catch (err) {
+        // Non-fatal if ledger cannot be written, though review loop relies on it when no policyPath is set.
+        this.log(`Could not register conflict-repair review authorization: ${messageOf(err)}`);
+      }
+      this.notify({ type: 'roadmap-changed', projectId: input.projectId });
+      this.kick();
+      return { ok: true };
+    }
+    return { ok: false, error: 'Could not update ROADMAP.json for conflict resolution.' };
+  }
+
+  /** Marks conflict repair as blocked when worker dispatch itself fails, so the task never stays stuck in_progress. */
+  async markPrConflictRepairBlocked(projectId: string, taskId: string, reason: string): Promise<void> {
+    const root = this.projectRoot(projectId);
+    if (!root) return;
+    const file = path.join(root, ROADMAP_FILE);
+    for (let attempt = 1; attempt <= ANSWER_ATTEMPTS; attempt++) {
+      const raw = await readRoadmap(file);
+      if (!raw) return;
+      let doc: RoadmapDoc;
+      try {
+        doc = JSON.parse(raw) as RoadmapDoc;
+      } catch {
+        return;
+      }
+      const t = tasksOf(doc).find((j) => j.id === taskId);
+      if (!t) return;
+      const now = new Date().toISOString();
+      if (t.pullRequest?.conflictRepair) {
+        t.pullRequest.conflictRepair = {
+          ...t.pullRequest.conflictRepair,
+          status: 'blocked',
+          reason,
+          updatedAt: now,
+        };
+      }
+      transition(t, 'blocked', `Conflict resolution dispatch failed: ${reason.slice(0, 300)}`, now);
+      doc.updatedAt = now;
+      try {
+        await saveRoadmap(file, raw, JSON.stringify(doc, null, 2) + '\n');
+        this.notify({ type: 'roadmap-changed', projectId });
+        return;
+      } catch {
+        if (attempt >= ANSWER_ATTEMPTS) return;
+        await new Promise((r) => setTimeout(r, 40 * attempt));
+      }
+    }
+  }
+
+  /**
+   * Called immediately after owner-confirmed Update PR (`git:push` with `requireOpenPr`) succeeds.
+   * Updates `headOid`/`commit`, clears `conflictRepair`, sets mergeability to `'checking'` until
+   * GitHub finishes recalculating, and transitions back to `awaiting remote review`.
+   */
+  async recordTaskPrPushed(
+    projectId: string,
+    taskId: string,
+    headSha: string,
+    pr?: GitPullRequestInfo
+  ): Promise<{ ok: boolean; phase?: string; error?: string }> {
+    const root = this.projectRoot(projectId);
+    if (!root) return { ok: false, error: 'Unknown project.' };
+    const file = path.join(root, ROADMAP_FILE);
+    if (pr?.url) this.prCache.delete(pr.url);
+    await clearConflictRepairApproval(this.approvalsFile, root, taskId).catch(() => {});
+
+    for (let attempt = 1; attempt <= ANSWER_ATTEMPTS; attempt++) {
+      const raw = await readRoadmap(file);
+      if (!raw) return { ok: false, error: 'This project has no ROADMAP.json.' };
+      let doc: RoadmapDoc;
+      try {
+        doc = JSON.parse(raw) as RoadmapDoc;
+      } catch {
+        if (attempt >= ANSWER_ATTEMPTS) return { ok: false, error: 'ROADMAP.json is not valid JSON.' };
+        await new Promise((r) => setTimeout(r, 40 * attempt));
+        continue;
+      }
+      const t = tasksOf(doc).find((j) => j.id === taskId);
+      if (!t || !t.pullRequest) return { ok: false, error: `Task ${taskId} PR was not found.` };
+      const now = new Date().toISOString();
+      t.pullRequest.commit = headSha;
+      t.pullRequest.headOid = headSha;
+      t.pullRequest.mergeability = 'checking';
+      t.pullRequest.checkedAt = now;
+      if (pr?.number) t.pullRequest.number = pr.number;
+      if (pr?.title) t.pullRequest.title = pr.title;
+      if (pr?.headRefName) t.pullRequest.headBranch = pr.headRefName;
+      if (pr?.baseRefName) t.pullRequest.baseBranch = pr.baseRefName;
+      delete t.pullRequest.conflictRepair;
+      delete t.localReviewFailedCommit;
+      const baseBranch = t.pullRequest.baseBranch || pr?.baseRefName || 'main';
+      transition(t, 'awaiting remote review', `Updated PR pushed (${headSha.slice(0, 7)}) — awaiting remote review on ${baseBranch}`, now);
+      doc.updatedAt = now;
+      try {
+        await saveRoadmap(file, raw, JSON.stringify(doc, null, 2) + '\n');
+        this.notify({ type: 'roadmap-changed', projectId });
+        return { ok: true, phase: phaseOf(t) };
+      } catch {
+        if (attempt >= ANSWER_ATTEMPTS) return { ok: false, error: 'ROADMAP.json changed while recording PR push.' };
+        await new Promise((r) => setTimeout(r, 40 * attempt));
+      }
+    }
+    return { ok: false, error: 'Could not record updated PR push.' };
+  }
+
   /** Refreshes a roadmap task's live GitHub PR state and reconciles its phase immediately. */
   async refreshTaskPr(
     projectId: string,
@@ -853,6 +1078,7 @@ export class RoadmapService {
     if ('error' in ctx) return { ok: false, error: ctx.error };
     if (!ctx.pullRequestUrl) return { ok: false, error: 'This task does not have a linked pull request yet.' };
     this.prCache.delete(ctx.pullRequestUrl);
+    const snapshotStartedAt = new Date().toISOString();
     const snapshot = await (this.deps.prState ?? ((u, c) => pullRequestStateWithGh(u, c)))(ctx.pullRequestUrl, ctx.cwd);
     if (!snapshot) {
       return { ok: false, error: "Could not read PR status from GitHub CLI. Check 'gh auth status' and network access." };
@@ -874,7 +1100,7 @@ export class RoadmapService {
       const t = tasksOf(doc).find((j) => j.id === taskId);
       if (!t || !t.pullRequest) return { ok: false, error: `Task ${taskId} PR was not found.` };
       const now = new Date().toISOString();
-      const changed = reconcileTaskPullRequest(t, snapshot, { workerHead, now });
+      const changed = reconcileTaskPullRequest(t, snapshot, { workerHead, now, snapshotStartedAt });
       if (changed) {
         doc.updatedAt = now;
         try {
@@ -897,6 +1123,7 @@ export class RoadmapService {
         headRefName: t.pullRequest.headBranch || snapshot.headBranch,
         baseRefName: t.pullRequest.baseBranch || snapshot.baseBranch,
         headRefOid: t.pullRequest.headOid || snapshot.headOid,
+        mergeStateStatus: snapshot.mergeStateStatus,
         updatedAt: snapshot.updatedAt,
       };
       return { ok: true, pr: prInfo, phase: phaseOf(t) };

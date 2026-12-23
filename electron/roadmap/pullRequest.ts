@@ -6,6 +6,12 @@
  */
 import { createHash } from 'node:crypto';
 import { isProtectedBranch, isValidPrUrl } from '../../shared/gitActions';
+import {
+  mapRemoteMergeability,
+  mapStatusCheckRollup,
+  type PullRequestChecksState,
+  type PullRequestMergeability,
+} from '../../shared/pullRequests';
 import { git, run } from './host';
 
 export interface Delivery {
@@ -39,6 +45,12 @@ export interface PullRequestState {
   reviewDecision?: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | '' | null;
   headOid?: string;
   updatedAt?: string;
+  mergeable?: string;
+  mergeStateStatus?: string;
+  mergeability?: PullRequestMergeability;
+  checksState?: PullRequestChecksState;
+  /** ISO timestamp when this snapshot fetch began (for stale-refresh race protection). */
+  fetchedAt?: string;
 }
 
 /** Branch a PR-delivered task's worker commits on. */
@@ -139,13 +151,20 @@ export async function publishDryRun(req: PublishRequest, log: (line: string) => 
   return 'https://pr-dry-run.invalid/' + req.branch;
 }
 
-/** The PR's state as `gh pr view` reports it (open, closed or merged, plus draft/review/head metadata). */
+/** The PR's state as `gh pr view` reports it (open, closed or merged, plus draft/review/head/mergeability metadata). */
 export async function pullRequestStateWithGh(url: string, cwd: string, ghPath = 'gh'): Promise<PullRequestState | null> {
   if (!isValidPrUrl(url)) return null;
+  const fetchedAt = new Date().toISOString();
   try {
     const out = await run(
       ghPath,
-      ['pr', 'view', url, '--json', 'number,title,url,state,isDraft,reviewDecision,baseRefName,headRefName,headRefOid,updatedAt'],
+      [
+        'pr',
+        'view',
+        url,
+        '--json',
+        'number,title,url,state,isDraft,reviewDecision,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,updatedAt',
+      ],
       {
         cwd,
         windowsHide: true,
@@ -163,10 +182,19 @@ export async function pullRequestStateWithGh(url: string, cwd: string, ghPath = 
       baseRefName?: string;
       headRefName?: string;
       headRefOid?: string;
+      mergeable?: string;
+      mergeStateStatus?: string;
+      statusCheckRollup?: unknown;
       updatedAt?: string;
     };
     const state = String(data.state || '').toLowerCase();
     if (state !== 'open' && state !== 'closed' && state !== 'merged') return null;
+    const mergeabilityInfo = mapRemoteMergeability({
+      state,
+      mergeable: data.mergeable,
+      mergeStateStatus: data.mergeStateStatus,
+    });
+    const checks = mapStatusCheckRollup(data.statusCheckRollup);
     return {
       state,
       baseBranch: String(data.baseRefName || ''),
@@ -178,6 +206,13 @@ export async function pullRequestStateWithGh(url: string, cwd: string, ghPath = 
       ...(data.reviewDecision !== undefined ? { reviewDecision: data.reviewDecision } : {}),
       ...(typeof data.headRefOid === 'string' && data.headRefOid ? { headOid: data.headRefOid } : {}),
       ...(typeof data.updatedAt === 'string' && data.updatedAt ? { updatedAt: data.updatedAt } : {}),
+      ...(typeof data.mergeable === 'string' && data.mergeable ? { mergeable: data.mergeable } : {}),
+      ...(typeof data.mergeStateStatus === 'string' && data.mergeStateStatus
+        ? { mergeStateStatus: data.mergeStateStatus }
+        : {}),
+      mergeability: mergeabilityInfo.mergeability,
+      checksState: checks.state,
+      fetchedAt,
     };
   } catch {
     return null;

@@ -8,6 +8,23 @@ type ReviewTask = Pick<Job, 'id' | 'linkedThreadId' | 'verifier' | 'phase' | 're
 /** Only the current worker's independent review, never a teammate's GitHub review. */
 export function reviewStatusFor(task: ReviewTask | undefined, workerId: string, collaborative: boolean, workerRunning: boolean, activeReviewerIds: readonly string[] = []): ReviewStatus | null {
   if (!task || task.linkedThreadId !== workerId || !task.verifier || task.verifier === NO_VERIFIER) return null;
+  const cr = task.pullRequest?.conflictRepair;
+  if (cr?.status === 'in_progress') {
+    return { kind: 'fixing', detail: `Resolving PR #${cr.prNumber} merge conflicts with ${cr.baseBranch}` };
+  }
+  if (cr?.status === 'reviewing') {
+    return { kind: 'reviewing', reviewThreadId: task.reviewThreadId, detail: `Reviewing PR #${cr.prNumber} conflict resolution` };
+  }
+  if (cr?.status === 'ready_to_update' && task.reviewedCommit && task.report?.commit === task.reviewedCommit) {
+    return {
+      kind: 'passed',
+      reviewThreadId: task.reviewThreadId,
+      detail: `Conflict resolution passed — ready to Update PR (#${cr.prNumber})`,
+    };
+  }
+  if (cr?.status === 'blocked' && task.phase !== 'changes requested') {
+    return { kind: 'blocked', reviewThreadId: task.reviewThreadId, detail: cr.reason || task.note };
+  }
   if (task.phase === 'running' && task.note === 'Fixing independent review findings') return { kind: 'fixing' };
   if (task.phase === 'blocked' && task.note?.startsWith('Review repair')) return { kind: 'blocked', detail: task.note };
   if (workerRunning || !task.report?.commit) return null;

@@ -93,6 +93,8 @@ export interface RoadmapHostValue {
     readonly taskTitle: string;
     readonly mode: GitActionMode;
   }) => void;
+  /** Navigate to the dedicated Pull Requests view (optionally pre-selecting a project). */
+  readonly openPullRequests?: (projectId?: string) => void;
 }
 
 const RoadmapHostContext = createContext<RoadmapHostValue | null>(null);
