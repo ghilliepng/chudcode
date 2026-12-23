@@ -13,7 +13,10 @@ import {
   type StartIssueOptions,
   type Workflow,
 } from "../../../shared/roadmap";
-import { WORKER_CHAT_RULES } from "../../../shared/roadmapTaskChat";
+import {
+  WORKER_CHAT_RULES,
+  WORKER_REMAINING_ISSUES_RULE,
+} from "../../../shared/roadmapTaskChat";
 import { describeLoad } from "../../../shared/roadmapLoad";
 import { msg } from "./i18n";
 import type { DriverKind } from "./ui";
@@ -276,6 +279,35 @@ export interface ProjectRoadmapDocument {
 
 const PM_MODELS_STORAGE_KEY = "chudcode:roadmap-pm-models:v1";
 const PM_EFFORTS_STORAGE_KEY = "chudcode:roadmap-pm-efforts:v1";
+const SELECTED_PROJECT_STORAGE_KEY = "chudcode:roadmap-selected-project:v1";
+
+/** The dashboard's "All" tab, as opposed to a project's key. */
+export const ALL_PROJECTS_KEY = "all";
+
+/** The project tab last selected on the dashboard ("all" on first use). */
+export function readSelectedProjectKey(): string {
+  try {
+    return globalThis.localStorage?.getItem(SELECTED_PROJECT_STORAGE_KEY) || ALL_PROJECTS_KEY;
+  } catch {
+    return ALL_PROJECTS_KEY;
+  }
+}
+
+export function saveSelectedProjectKey(key: string): void {
+  try {
+    globalThis.localStorage?.setItem(SELECTED_PROJECT_STORAGE_KEY, key);
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
+/** The tab to show for a saved key: "all" when that project isn't in the list. */
+export function resolveSelectedProjectKey(
+  savedKey: string,
+  projectKeys: readonly string[],
+): string {
+  return projectKeys.includes(savedKey) ? savedKey : ALL_PROJECTS_KEY;
+}
 
 export function readPmEffortMap(): Readonly<Record<string, RoadmapEffortLevel>> {
   try {
@@ -653,8 +685,9 @@ export function buildTaskKickoffPrompt(
     kickoffReviewStep(task),
     "5. Leave " +
       roadmapPath +
-      " unchanged. Commit and write JSON {commit,criteria:[{criterion,evidence,passed}],remainingIssues:[],artifacts:[]} to the path from git rev-parse --git-path t3-report.json. Use full HEAD and exact criteria. Attach test and visual evidence.",
-    "6. Verify the final commit contains only this task, then report. Do not merge, push or open a pull request yourself.",
+      " unchanged. Commit and write JSON {commit,criteria:[{criterion,evidence,passed}],remainingIssues:[],artifacts:[]} to the path from git rev-parse --git-path t3-report.json. Use full HEAD and exact criteria. Attach test and visual evidence. " +
+      WORKER_REMAINING_ISSUES_RULE,
+    "6. Verify the final commit contains only this task, then report. Never force-push. If this task or the project's rules say you merge your own work after review, merge and push only where those rules say; otherwise do not merge, push or open a pull request yourself.",
   ];
   return lines.join("\n");
 }

@@ -82,8 +82,11 @@ import {
   parseRoadmapDocument,
   quickActionInstruction,
   readQueuePreferences,
+  readSelectedProjectKey,
   resolveAvailableModels,
+  resolveSelectedProjectKey,
   saveQueuePreferences,
+  saveSelectedProjectKey,
   scheduled,
   serializeRoadmapDocument,
   sortRoadmapTasks,
@@ -220,7 +223,16 @@ export function RoadmapPage() {
   const [syncing, setSyncing] = useState(false);
   const [syncTick, setSyncTick] = useState(0);
 
-  const [selectedProjectKey, setSelectedProjectKey] = useState<string>("all");
+  // The saved key is kept even while its project is missing: projects arrive after the page at startup.
+  const [savedProjectKey, setSavedProjectKey] = useState<string>(readSelectedProjectKey);
+  const selectedProjectKey = resolveSelectedProjectKey(
+    savedProjectKey,
+    liveProjects.map(projectKeyOf),
+  );
+  const setSelectedProjectKey = (key: string) => {
+    setSavedProjectKey(key);
+    saveSelectedProjectKey(key);
+  };
   const [modelFilter, setModelFilter] = useState<RoadmapModelKey | "all">("all");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("active");
   const [fitsBudgetOnly, setFitsBudgetOnly] = useState(false);
@@ -675,7 +687,7 @@ export function RoadmapPage() {
     setShowPmPane(true);
     setPendingPmPrompt(
       [
-        `Sync with my latest dashboard triage for ${doc.projectName} (ROADMAP.json is already updated):`,
+        `Sync with my latest dashboard triage for ${project.title} (ROADMAP.json is already updated):`,
         approvedList.length ? `- Approved queue: ${approvedList.join(", ")}` : null,
         prioritized.length ? `- Priority overrides: ${prioritized.join(", ")}` : null,
         deferredList.length ? `- Deferred: ${deferredList.join(", ")}` : null,

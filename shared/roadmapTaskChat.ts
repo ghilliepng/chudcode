@@ -12,11 +12,18 @@ export interface RoadmapTaskLink {
 const NO_SESSIONS = 'Start no sessions of your own; helper subagents are fine, but they start nothing.';
 const REPORT = 'End your turn with a short report (what changed, checks run, anything left).';
 
+/** Keeps workers from listing review/merge handoff under remainingIssues in t3-report.json. */
+export const WORKER_REMAINING_ISSUES_RULE =
+  'Waiting for a review or merge is not a remainingIssues entry; leave remainingIssues empty unless real task work is unfinished.';
+
 /** For the prompt of every worker. */
 export const WORKER_CHAT_RULES =
-  `You are this task's own chat, started from the project's Roadmap dashboard. ${NO_SESSIONS} ` +
+  "You are this task's own chat, started from the project's Roadmap dashboard. " +
+  'Never edit ROADMAP.json and never force-push. ' +
+  "If this task or the project's rules say you get your own review and merge your own work, you may start one reviewer session (helper subagents are fine, but they start nothing), then merge and push only where those rules say. " +
+  `Otherwise: ${NO_SESSIONS} Do not merge or push. ` +
   "Hand finished work over the way this task and the project's rules say, for example by messaging the chat they name with your branch and commit. " +
   `If they say nothing about it, leave the commit on your branch: it waits for the user in the dashboard's Review Inbox. ${REPORT}`;
 
 /** For the prompt of every separate reviewer. */
-export const REVIEWER_CHAT_RULES = `You are the separate reviewer of this task. ${NO_SESSIONS} Do not hand the work over yourself. ${REPORT}`;
+export const REVIEWER_CHAT_RULES = `You are the separate reviewer of this task. ${NO_SESSIONS} Never edit ROADMAP.json, merge, push, or hand the work over yourself. ${REPORT}`;

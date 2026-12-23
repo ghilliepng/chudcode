@@ -28,7 +28,11 @@ import {
   type Report,
 } from '../../shared/roadmap';
 import type { RoadmapActivity } from '../../shared/roadmapSession';
-import { REVIEWER_CHAT_RULES, WORKER_CHAT_RULES } from '../../shared/roadmapTaskChat';
+import {
+  REVIEWER_CHAT_RULES,
+  WORKER_CHAT_RULES,
+  WORKER_REMAINING_ISSUES_RULE,
+} from '../../shared/roadmapTaskChat';
 import { OPERATION_MS } from '../../shared/roadmapLoad';
 import { readRoadmap, saveRoadmap } from './store';
 import { git, admission, integrate, telemetry, type Config } from './host';
@@ -87,27 +91,30 @@ async function reportFile(dir: string, name: string) {
   return JSON.parse(await readFile(file, "utf8"));
 }
 const TASK_COMMIT_PREFIX = /^([A-Z]{2,5}-\d+)(?:[:\s-]|$)/i;
-type MergedCommits = { ref: string; local: string; byTask: Map<string, string> };
-async function collectMergedCommits(root: string, target: string) {
+type MergedCommits = { ref: string; local: string; byTask: Map<string, Landing> };
+async function collectMergedCommits(root: string, target: string): Promise<MergedCommits> {
+  const local = "refs/heads/" + target;
   const ref = await git(root, "rev-parse", "--verify", "refs/remotes/origin/" + target)
     .then(() => "origin/" + target)
-    .catch(() => "refs/heads/" + target);
-  const byTask = new Map<string, string>();
-  const raw = await git(root, "log", "--no-merges", "-n100", "--format=%H\t%s", ref).catch(
-    () => "",
-  );
-  for (const line of raw.split(/\r?\n/)) {
-    const tab = line.indexOf("\t");
-    if (tab <= 0) continue;
-    const sha = line.slice(0, tab).trim();
-    const subject = line.slice(tab + 1).trim();
-    const match = TASK_COMMIT_PREFIX.exec(subject);
-    if (match?.[1]) {
-      const id = match[1].toUpperCase();
-      if (!byTask.has(id)) byTask.set(id, sha);
+    .catch(() => local);
+  const byTask = new Map<string, Landing>();
+  for (const scan of new Set([ref, local])) {
+    const raw = await git(root, "log", "--no-merges", "-n100", "--format=%H\t%s", scan).catch(
+      () => "",
+    );
+    for (const line of raw.split(/\r?\n/)) {
+      const tab = line.indexOf("\t");
+      if (tab <= 0) continue;
+      const sha = line.slice(0, tab).trim();
+      const subject = line.slice(tab + 1).trim();
+      const match = TASK_COMMIT_PREFIX.exec(subject);
+      if (match?.[1]) {
+        const id = match[1].toUpperCase();
+        if (!byTask.has(id)) byTask.set(id, { on: scan, sha });
+      }
     }
   }
-  return { ref, local: "refs/heads/" + target, byTask };
+  return { ref, local, byTask };
 }
 async function isMergedOnTarget(
   root: string,
@@ -124,8 +131,7 @@ async function isMergedOnTarget(
       );
       if (ancestor) return { on: ref, sha: commit };
     }
-  const sha = merged.byTask.get(t.id.toUpperCase());
-  return sha ? { on: merged.ref, sha } : null;
+  return merged.byTask.get(t.id.toUpperCase()) ?? null;
 }
 /** Where the task's work landed. `refs` is null unless the project lists `mergeBranches`. */
 async function findMerge(
@@ -137,8 +143,28 @@ async function findMerge(
   review: WorkerShell | null,
 ): Promise<Landing | null> {
   const onTarget = () => isMergedOnTarget(root, merged, t);
-  if (!refs) return onTarget();
   if (worker?.activity === "waiting" || review?.activity === "waiting") return null;
+  if (!refs) {
+    const direct = await onTarget();
+    if (direct) return direct;
+    const targetRefs: MergeRef[] = [];
+    for (const name of new Set([merged.ref, merged.local])) {
+      const full = name === merged.local ? merged.local : "refs/remotes/" + name;
+      const ok = await git(root, "rev-parse", "--verify", "--quiet", full + "^{commit}").then(
+        () => true,
+        () => false,
+      );
+      if (ok) targetRefs.push({ name, ref: full });
+    }
+    if (!targetRefs.length) return null;
+    const found = await workerLanding(
+      root,
+      targetRefs,
+      { worktreePath: worker?.worktreePath, branch: worker?.branch, base: t.reviewBase },
+      false,
+    );
+    return found !== "unknown" ? found : null;
+  }
   const found = await workerLanding(root, refs, {
     worktreePath: worker?.worktreePath,
     branch: worker?.branch,
@@ -381,6 +407,19 @@ export async function tick(
               const issue = evidenceIssue({ ...t, report: data, reviewedCommit: head }, head);
               if (issue) throw Error(issue);
               t.report = data;
+            }
+            if (!t.reviewThreadId && state !== "integrated") {
+              const landed = await findMerge(root, merged, refs, t, worker, review);
+              if (landed) {
+                t.integratedCommit = landed.sha;
+                t.finishedAt = t.finishedAt ?? now;
+                transition(
+                  t,
+                  "done",
+                  "Auto-reconciled: merged on " + landed.on + " at " + landed.sha.slice(0, 10),
+                );
+                continue;
+              }
             }
             if (!allowed) {
               t.queueReason = "Not enabled by host policy";
@@ -669,18 +708,22 @@ export async function tick(
                 paths: t.ownedPaths,
                 feedback: t.feedback,
               }) +
-              "\nDo not edit ROADMAP.json, merge or push. " +
-              (verify ? REVIEWER_CHAT_RULES : WORKER_CHAT_RULES) +
-              " " +
+              "\n" +
               (verify
-                ? "Independently review this exact checkout against " +
+                ? REVIEWER_CHAT_RULES +
+                  " Independently review this exact checkout against " +
                   t.reviewBase +
                   ". Test all acceptance criteria and inspect evidence " +
                   JSON.stringify(t.report) +
                   ". Leave source unchanged. Write JSON {commit,passed,findings} to the file returned by git rev-parse --git-path t3-review.json."
-                : t.verifier === NO_VERIFIER
-                  ? "Implement, test, self-review, and commit. Write JSON {commit,criteria:[{criterion,evidence,passed}],remainingIssues:[],artifacts:[]} to the file returned by git rev-parse --git-path t3-report.json. Use full HEAD, exact criterion text, actual test results and visual evidence where relevant."
-                  : "Implement, test and commit. Write JSON {commit,criteria:[{criterion,evidence,passed}],remainingIssues:[],artifacts:[]} to the file returned by git rev-parse --git-path t3-report.json. Use full HEAD, exact criterion text, actual test results and visual evidence where relevant. The server requests independent review.");
+                : WORKER_CHAT_RULES +
+                  " " +
+                  (t.verifier === NO_VERIFIER
+                    ? "Implement, test, self-review, and commit. Write JSON {commit,criteria:[{criterion,evidence,passed}],remainingIssues:[],artifacts:[]} to the file returned by git rev-parse --git-path t3-report.json. Use full HEAD, exact criterion text, actual test results and visual evidence where relevant. " +
+                      WORKER_REMAINING_ISSUES_RULE
+                    : "Implement, test and commit. Write JSON {commit,criteria:[{criterion,evidence,passed}],remainingIssues:[],artifacts:[]} to the file returned by git rev-parse --git-path t3-report.json. Use full HEAD, exact criterion text, actual test results and visual evidence where relevant. " +
+                      WORKER_REMAINING_ISSUES_RULE +
+                      " Unless this task or the project's rules have you get your own review and merge your own work, the server requests independent review."));
             try {
               if (!verify) await consumeTicket(approvalsPath, root, approvedTask, id, delivery);
               else if (receipt?.delivery)

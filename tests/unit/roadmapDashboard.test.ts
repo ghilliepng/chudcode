@@ -15,8 +15,11 @@ import {
   isModelAbovePaceTarget,
   orderQueueEntries,
   quickActionInstruction,
+  readSelectedProjectKey,
   reorderQueueList,
   resolveAvailableModels,
+  resolveSelectedProjectKey,
+  saveSelectedProjectKey,
   sortRoadmapTasks,
   withDecisionAnswer,
   withTaskSettings,
@@ -30,6 +33,33 @@ import {
 } from '../../src/components/roadmap/roadmapDashboard.logic';
 
 describe("roadmapDashboard.logic", () => {
+  test("remembers the selected project tab and falls back to All", () => {
+    const store = new Map<string, string>();
+    const before = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => void store.set(k, v),
+      },
+    });
+    try {
+      assert.equal(readSelectedProjectKey(), "all");
+      saveSelectedProjectKey("local:p2");
+      assert.equal(readSelectedProjectKey(), "local:p2");
+      assert.equal(resolveSelectedProjectKey(readSelectedProjectKey(), ["local:p1", "local:p2"]), "local:p2");
+      // Projects not loaded yet, or the project was removed: All, without losing the saved tab.
+      assert.equal(resolveSelectedProjectKey(readSelectedProjectKey(), []), "all");
+      assert.equal(resolveSelectedProjectKey(readSelectedProjectKey(), ["local:p1"]), "all");
+      assert.equal(readSelectedProjectKey(), "local:p2");
+      saveSelectedProjectKey("all");
+      assert.equal(readSelectedProjectKey(), "all");
+    } finally {
+      if (before) Object.defineProperty(globalThis, "localStorage", before);
+      else delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  });
+
   test("xhigh reads Extra on Claude models only", () => {
     assert.equal(roadmapEffortLabel("claude-opus", "xhigh"), "Extra");
     assert.equal(roadmapEffortLabel("claude-opus", "high"), "High");
@@ -115,6 +145,12 @@ describe("roadmapDashboard.logic", () => {
     );
     assert.ok((kickoff).includes("Task SA-01: Deterministic Replay Engine"));
     assert.ok((kickoff).includes("Start no sessions of your own"));
+    assert.ok((kickoff).includes("Never edit ROADMAP.json and never force-push."));
+    assert.ok((kickoff).includes("one reviewer session"));
+    assert.ok((kickoff).includes("merge and push only where those rules say"));
+    assert.ok((kickoff).includes("Waiting for a review or merge is not a remainingIssues entry"));
+    assert.ok((kickoff).includes("Never force-push."));
+    assert.ok((kickoff).includes("otherwise do not merge, push or open a pull request yourself."));
     assert.ok(!(kickoff).includes("gh pr create"));
     assert.ok((kickoff).includes("C:\\Projects\\SampleApp\\ROADMAP.json"));
 

@@ -207,7 +207,9 @@ describe('roadmap operations', () => {
         assert.equal(launches.length, 1);
         const launch = launches[0]!;
         // Fork also asserted runtimeMode "full-access"; LaunchInput has no such field.
-        assert.ok(launch.prompt.includes(job.prompt!));
+        assert.equal(launch.prompt.includes(job.prompt!), true);
+        assert.match(launch.prompt, /Never edit ROADMAP\.json and never force-push/);
+        assert.match(launch.prompt, /Waiting for a review or merge is not a remainingIssues entry/);
         assert.equal(launch.provider, 'codex');
         assert.equal(launch.model, 'gpt-6.3-astra');
         assert.equal(launch.effort, 'high');
@@ -237,6 +239,8 @@ describe('roadmap operations', () => {
         assert.equal(launches[1]?.title, 'Review: ' + job.title);
         assert.equal(launches[1]?.provider, 'antigravity');
         assert.equal(launches[1]?.model, 'gemini-4-neon');
+        assert.match(launches[1]!.prompt, /Never edit ROADMAP\.json, merge, push, or hand the work over yourself/);
+        assert.doesNotMatch(launches[1]!.prompt, /one reviewer session/);
         await git(root, 'worktree', 'add', '--detach', review, head);
         complete(launches[1]!, review);
         await put(review, 't3-review.json', { commit: head, passed: true });
@@ -458,6 +462,86 @@ describe('roadmap operations', () => {
       assert.equal(doc.milestones[0]?.tasks[1]?.phase, 'running');
       assert.equal(doc.milestones[0]?.tasks[1]?.queueOrder, undefined);
       assert.equal(doc.milestones[0]?.tasks[0]?.queueReason, undefined);
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('reconciles already-merged worker commits in assisted mode without starting a second review', async () => {
+    const temp = await mkdtemp(join(tmpdir(), 'chud-self-merge-'));
+    try {
+      const root = join(temp, 'repo'),
+        worker = join(temp, 'worker'),
+        file = join(root, 'ROADMAP.json'),
+        config = join(temp, 'config.json'),
+        approvals = join(temp, 'approvals.json');
+      await git(temp, 'init', '-b', 'main', root);
+      await git(root, ...author, 'commit', '--allow-empty', '-m', 'seed');
+      const id = 'test';
+      const launches: LaunchInput[] = [];
+      const shells = new Map<string, WorkerShell>();
+      const t = {
+        ...job,
+        startApproval: { token: randomUUID(), expiresAt: new Date(Date.now() + 86400000).toISOString() },
+      };
+      const contents = JSON.stringify({ version: 1, milestones: [{ tasks: [t] }] });
+      await writeFile(file, contents);
+      await writeFile(
+        config,
+        JSON.stringify({
+          ...cfg,
+          projects: {
+            [root]: {
+              priority: 1,
+              mode: 'assisted',
+              allowedTasks: ['A'],
+              target: 'main',
+              gate: [process.execPath, '-e', 'process.exit(0)'],
+            },
+          },
+        }),
+      );
+      await registerStarts(approvals, root, contents, { ...cfg, limits: DEFAULT_LOAD_LIMITS, ids: ['A'] });
+      const step = async () => {
+        await tick(
+          config,
+          [{ id, workspaceRoot: root }],
+          async (key) => shells.get(key) ?? null,
+          async (input) => {
+            launches.push(input);
+          },
+          approvals,
+          async () => ({ ...host, at: new Date().toISOString(), load }),
+        );
+        return JSON.parse(await readFile(file, 'utf8')).milestones[0].tasks[0] as Job;
+      };
+      assert.equal((await step()).phase, 'running');
+      assert.equal(launches.length, 1);
+      await git(root, 'worktree', 'add', '-b', 'worker/a', worker, 'HEAD');
+      await writeFile(join(worker, 'feature.txt'), 'feature');
+      await git(worker, 'add', 'feature.txt');
+      await git(worker, ...author, 'commit', '-m', 'feature');
+      const head = await git(worker, 'rev-parse', 'HEAD');
+      await writeFile(
+        await git(worker, 'rev-parse', '--path-format=absolute', '--git-path', 't3-report.json'),
+        JSON.stringify({
+          commit: head,
+          criteria: [{ criterion: 'works', passed: true, evidence: 'test output' }],
+          remainingIssues: [],
+        }),
+      );
+      await git(root, ...author, 'merge', '--no-ff', '-m', 'Merge feature', 'worker/a');
+      shells.set(launches[0]!.threadId, {
+        projectId: id,
+        worktreePath: worker,
+        branch: 'worker/a',
+        activity: 'completed',
+        provider: launches[0]!.provider,
+      });
+      const done = await step();
+      assert.equal(done.phase, 'done');
+      assert.equal(done.integratedCommit, head);
+      assert.equal(launches.length, 1);
     } finally {
       await rm(temp, { recursive: true, force: true });
     }
