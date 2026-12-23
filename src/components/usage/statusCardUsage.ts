@@ -6,6 +6,7 @@ import type {
   UsageLimitBar,
 } from '../../../shared/types';
 import { formatCountdown, getWindowStartAndNextReset } from '../../../shared/pricing';
+import { claudePlanSubtitle, type ClaudePlanSnapshot } from '../../../shared/claudePlan';
 
 export type StatusCardProvider = 'claude' | 'antigravity' | 'codex';
 
@@ -67,6 +68,7 @@ function barToSlot(
   nowTick: number,
   labelOverride?: string
 ): ResolvedUsageSlot {
+  if (bar.estimated) return { ...emptySlot(bar.id, labelOverride || bar.label), usedTokens: bar.usedTokens || 0 };
   const pctUsed = Math.max(0, Math.min(100, 100 - bar.pctLeft));
   const barResetAt =
     typeof bar.resetAt === 'number' && bar.resetAt > 0
@@ -157,8 +159,9 @@ export function buildProviderUsageBlocks(params: {
   settings: Pick<AppSettings, 'budgets'>;
   nowTick: number;
   usageCapturedAt: number;
+  claudePlan?: ClaudePlanSnapshot | null;
 }): ProviderUsageBlock[] {
-  const { usageSummary, ledger, settings, nowTick, usageCapturedAt } = params;
+  const { usageSummary, ledger, settings, nowTick, usageCapturedAt, claudePlan } = params;
   const limits = usageSummary?.limits || [];
 
   const specs: Array<{
@@ -168,7 +171,7 @@ export function buildProviderUsageBlocks(params: {
     weeklyLabel: string;
     useLedgerFallback: boolean;
   }> = [
-    { provider: 'claude', title: 'Claude', shortLabel: 'Session', weeklyLabel: 'Weekly', useLedgerFallback: true },
+    { provider: 'claude', title: 'Claude', shortLabel: 'Session', weeklyLabel: 'Weekly', useLedgerFallback: false },
     { provider: 'antigravity', title: 'Gemini', shortLabel: '5-hour', weeklyLabel: 'Weekly', useLedgerFallback: true },
     { provider: 'codex', title: 'GPT (Codex)', shortLabel: '5-hour', weeklyLabel: 'Weekly', useLedgerFallback: false },
   ];
@@ -230,9 +233,12 @@ export function buildProviderUsageBlocks(params: {
         ? cfg.rateLimitMessage
         : undefined;
 
-    const planSubtitle = cfg
-      ? `${cfg.planName}${cfg.monthlyFeeUsd > 0 ? ` · $${cfg.monthlyFeeUsd}/mo` : ''}`
-      : '';
+    const planSubtitle =
+      provider === 'claude'
+        ? claudePlanSubtitle(claudePlan)
+        : cfg
+          ? `${cfg.planName}${cfg.monthlyFeeUsd > 0 ? ` · $${cfg.monthlyFeeUsd}/mo` : ''}`
+          : '';
 
     return {
       provider,

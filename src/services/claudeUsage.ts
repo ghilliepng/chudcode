@@ -521,7 +521,17 @@ export function getClaudeUsage(): Promise<ClaudeUsageSnapshot> {
   if (lastFailure && Date.now() - lastFailure.at < ERROR_CACHE_TTL_MS) {
     return cache ? Promise.resolve(cache.snapshot) : Promise.reject(lastFailure.error);
   }
-  if (inflight) return inflight;
+  return inflight ?? startFetch();
+}
+
+/** Asks again even if the last reading or failure is recent (the user pressed Refresh). */
+export async function refreshClaudeUsage(): Promise<ClaudeUsageSnapshot> {
+  // A request already on its way may have been answered before the change the user wants to see.
+  if (inflight) await inflight.catch(() => {});
+  return inflight ?? startFetch();
+}
+
+function startFetch(): Promise<ClaudeUsageSnapshot> {
   const run = fetchClaudeUsage().then(
     (snap) => {
       lastFailure = null;

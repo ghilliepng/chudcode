@@ -93,6 +93,9 @@ const api: CommandDeckAPI = {
   getClaudeAccountUsage: (id: string, force?: boolean) => ipcRenderer.invoke('claude-accounts:usage', id, force === true),
   setSessionClaudeAccount: (sessionId: string, id: string) =>
     ipcRenderer.invoke('session:set-claude-account', sessionId, id),
+  refreshClaudeUsage: () => ipcRenderer.invoke('claude:refresh-usage'),
+  getClaudePlan: (force?: boolean) => ipcRenderer.invoke('claude:plan', force === true),
+  openClaudeResetPage: (req) => ipcRenderer.invoke('claude:open-reset-page', req),
   openAntigravityUsage: () => ipcRenderer.invoke('antigravity:open-usage'),
   saveGeminiUsage: (input) => ipcRenderer.invoke('antigravity:save-usage', input),
   previewClaudeChats: () => ipcRenderer.invoke('claude:preview-chats'),

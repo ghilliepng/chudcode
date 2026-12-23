@@ -303,7 +303,7 @@ describe('Claude live limits and Fable window', () => {
         models: [],
         limits: [
           { id: 'claude:session', provider: 'claude', label: 'Session', pctLeft: 99, paceLeftPct: 90, usedUsd: 0, capUsd: 100, usedTokens: 0, resetInMs: 0 },
-          { id: 'claude:main', provider: 'claude', label: 'Weekly', pctLeft: 32, paceLeftPct: 50, usedUsd: 0, capUsd: 1000, usedTokens: 0, resetInMs: 0 },
+          { id: 'claude:main', provider: 'claude', label: 'Weekly', pctLeft: 90, paceLeftPct: 50, usedUsd: 0, capUsd: 1000, usedTokens: 0, resetInMs: 0, estimated: true },
           { id: 'antigravity:session', provider: 'antigravity', label: '5-hour', pctLeft: 80, paceLeftPct: 80, usedUsd: 0, capUsd: 50, usedTokens: 0, resetInMs: 0 },
         ],
       },
@@ -327,6 +327,7 @@ describe('Claude live limits and Fable window', () => {
     const fableBar = emitted[0].limits.find((b) => b.id === 'claude:seven_day_fable')!;
     assert.equal(fableBar.pctLeft, 100);
     assert.equal(weeklyBar.resetAt, weeklyReset);
+    assert.deepEqual([weeklyBar.pctLeft, weeklyBar.estimated], [32, undefined], 'a live reading replaces the estimate');
     assert.equal(fableBar.resetAt, fableReset);
   });
 

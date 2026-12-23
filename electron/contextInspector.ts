@@ -459,7 +459,7 @@ export function parseClaudeContextMarkdown(
   };
 }
 
-function findClaudeExecutable(customPath?: string): CliLaunch | null {
+export function findClaudeExecutable(customPath?: string): CliLaunch | null {
   const home = os.homedir();
   const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
   const candidates = [

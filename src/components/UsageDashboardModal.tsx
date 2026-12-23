@@ -22,6 +22,7 @@ import {
   USAGE_BAR_CRITICAL_PCT,
   resolveUsageBarColor,
 } from './usage/statusCardUsage';
+import { ClaudePlanSection } from './usage/ClaudePlanSection';
 
 interface Props {
   onClose: () => void;
@@ -469,6 +470,13 @@ export const UsageDashboardModal: React.FC<Props> = ({
                     <span>{PROVIDER_LABELS[prov]}</span>
                   </div>
 
+                  {prov === 'claude' && (
+                    <ClaudePlanSection
+                      hasLimits={claudeWindows.size > 0 || bars.some((b) => !b.estimated)}
+                      onUsageRefreshed={claudeLive.refresh}
+                    />
+                  )}
+
                   <div className="space-y-3">
                     {bars.map((bar) => {
                       // Claude bars show the live utilization when available.
@@ -492,6 +500,7 @@ export const UsageDashboardModal: React.FC<Props> = ({
                           liveVal = claudeWindows.get(bar.id.slice('claude:'.length));
                         }
                       }
+                      if (bar.estimated && !liveVal) return null;
                       const pctLeft = liveVal ? liveVal.leftPct : bar.pctLeft;
                       const pctUsed = Math.max(0, Math.min(100, 100 - pctLeft));
                       const barResetAt = liveVal

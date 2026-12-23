@@ -88,12 +88,20 @@ test('worker: no double count, cache in memory, written at most every few minute
       (m) => m.id === id
     );
     assert.equal(res.ok, true, res.error);
-    return res.data as { totals: { processedTokens: number } };
+    return res.data as {
+      totals: { processedTokens: number };
+      limits: { id: string; provider: string; estimated?: boolean }[];
+    };
   };
 
   try {
     const first = await run();
     assert.equal(first.totals.processedTokens, 2 * 1100, 'two turns counted once, not four');
+    assert.deepEqual(
+      first.limits.filter((b) => b.provider === 'claude').map((b) => [b.id, b.estimated]),
+      [['claude:session', true], ['claude:main', true]],
+      'no reading from Claude: marked as an estimate'
+    );
     const savedAt = fs.statSync(cachePath).mtimeMs;
     const savedText = fs.readFileSync(cachePath, 'utf8');
     assert.ok(savedText.includes('msg_2'));
