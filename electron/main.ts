@@ -38,6 +38,7 @@ import { DotsService } from './dotsService';
 import { DiscordRpcService } from './discordRpc';
 import { RemoteControlService } from './remoteServer';
 import { SessionMgmtService } from './sessionMgmt';
+import { RaidenBridge } from './raidenBridge';
 import { RoadmapService } from './roadmap/service';
 import { publishDryRun, type PublishRequest } from './roadmap/pullRequest';
 import {
@@ -438,6 +439,26 @@ restartResume = new RestartResumeService({
 // Now, before anything below touches the sessions as they were saved.
 restartResume.start();
 remoteServer = new RemoteControlService(store, runner, broadcast, undefined, analytics);
+const raidenBridge = new RaidenBridge({
+  dataDir: store.getDataDir(),
+  enabled: () => store.getSettings().raidenControlEnabled === true,
+  projects: () => store.getSnapshot().projects,
+  sessions: () => store.getSnapshot().sessions,
+  getSession: (id) => store.getSessionSummary(id),
+  create: (req) => {
+    const s = store.createSession(req);
+    broadcast({ type: 'session-created', session: s });
+    return s;
+  },
+  send: (id, message, queue) => sessionMgmt!.sendRaidenMessage(id, message, queue),
+  revokeQueued: () => sessionMgmt?.revokeRaidenQueue(),
+  models: (provider) => [...new Set([
+    ...(provider === 'codex' ? codexService.getModels().map(m => m.id) :
+      provider === 'claude' ? modelCatalog.get().claude.map(m => m.id) : modelCatalog.get().gemini.map(m => m.id)),
+    ...store.getSnapshot().sessions.filter(s => s.provider === provider).map(s => s.model),
+  ])],
+  log: (msg) => logEvent('raiden', msg),
+});
 
 const userAuthorizedFiles = new Set<string>();
 const isSensitiveFile = (absPath: string): boolean => isSensitiveFileIn(absPath, store.getDataDir());
@@ -1313,6 +1334,7 @@ function registerIpcHandlers(): void {
   handle('voice:delete-models', () => deleteVoiceModels(voiceModelsDir));
   handle('settings:update', (_e, patch: Partial<AppSettings>) => {
     const safePatch: Partial<AppSettings> = { ...patch };
+    if ('raidenControlEnabled' in safePatch && typeof safePatch.raidenControlEnabled !== 'boolean') delete safePatch.raidenControlEnabled;
     if ('projectGroups' in safePatch) safePatch.projectGroups = sanitizeProjectGroups(safePatch.projectGroups);
     if ('idleCompactTest' in safePatch) safePatch.idleCompactTest = sanitizeIdleCompactTest(safePatch.idleCompactTest);
     if ('claudeAppLabel' in safePatch && typeof safePatch.claudeAppLabel !== 'boolean') delete safePatch.claudeAppLabel;
@@ -1409,6 +1431,7 @@ function registerIpcHandlers(): void {
       };
     }
     const updated = store.updateSettings(safePatch);
+    if ('raidenControlEnabled' in safePatch) void raidenBridge.sync(updated.raidenControlEnabled === true);
     if (patch.autoResumeAfterLimit !== undefined || patch.autoResumeWeeklyLimit !== undefined) {
       autoResume?.settingsChanged();
     }
@@ -2276,6 +2299,7 @@ app.whenReady().then(() => {
   if (store.getSettings().remoteControl?.enabled) {
     void remoteServer?.syncConfig();
   }
+  void raidenBridge.sync(store.getSettings().raidenControlEnabled === true);
   autoResume?.start();
   roadmap?.start();
   powerMonitor.on('resume', () => autoResume?.rearm());
@@ -2286,6 +2310,7 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  void raidenBridge.sync(false);
   void remoteServer?.stop();
   browserBridge.stop();
   dotsService.dispose();

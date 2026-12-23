@@ -130,6 +130,8 @@ async function main() {
   console.log('Packaging app bundle into release/Chud Code/resources/app/...');
   const appDir = path.join(OUT_DIR, 'resources', 'app');
   fs.mkdirSync(appDir, { recursive: true });
+  fs.mkdirSync(path.join(appDir, 'scripts'), { recursive: true });
+  fs.copyFileSync(path.join(ROOT, 'scripts', 'raiden-ctl.mjs'), path.join(appDir, 'scripts', 'raiden-ctl.mjs'));
 
   const runtimePkg = {
     name: pkg.name,

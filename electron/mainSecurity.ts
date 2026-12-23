@@ -100,7 +100,7 @@ export function isSensitiveFile(absPath: string, dataDir: string): boolean {
   const resolved = path.resolve(absPath);
   // `file.json::$DATA` reads the same bytes as `file.json`; no ordinary Windows file name has a colon
   if (process.platform === 'win32' && path.basename(resolved).includes(':')) return true;
-  const appFiles = ['state.json', 'browser-mcp.json'].flatMap((name) => {
+  const appFiles = ['state.json', 'browser-mcp.json', 'raiden-control.json'].flatMap((name) => {
     const p = path.join(dataDir, name);
     return [normFsPath(p), normFsPath(realPathOrSame(p))];
   });

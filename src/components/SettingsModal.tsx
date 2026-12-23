@@ -1365,6 +1365,18 @@ export const SettingsModal: React.FC<Props> = ({
 
           {tab === 'remote' && (
             <div className="space-y-4">
+              <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] flex items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="text-[13.5px] font-semibold text-white">Raiden local control</div>
+                  <p className="text-[12px] text-slate-400 leading-relaxed">Allow a trusted local client running under your Windows account to list projects and threads, create manual-permission threads, and send or explicitly queue messages. No LAN or internet access. Turning this off revokes the connection and cancels pending Raiden messages.</p>
+                </div>
+                <button type="button" role="switch" aria-label="Raiden local control" aria-checked={settings.raidenControlEnabled === true}
+                  onClick={() => { if (settings.raidenControlEnabled || window.confirm('Enable Raiden local control? A local client under your Windows account may start threads and send messages, which can use your model allowance.')) void onUpdateSettings({ raidenControlEnabled: !settings.raidenControlEnabled }); }}
+                  style={settings.raidenControlEnabled ? { backgroundColor: 'var(--accent)' } : undefined}
+                  className={"relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors " + (settings.raidenControlEnabled ? '' : 'bg-white/[0.15]')}>
+                  <span className={"inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform " + (settings.raidenControlEnabled ? 'translate-x-6' : 'translate-x-1')} />
+                </button>
+              </div>
               {/* Master Toggle Card */}
               <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-3">
                 <div className="flex items-center justify-between gap-4">

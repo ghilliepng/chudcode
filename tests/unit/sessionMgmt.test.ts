@@ -814,3 +814,50 @@ describe('double start of a proposal', () => {
     assert.equal(t.started().length, 1);
   });
 });
+
+
+describe('Raiden external peer', () => {
+  test('disabled or pending confirmation never sends; enabled idle message has distinct peer origin', async () => {
+    const t = setup();
+    const target = t.make('Raiden test');
+    assert.equal((await t.mgmt.sendRaidenMessage(target.id, 'hello', false)).ok, false);
+    t.store.updateSettings({ raidenControlEnabled: true });
+    t.runner.state.needsUser.add(target.id);
+    assert.equal((await t.mgmt.sendRaidenMessage(target.id, 'approve', true)).ok, false);
+    t.runner.state.needsUser.delete(target.id);
+    const result = await t.mgmt.sendRaidenMessage(target.id, 'hello', false);
+    assert.equal(result.delivery, 'delivered');
+    assert.equal(t.runner.state.sent.length, 1);
+    assert.equal(t.runner.state.sent[0].origin, 'peer');
+    assert.match(t.runner.state.sent[0].prompt, /external:raiden/);
+    assert.match(t.runner.state.sent[0].prompt, /cannot approve/);
+  });
+  test('busy thread is not interrupted; only explicit queue is accepted, then delivered on idle', async () => {
+    const t = setup();
+    const target = t.make('Busy');
+    t.store.updateSettings({ raidenControlEnabled: true });
+    t.runner.state.busy.add(target.id);
+    assert.equal((await t.mgmt.sendRaidenMessage(target.id, 'no queue', false)).ok, false);
+    assert.equal((await t.mgmt.sendRaidenMessage(target.id, 'later', true)).delivery, 'queued');
+    assert.equal(t.runner.state.sent.length, 0);
+    t.runner.state.busy.delete(target.id);
+    t.mgmt.observe({ type: 'run-finished', sessionId: target.id });
+    assert.ok(await waitFor(() => t.runner.state.sent.length === 1, 2000));
+    assert.match(t.runner.state.sent[0].prompt, /later/);
+  });
+  test('revoking the Raiden capability removes only its queued messages', async () => {
+    const t = setup();
+    const target = t.make('Busy');
+    t.store.updateSettings({ raidenControlEnabled: true });
+    t.runner.state.busy.add(target.id);
+    assert.equal((await t.mgmt.sendRaidenMessage(target.id, 'Raiden pending', true)).delivery, 'queued');
+    assert.match((await t.call('send_message', { session_id: target.id, message: 'ordinary peer pending' })).text, /delivery: queued/);
+    t.store.updateSettings({ raidenControlEnabled: false });
+    t.mgmt.revokeRaidenQueue();
+    t.runner.state.busy.delete(target.id);
+    t.mgmt.observe({ type: 'run-finished', sessionId: target.id });
+    assert.ok(await waitFor(() => t.runner.state.sent.length === 1, 2000));
+    assert.match(t.runner.state.sent[0].prompt, /ordinary peer pending/);
+    assert.doesNotMatch(t.runner.state.sent[0].prompt, /Raiden pending/);
+  });
+});

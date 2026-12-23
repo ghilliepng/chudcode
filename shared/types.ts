@@ -732,6 +732,8 @@ export interface AppSettings {
   idleCompactStatus?: IdleCompactStatus;
   discordRpc?: DiscordRpcSettings;
   remoteControl?: RemoteControlSettings;
+  /** Opt-in, same-PC Raiden control capability; disabled unless explicitly enabled. */
+  raidenControlEnabled?: boolean;
   ollamaBaseUrl?: string;
   /** Local Qwen backend: 'ollama' (default) or an OpenAI-compatible server such as Unsloth Studio. */
   localQwenBackend?: 'ollama' | 'openai';
