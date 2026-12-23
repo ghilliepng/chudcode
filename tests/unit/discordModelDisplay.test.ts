@@ -278,7 +278,6 @@ describe('DiscordRpcService presence integration', () => {
       discordRpc: {
         ...store.getSettings().discordRpc!,
         enabled: true,
-        clientId: '123456',
         showTokens: false,
       },
     });

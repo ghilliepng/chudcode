@@ -3,6 +3,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { estimateCostUsd, formatTokens, formatUsd } from '../shared/pricing';
+import { DISCORD_APPLICATION_ID, DISCORD_LARGE_IMAGE_KEY, DISCORD_STATE_IMAGES } from '../shared/discordRpc';
 import { getDiscordProjectLabel } from '../shared/projectName';
 import { formatDiscordModelAndEffort, type ModelDisplayContext } from '../shared/modelDisplay';
 import type { CodexModelInfo } from '../shared/codex';
@@ -114,7 +115,6 @@ export class DiscordRpcService {
   private socket: net.Socket | null = null;
   private ready = false;
   private connecting = false;
-  private activeClientId = '';
   private activeSessionId: string | null = null;
   private readonly appStartSec = Math.floor(Date.now() / 1000);
   private reconnectTimer: NodeJS.Timeout | null = null;
@@ -146,9 +146,6 @@ export class DiscordRpcService {
     const cfg = this.store.getSettings().discordRpc;
     return {
       enabled: Boolean(cfg?.enabled),
-      clientId: (cfg?.clientId || '').trim(),
-      largeImageKey: (cfg?.largeImageKey || 'chudcode').trim() || 'chudcode',
-      stateImages: cfg?.stateImages || {},
       showProjectName: cfg?.showProjectName !== false,
       showModel: cfg?.showModel !== false,
       showLiveActivity: cfg?.showLiveActivity !== false,
@@ -180,14 +177,10 @@ export class DiscordRpcService {
 
   syncConfig(): void {
     const cfg = this.getConfig();
-    if (!cfg.enabled || !cfg.clientId) {
+    if (!cfg.enabled) {
       this.disconnect(true);
       this.lastError = '';
       return;
-    }
-
-    if (this.activeClientId && this.activeClientId !== cfg.clientId) {
-      this.disconnect(true);
     }
 
     if (!this.socket && !this.connecting) {
@@ -199,7 +192,7 @@ export class DiscordRpcService {
 
   forceRefresh(): void {
     const cfg = this.getConfig();
-    if (!cfg.enabled || !cfg.clientId) {
+    if (!cfg.enabled) {
       this.disconnect(true);
       return;
     }
@@ -296,8 +289,7 @@ export class DiscordRpcService {
           ? 'Agent active'
           : 'Nothing Ever compiles';
 
-    const stateOverride = (cfg.stateImages?.[activityState] || '').trim();
-    const largeImage = stateOverride || cfg.largeImageKey || 'chudcode';
+    const largeImage = DISCORD_STATE_IMAGES[activityState] || DISCORD_LARGE_IMAGE_KEY;
 
     return {
       activityState,
@@ -318,15 +310,6 @@ export class DiscordRpcService {
         connected: false,
         state: 'disabled',
         message: 'Disabled',
-        preview,
-      };
-    }
-    if (!cfg.clientId) {
-      return {
-        enabled: true,
-        connected: false,
-        state: 'needs_client_id',
-        message: 'Enter a Discord Application Client ID to connect',
         preview,
       };
     }
@@ -353,7 +336,7 @@ export class DiscordRpcService {
   private scheduleReconnect(): void {
     if (this.reconnectTimer) return;
     const cfg = this.getConfig();
-    if (!cfg.enabled || !cfg.clientId) return;
+    if (!cfg.enabled) return;
     const delay =
       DISCORD_RECONNECT_DELAYS_MS[Math.min(this.reconnectAttempt, DISCORD_RECONNECT_DELAYS_MS.length - 1)];
     this.reconnectAttempt++;
@@ -394,7 +377,7 @@ export class DiscordRpcService {
 
   private async connect(): Promise<void> {
     const cfg = this.getConfig();
-    if (!cfg.enabled || !cfg.clientId || this.connecting || this.socket) return;
+    if (!cfg.enabled || this.connecting || this.socket) return;
 
     this.connecting = true;
     this.clearReconnect();
@@ -409,7 +392,7 @@ export class DiscordRpcService {
 
     // Re-check config in case user toggled off during probe
     const latestCfg = this.getConfig();
-    if (!latestCfg.enabled || !latestCfg.clientId) {
+    if (!latestCfg.enabled) {
       connectedSock?.destroy();
       return;
     }
@@ -422,7 +405,6 @@ export class DiscordRpcService {
 
     this.socket = connectedSock;
     this.ready = false;
-    this.activeClientId = latestCfg.clientId;
     this.recvBuffer = Buffer.alloc(0);
     this.lastError = '';
 
@@ -441,7 +423,7 @@ export class DiscordRpcService {
       connectedSock.write(
         encodeFrame(OP_HANDSHAKE, {
           v: 1,
-          client_id: latestCfg.clientId,
+          client_id: DISCORD_APPLICATION_ID,
         })
       );
     } catch {
@@ -510,7 +492,7 @@ export class DiscordRpcService {
 
   private schedulePresenceUpdate(immediate: boolean): void {
     const cfg = this.getConfig();
-    if (!cfg.enabled || !cfg.clientId || !this.ready || !this.socket) return;
+    if (!cfg.enabled || !this.ready || !this.socket) return;
     if (immediate) {
       if (this.flushTimer) {
         clearTimeout(this.flushTimer);
@@ -529,7 +511,7 @@ export class DiscordRpcService {
   private sendActivityNow(): void {
     if (!this.ready || !this.socket || this.socket.destroyed) return;
     const cfg = this.getConfig();
-    if (!cfg.enabled || !cfg.clientId) return;
+    if (!cfg.enabled) return;
 
     const preview = this.buildPreview();
     const activity: DiscordActivity = {
@@ -599,7 +581,6 @@ export class DiscordRpcService {
       }
     }
     this.cleanupSocket();
-    this.activeClientId = '';
     this.discordUsername = '';
   }
 }

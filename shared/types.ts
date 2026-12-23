@@ -544,9 +544,6 @@ export type DiscordRpcActivityState =
 
 export interface DiscordRpcSettings {
   enabled: boolean;
-  clientId: string;
-  largeImageKey: string;
-  stateImages?: Partial<Record<DiscordRpcActivityState, string>>;
   showProjectName: boolean;
   showModel: boolean;
   showLiveActivity: boolean;
@@ -556,7 +553,7 @@ export interface DiscordRpcSettings {
 export interface DiscordRpcStatus {
   enabled: boolean;
   connected: boolean;
-  state: 'disabled' | 'needs_client_id' | 'waiting' | 'connected';
+  state: 'disabled' | 'waiting' | 'connected';
   message: string;
   preview: {
     activityState: DiscordRpcActivityState;
