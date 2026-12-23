@@ -1,6 +1,6 @@
 {
   "name": "chudcode",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "license": "GPL-3.0-or-later",
   "description": "Multi-CLI desktop control center for Claude Code, Antigravity CLI (Neon), and Gemini CLI with nested sub-sessions and budget tracking.",
