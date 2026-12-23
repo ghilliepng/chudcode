@@ -752,9 +752,9 @@ export interface AppSettings {
   idleCompactStatus?: IdleCompactStatus;
   discordRpc?: DiscordRpcSettings;
   remoteControl?: RemoteControlSettings;
-  /** Opt-in, same-PC Raiden control capability; disabled unless explicitly enabled. */
+  /** Opt-in, same-PC ChatGPT Dot control capability (legacy key name, kept so existing consent stays valid); disabled unless explicitly enabled. */
   raidenControlEnabled?: boolean;
-  /** Owner-selected permission defaults only for newly created Raiden threads. */
+  /** Owner-selected permission defaults only for threads newly created through local control (legacy key name). */
   raidenPreferredPermissions?: boolean;
   ollamaBaseUrl?: string;
   /** Local Qwen backend: 'ollama' (default) or an OpenAI-compatible server such as Unsloth Studio. */
@@ -1210,6 +1210,7 @@ export interface DotsState {
   hydrating?: boolean;
   audible: boolean;
   onDotsPage: boolean;
+  /** The signed-in user's own Dot name read from the official view; '' while unknown. */
   dotName: string;
   callStatus: DotsCallStatus;
   muted: boolean;

@@ -1,0 +1,193 @@
+// The Dots integration works for anyone's Dot: names come from the official view, the fallback is generic,
+// and the original "raiden" identifiers stay as a compatibility contract.
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import {
+  GENERIC_DOT_NAME,
+  dotDisplayName,
+  dotPaletteLabels,
+  dotShortcutTitle,
+} from '../../shared/dotsUi';
+import type { DotsState } from '../../shared/types';
+import { DOTS_PARTITION, nextDotName, parseDotNameFromProfileLabel } from '../../electron/dotsPolicy';
+import { DotsService } from '../../electron/dotsService';
+import { RAIDEN_BRIDGE_FILE } from '../../electron/raidenBridge';
+import { LocalStore } from '../../electron/store';
+import { DotAvatar } from '../../src/components/DotIcon';
+import { DotsFloatingWidget } from '../../src/components/DotsFloatingWidget';
+import { tempDir } from '../helpers/tmp';
+
+const h = React.createElement;
+const root = process.cwd();
+const NAMES = ['Nova', 'Zoë’s Helper', '小猫', 'Mr. O\'Neil 3000', '👩‍🚀 Ada'];
+
+describe('Dot names', () => {
+  test('any name is read from the profile label; without a profile the label is generic', () => {
+    for (const name of [...NAMES, 'Raiden']) {
+      assert.equal(parseDotNameFromProfileLabel(`Open ${name}’s profile`), name);
+      assert.equal(dotDisplayName(name), name);
+    }
+    for (const none of [undefined, null, '', '  ']) assert.equal(dotDisplayName(none), GENERIC_DOT_NAME);
+    assert.equal(parseDotNameFromProfileLabel('Open profile menu'), null);
+    assert.equal(parseDotNameFromProfileLabel(`Open ${'x'.repeat(41)}’s profile`), null);
+    assert.equal(parseDotNameFromProfileLabel('Open No‮va\u0007’s profile'), 'Nova');
+  });
+
+  test('a known name survives reads without a profile, and is forgotten once signed out', () => {
+    assert.equal(nextDotName('', 'Nova', { onDotsPage: true, loading: false }), 'Nova');
+    assert.equal(nextDotName('Nova', null, { onDotsPage: true, loading: false }), 'Nova');
+    assert.equal(nextDotName('Nova', 'Ada', { onDotsPage: true, loading: false }), 'Ada');
+    assert.equal(nextDotName('Nova', null, { onDotsPage: false, loading: true }), 'Nova');
+    assert.equal(nextDotName('Nova', null, { onDotsPage: false, loading: false }), '');
+  });
+
+  test('the service publishes the official name and drops it after sign-out', async () => {
+    const states: DotsState[] = [];
+    const service = new DotsService({ getMainWindow: () => null, onStateChange: (s) => states.push(s) });
+    assert.equal(service.getState().dotName, '');
+    let url = 'https://chatgpt.com/dots';
+    let profileLabel = '';
+    const none = { found: false, count: 0, disabled: false, label: '' };
+    const webContents = {
+      isDestroyed: () => false,
+      getURL: () => url,
+      isCurrentlyAudible: () => false,
+      executeJavaScript: async () => ({
+        start: { found: true, count: 1, disabled: false, label: 'Start call' },
+        mute: { ...none, ariaPressed: null },
+        end: none,
+        timerText: '',
+        profileLabel,
+      }),
+    };
+    (service as unknown as { view: unknown }).view = { webContents };
+    assert.equal((await service.syncBridgeState()).dotName, '');
+    profileLabel = 'Open Nova’s profile';
+    assert.equal((await service.syncBridgeState()).dotName, 'Nova');
+    assert.equal(states.at(-1)?.dotName, 'Nova');
+    url = 'https://auth.openai.com/log-in';
+    assert.equal((await service.syncBridgeState()).dotName, '');
+    assert.equal(states.at(-1)?.dotName, '');
+  });
+});
+
+describe('Dot labels', () => {
+  const state = (over: Partial<DotsState> = {}): DotsState => ({
+    mounted: true,
+    visible: false,
+    loading: false,
+    hydrating: false,
+    audible: false,
+    onDotsPage: true,
+    dotName: '',
+    callStatus: 'idle',
+    muted: false,
+    timerText: '',
+    controls: { canStart: true, canMute: false, canEnd: false },
+    url: 'https://chatgpt.com/dots',
+    title: 'ChatGPT Dots',
+    canGoBack: false,
+    canGoForward: false,
+    embedFailed: false,
+    ...over,
+  });
+  const widget = (over: Partial<DotsState>, props: { expanded?: boolean; occluded?: boolean } = {}) =>
+    renderToStaticMarkup(
+      h(DotsFloatingWidget, {
+        dotsState: state(over),
+        expanded: false,
+        occluded: false,
+        onStateChange: () => {},
+        onSetExpanded: () => {},
+        onHide: () => {},
+        ...props,
+      })
+    );
+  /** Everything a user can read, without the sprite's file name. */
+  const visible = (html: string) => html.replace(/raiden-spritesheet\.png/g, '');
+
+  test('every widget state is generic without a profile', () => {
+    const signedOut = { onDotsPage: false, callStatus: 'unknown' as const };
+    const all = [
+      widget({}),
+      widget({ mounted: false, callStatus: 'unknown' }),
+      widget(signedOut),
+      widget({ callStatus: 'active', timerText: '00:10' }),
+      widget({ embedFailed: true }),
+      widget({}, { expanded: true }),
+      widget({}, { expanded: true, occluded: true }),
+    ];
+    for (const html of all) {
+      assert.match(html, /ChatGPT Dot/);
+      assert.doesNotMatch(html, /raiden/i);
+    }
+    assert.match(widget({}), /title="Call ChatGPT Dot"/);
+    assert.match(widget(signedOut), /Sign in to ChatGPT Dots/);
+  });
+
+  test('the widget shows the user\'s own Dot, with the bundled cat only for the Dot it belongs to', () => {
+    const nova = widget({ dotName: 'Nova' });
+    assert.match(nova, /title="Call Nova"/);
+    assert.doesNotMatch(nova, /raiden/i);
+    assert.match(widget({ dotName: 'Nova' }, { expanded: true }), /Loading Nova…/);
+    const raiden = widget({ dotName: 'Raiden' });
+    assert.match(raiden, /raiden-spritesheet\.png/);
+    assert.match(visible(raiden), /title="Call Raiden"/);
+    assert.match(renderToStaticMarkup(h(DotAvatar, { dotName: 'Nova' })), /aria-label="Nova"/);
+  });
+
+  test('command palette and sidebar shortcut follow the name', () => {
+    assert.equal(dotPaletteLabels('').toggle, 'Toggle Floating ChatGPT Dot Widget');
+    assert.equal(dotPaletteLabels('Nova').toggle, 'Toggle Floating Nova Widget (ChatGPT Dots)');
+    assert.equal(dotPaletteLabels('Nova').external, 'Open Nova in Browser App Window');
+    assert.equal(dotShortcutTitle({ callActive: false }), 'Open floating ChatGPT Dot widget (Ctrl+Shift+D)');
+    assert.match(dotShortcutTitle({ dotName: 'Nova', callActive: true, timerText: '01:02' }), /^Nova · Call active in background \(01:02\)/);
+    assert.match(dotShortcutTitle({ embedFailed: true, callActive: false }), /^ChatGPT Dot — opens/);
+    assert.match(dotShortcutTitle({ dotName: 'Nova', embedFailed: true, callActive: false }), /^Nova \(ChatGPT Dots\) — opens/);
+  });
+
+  test('no source file hardcodes a personal Dot name in anything shown', () => {
+    // The avatar check, and the window-title match that focuses an already-open browser window
+    const allowed = new Set(['shared/dotsUi.ts', 'electron/dotsService.ts']);
+    const offenders: string[] = [];
+    const walk = (dir: string) => {
+      for (const e of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
+        const rel = `${dir}/${e.name}`;
+        if (e.isDirectory()) walk(rel);
+        else if (/\.(tsx?|mjs|html)$/.test(e.name) && !allowed.has(rel)) {
+          const code = fs.readFileSync(path.join(root, rel), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+          if (/\bRaiden\b/.test(code)) offenders.push(rel);
+        }
+      }
+    };
+    for (const dir of ['src', 'electron', 'shared', 'scripts']) walk(dir);
+    assert.deepEqual(offenders, []);
+  });
+});
+
+describe('compatibility', () => {
+  test('partition, descriptor and client keep their names', () => {
+    assert.equal(DOTS_PARTITION, 'persist:chud-dots');
+    assert.equal(RAIDEN_BRIDGE_FILE, 'raiden-control.json');
+    const client = fs.readFileSync(path.join(root, 'scripts/raiden-ctl.mjs'), 'utf8');
+    for (const id of ['CHUD_RAIDEN_DATA_DIR', 'raiden-control.json']) assert.ok(client.includes(id), id);
+  });
+
+  test('local control is off by default, and consent saved by an earlier version still loads', () => {
+    const fresh = new LocalStore(tempDir('dots-fresh')).getSettings();
+    assert.notEqual(fresh.raidenControlEnabled, true);
+    assert.notEqual(fresh.raidenPreferredPermissions, true);
+    const dir = tempDir('dots-legacy');
+    fs.writeFileSync(
+      path.join(dir, 'state.json'),
+      JSON.stringify({ projects: [], sessions: [], settings: { raidenControlEnabled: true, raidenPreferredPermissions: true } })
+    );
+    const legacy = new LocalStore(dir).getSettings();
+    assert.equal(legacy.raidenControlEnabled, true);
+    assert.equal(legacy.raidenPreferredPermissions, true);
+  });
+});

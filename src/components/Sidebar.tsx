@@ -75,7 +75,7 @@ interface Props {
   /** Opens the Home (Roadmap) dashboard. */
   onOpenHome?: () => void;
   homeActive?: boolean;
-  /** Toggles the floating Raiden companion widget. */
+  /** Toggles the floating ChatGPT Dot widget. */
   onToggleRaiden?: () => void;
   dotsOpen?: boolean;
   dotsCallStatus?: DotsState['callStatus'];

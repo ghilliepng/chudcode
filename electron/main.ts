@@ -406,6 +406,7 @@ sessionMgmt = new SessionMgmtService(store, runner, broadcast, {
   getCatalogModels: () => [...modelCatalog.get().claude, ...modelCatalog.get().gemini].map((m) => m.id),
   getCodexModelInfo: (id) => codexService.getModelInfo(id),
   getCodexBars: () => codexService.getRateLimitBars(),
+  getDotName: () => dotsService.getState().dotName,
 });
 runner.setSdkMcpHost(sessionMgmt);
 // Roadmap dashboard host: ROADMAP.json access, start approvals and the background scheduler.

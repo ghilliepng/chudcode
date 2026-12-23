@@ -57,12 +57,23 @@ export function isAllowedDotsCallAction(value: unknown): value is 'start' | 'tog
   return typeof value === 'string' && (ALLOWED_DOTS_CALL_ACTIONS as ReadonlySet<string>).has(value);
 }
 
-/** Extracts the Dot name from an accessible profile label like "Open Raiden’s profile". */
+/** Extracts the Dot name from an accessible profile label like "Open Nova’s profile". */
 export function parseDotNameFromProfileLabel(label: string | undefined): string | null {
   if (!label) return null;
   const m = /^Open\s+(.+?)['’]s\s+profile$/i.exec(label.trim());
-  const name = m?.[1]?.trim();
+  // Page text: drop control and direction-override characters before it is shown elsewhere in the app.
+  const name = m?.[1]?.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, '').trim();
   return name && name.length <= 40 ? name : null;
+}
+
+/**
+ * The Dot name to show after a state read. A read without a visible profile keeps the known name;
+ * settling away from /dots (signed out, switching account) forgets it, so one account's Dot is never
+ * shown for another.
+ */
+export function nextDotName(prev: string, parsed: string | null, at: { onDotsPage: boolean; loading: boolean }): string {
+  if (at.onDotsPage) return parsed || prev;
+  return at.loading ? prev : '';
 }
 
 /** Strictly matches call timer readouts (MM:SS or H:MM:SS) so prose is never misread as a timer. */

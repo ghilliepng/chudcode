@@ -1,5 +1,55 @@
 import type { DotsCallAction, DotsState } from './types';
 
+/** Shown wherever the signed-in user's own Dot name isn't known (signed out, still loading, no profile). */
+export const GENERIC_DOT_NAME = 'ChatGPT Dot';
+export const DOTS_VIEW_TITLE = 'ChatGPT Dots';
+
+/** The Dot's own name as read from the official view, or the generic label. */
+export function dotDisplayName(dotName: string | null | undefined): string {
+  return dotName?.trim() || GENERIC_DOT_NAME;
+}
+
+/**
+ * The bundled animated cat is one particular Dot's avatar, so only a Dot with that name gets it.
+ * Every other Dot (and an unknown one) gets the neutral icon.
+ */
+export function hasBundledDotAvatar(dotName: string | null | undefined): boolean {
+  return dotName?.trim() === 'Raiden';
+}
+
+/** Command palette wording. */
+export function dotPaletteLabels(dotName: string | null | undefined): { toggle: string; toggleHint: string; external: string } {
+  const name = dotDisplayName(dotName);
+  return {
+    toggle: name === GENERIC_DOT_NAME ? `Toggle Floating ${name} Widget` : `Toggle Floating ${name} Widget (ChatGPT Dots)`,
+    toggleHint: `Show or hide the draggable ${name} call widget without leaving your coding workspace`,
+    external: `Open ${name} in Browser App Window`,
+  };
+}
+
+/** Tooltip of the sidebar's Dot shortcut. */
+export function dotShortcutTitle(s: {
+  dotName?: string | null;
+  embedFailed?: boolean;
+  callActive: boolean;
+  open?: boolean;
+  timerText?: string;
+}): string {
+  const name = dotDisplayName(s.dotName);
+  const timer = s.timerText ? ` (${s.timerText})` : '';
+  if (s.embedFailed) {
+    return `${name === GENERIC_DOT_NAME ? name : `${name} (ChatGPT Dots)`} — opens in browser app window (Ctrl+Shift+D)`;
+  }
+  if (s.callActive) {
+    return s.open
+      ? `${name} · Call active${timer} — click to hide floating widget (Ctrl+Shift+D)`
+      : `${name} · Call active in background${timer} — click to show floating widget (Ctrl+Shift+D)`;
+  }
+  return s.open
+    ? `Hide floating ${name} widget (keeps session alive, Ctrl+Shift+D)`
+    : `Open floating ${name} widget (Ctrl+Shift+D)`;
+}
+
 export type DotsCompactMode =
   | 'embed-failed'
   | 'active-call'
@@ -18,7 +68,7 @@ export interface DotsCompactPresentation {
 }
 
 /**
- * Pure presentation state machine for the compact Raiden widget.
+ * Pure presentation state machine for the compact ChatGPT Dots widget.
  * Guarantees one stable Connecting state while genuinely initializing/hydrating, never fakes readiness,
  * and never flickers back to Sign-in / Open Official View while loading or after real controls are confirmed.
  */

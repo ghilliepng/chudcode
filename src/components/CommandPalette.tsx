@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRightLeft,
   BarChart3,
-  Cat,
   ExternalLink,
   House,
   Columns2,
@@ -23,6 +22,8 @@ import {
 } from 'lucide-react';
 import type { Project, ProviderId, Session } from '../../shared/types';
 import { getProjectDisplayName } from '../../shared/projectName';
+import { dotPaletteLabels } from '../../shared/dotsUi';
+import { DotIcon } from './DotIcon';
 
 export interface PaletteItem {
   id: string;
@@ -52,6 +53,8 @@ interface Props {
   onToggleFileBrowser?: () => void;
   onOpenHome?: () => void;
   onOpenDots?: () => void;
+  /** The user's own Dot name; '' while unknown. */
+  dotName?: string;
   onOpenDotsExternal?: () => void;
   onOpenImageCompare?: () => void;
   onPreviewFile?: (filePath: string) => void;
@@ -84,6 +87,7 @@ const CommandPaletteInner: React.FC<Props> = ({
   onToggleFileBrowser,
   onOpenHome,
   onOpenDots,
+  dotName,
   onOpenDotsExternal,
   onOpenImageCompare,
   onPreviewFile,
@@ -161,10 +165,10 @@ const CommandPaletteInner: React.FC<Props> = ({
             {
               id: 'act:dots',
               group: 'Actions' as const,
-              label: 'Toggle Floating Raiden Widget (ChatGPT Dots)',
-              subtitle: 'Show or hide the draggable Raiden call widget without leaving your coding workspace',
+              label: dotPaletteLabels(dotName).toggle,
+              subtitle: dotPaletteLabels(dotName).toggleHint,
               shortcut: 'Ctrl+Shift+D',
-              icon: <Cat className="w-4 h-4 text-brand-300" />,
+              icon: <DotIcon dotName={dotName} className="w-4 h-4 text-brand-300" />,
               onSelect: () => onOpenDots(),
             },
           ]
@@ -174,7 +178,7 @@ const CommandPaletteInner: React.FC<Props> = ({
             {
               id: 'act:dots-external',
               group: 'Actions' as const,
-              label: 'Open Raiden in Browser App Window',
+              label: dotPaletteLabels(dotName).external,
               subtitle: 'Launch or focus chatgpt.com/dots in a Chrome/Edge app window',
               icon: <ExternalLink className="w-4 h-4 text-brand-300" />,
               onSelect: () => onOpenDotsExternal(),
@@ -353,6 +357,7 @@ const CommandPaletteInner: React.FC<Props> = ({
     return out;
   }, [
     activeSession,
+    dotName,
     isBrowserOpen,
     isFileBrowserOpen,
     isSplitActive,

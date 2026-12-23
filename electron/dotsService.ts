@@ -56,6 +56,7 @@ import {
   isCallTimerText,
   isDotsPageUrl,
   isDotsSafeNavUrl,
+  nextDotName,
   parseDotNameFromProfileLabel,
   reconcileCallStartedAt,
   safeDotsUrlForLog,
@@ -69,6 +70,7 @@ import type {
   DotsFallbackResult,
   DotsState,
 } from '../shared/types';
+import { DOTS_VIEW_TITLE } from '../shared/dotsUi';
 
 export interface DotsServiceDeps {
   getMainWindow: () => BrowserWindow | null;
@@ -81,6 +83,9 @@ const HIDDEN_LAYOUT_BOUNDS: DotsBounds = { x: 0, y: 0, width: 460, height: 680 }
 
 /** Maximum time after did-stop-loading on /dots to keep a stable Connecting state while the SPA mounts controls. */
 const READINESS_WAIT_MS = 8000;
+
+/** Extra once-a-second reads after a background load, for a profile button that mounts after the call controls. */
+const NAME_READ_ATTEMPTS = 30;
 
 const ALLOWLISTED_SELECTORS: Record<DotsCallAction, string> = {
   start: 'button[aria-label="Start call"], button[aria-label="Call"], button[aria-label="Voice call"]',
@@ -306,6 +311,7 @@ export class DotsService {
   private viewCreatedAt = 0;
   private firstLoadStoppedAt = 0;
   private firstReadyLogged = false;
+  private nameReadsLeft = NAME_READ_ATTEMPTS;
   private state: DotsState = {
     mounted: false,
     visible: false,
@@ -313,13 +319,13 @@ export class DotsService {
     hydrating: false,
     audible: false,
     onDotsPage: false,
-    dotName: 'Raiden',
+    dotName: '',
     callStatus: 'unknown',
     muted: false,
     timerText: '',
     controls: { canStart: false, canMute: false, canEnd: false },
     url: DOTS_URL,
-    title: 'Raiden · ChatGPT Dots',
+    title: DOTS_VIEW_TITLE,
     canGoBack: false,
     canGoForward: false,
     embedFailed: false,
@@ -374,7 +380,7 @@ export class DotsService {
   /**
    * Safely prewarms the isolated Dots view in the background after Chud Code's first paint
    * ONLY when an existing persist:chud-dots session is already present on disk.
-   * Reuses the same isolated WebContentsView when the user clicks the Raiden shortcut.
+   * Reuses the same isolated WebContentsView when the user clicks the Dot shortcut.
    */
   prewarm(): boolean {
     if (this.view && !this.view.webContents.isDestroyed()) return true;
@@ -485,7 +491,7 @@ export class DotsService {
     const syncNav = () => {
       if (!this.view || this.view.webContents.isDestroyed()) return;
       const curUrl = wc.getURL() || this.state.url;
-      const curTitle = wc.getTitle() || 'Raiden · ChatGPT Dots';
+      const curTitle = wc.getTitle() || DOTS_VIEW_TITLE;
       this.patchState({
         url: curUrl,
         title: curTitle,
@@ -533,7 +539,8 @@ export class DotsService {
       if (!this.firstLoadStoppedAt) this.firstLoadStoppedAt = Date.now();
       const curUrl = wc.getURL();
       const onDots = isDotsPageUrl(curUrl);
-      const curTitle = wc.getTitle() || 'Raiden · ChatGPT Dots';
+      this.nameReadsLeft = NAME_READ_ATTEMPTS;
+      const curTitle = wc.getTitle() || DOTS_VIEW_TITLE;
       if (onDots) {
         void this.ensureImageEnhancerInstalled(wc);
         // Atomically transition loading -> hydrating (when controls are not yet confirmed) so UI never flickers.
@@ -1006,7 +1013,9 @@ export class DotsService {
       this.syncTimer = setInterval(() => {
         if (!this.view || this.view.webContents.isDestroyed()) return;
         if (this.actionInFlight) return;
-        if (this.widgetActive || this.state.callStatus === 'active' || this.state.audible) {
+        const readName = this.state.onDotsPage && !this.state.dotName && this.nameReadsLeft > 0;
+        if (this.widgetActive || this.state.callStatus === 'active' || this.state.audible || readName) {
+          if (readName) this.nameReadsLeft -= 1;
           void this.syncBridgeState();
         }
       }, 1000);
@@ -1033,6 +1042,7 @@ export class DotsService {
         // Preserve hydrating while initial navigation to /dots is still in flight (e.g. about:blank -> /dots).
         hydrating: this.state.loading ? this.state.hydrating : false,
         audible,
+        dotName: nextDotName(this.state.dotName, null, { onDotsPage: false, loading: this.state.loading }),
         callStatus: 'unknown',
         muted: false,
         timerText: '',
@@ -1090,7 +1100,7 @@ export class DotsService {
           onDotsPage: true,
           hydrating: callStatus !== 'unknown' ? false : this.state.hydrating,
           audible,
-          dotName: parsedName || this.state.dotName,
+          dotName: nextDotName(this.state.dotName, parsedName, { onDotsPage: true, loading: this.state.loading }),
           callStatus,
           muted,
           timerText,
@@ -1147,7 +1157,7 @@ export class DotsService {
         ok: false,
         action,
         reason: 'not-on-dots',
-        message: 'Sign in or open Raiden in the official Dots view first.',
+        message: 'Sign in or open your Dot in the official Dots view first.',
         fallbackToOfficial: true,
         state: this.getState(),
       };

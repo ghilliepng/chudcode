@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Same-PC client for the opt-in Raiden control bridge. Credentials never enter argv/stdout.
+// Same-PC client for the opt-in ChatGPT Dot local control bridge (the file name is kept for existing clients). Credentials never enter argv/stdout.
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -40,7 +40,7 @@ try {
   const dataDir = process.env.CHUD_RAIDEN_DATA_DIR || path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'ChudCode');
   let config;
   try { config = JSON.parse(fs.readFileSync(path.join(dataDir, 'raiden-control.json'), 'utf8')); }
-  catch { throw new Error('Raiden local control is not running. Enable it in Chudcode Settings > Remote Control.'); }
+  catch { throw new Error('ChatGPT Dot local control is not running. Enable it in Chudcode Settings > Remote Control.'); }
   if (config.version !== 1 || !Number.isInteger(config.port) || config.port <= 0 || config.port > 65535 || !/^[0-9a-f]{64}$/.test(config.token || '')) throw new Error('Local connection descriptor is invalid.');
   const response = await fetch('http://127.0.0.1:' + config.port + route, {
     method: body ? 'POST' : 'GET',

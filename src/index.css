@@ -122,7 +122,7 @@ body,
     linear-gradient(180deg, var(--bg-base) 0%, color-mix(in srgb, var(--surface-bg) 90%, var(--accent-secondary)) 60%, var(--bg-base) 100%);
 }
 
-/* Shared theme-derived surface for floating workspace cards (Status card, Sidebar, Raiden & side panels).
+/* Shared theme-derived surface for floating workspace cards (Status card, Sidebar, Dots & side panels).
    Derives background, border and text from the active theme variables without hard-coding colours. */
 .floating-theme-card {
   background-color: color-mix(in srgb, var(--surface-bg) 88%, transparent);
