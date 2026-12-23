@@ -1354,7 +1354,7 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
                       : 'text-slate-300 hover:bg-white/[0.08] hover:text-white'
                 }`}
               >
-                <DotIcon dotName={dotsDotName} className="w-4 h-4" />
+                <DotIcon className="w-4 h-4" />
                 {dotCallActive ? (
                   <span
                     className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-emerald-400"

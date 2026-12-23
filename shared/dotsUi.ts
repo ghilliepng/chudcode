@@ -9,14 +9,6 @@ export function dotDisplayName(dotName: string | null | undefined): string {
   return dotName?.trim() || GENERIC_DOT_NAME;
 }
 
-/**
- * The bundled animated cat is one particular Dot's avatar, so only a Dot with that name gets it.
- * Every other Dot (and an unknown one) gets the neutral icon.
- */
-export function hasBundledDotAvatar(dotName: string | null | undefined): boolean {
-  return dotName?.trim() === 'Raiden';
-}
-
 /** Command palette wording. */
 export function dotPaletteLabels(dotName: string | null | undefined): { toggle: string; toggleHint: string; external: string } {
   const name = dotDisplayName(dotName);

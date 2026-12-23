@@ -17,7 +17,8 @@ import { DOTS_PARTITION, nextDotName, parseDotNameFromProfileLabel } from '../..
 import { DotsService } from '../../electron/dotsService';
 import { RAIDEN_BRIDGE_FILE } from '../../electron/raidenBridge';
 import { LocalStore } from '../../electron/store';
-import { DotAvatar } from '../../src/components/DotIcon';
+import { DotAvatar, DotIcon } from '../../src/components/DotIcon';
+import { DOT_CAT_AVATAR_KEY, readDotCatAvatar, setDotCatAvatar } from '../../src/utils/dotAvatarPref';
 import { DotsFloatingWidget } from '../../src/components/DotsFloatingWidget';
 import { tempDir } from '../helpers/tmp';
 
@@ -107,9 +108,6 @@ describe('Dot labels', () => {
         ...props,
       })
     );
-  /** Everything a user can read, without the sprite's file name. */
-  const visible = (html: string) => html.replace(/raiden-spritesheet\.png/g, '');
-
   test('every widget state is generic without a profile', () => {
     const signedOut = { onDotsPage: false, callStatus: 'unknown' as const };
     const all = [
@@ -129,15 +127,61 @@ describe('Dot labels', () => {
     assert.match(widget(signedOut), /Sign in to ChatGPT Dots/);
   });
 
-  test('the widget shows the user\'s own Dot, with the bundled cat only for the Dot it belongs to', () => {
-    const nova = widget({ dotName: 'Nova' });
-    assert.match(nova, /title="Call Nova"/);
-    assert.doesNotMatch(nova, /raiden/i);
+  /** Runs with a throwaway localStorage, as the renderer has. */
+  const withStorage = (seed: Record<string, string>, run: () => void) => {
+    const data = new Map(Object.entries(seed));
+    const g = globalThis as { localStorage?: unknown };
+    const before = Object.getOwnPropertyDescriptor(g, 'localStorage');
+    Object.defineProperty(g, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => data.get(k) ?? null,
+        setItem: (k: string, v: string) => void data.set(k, v),
+        removeItem: (k: string) => void data.delete(k),
+      },
+    });
+    try {
+      run();
+    } finally {
+      if (before) Object.defineProperty(g, 'localStorage', before);
+      else delete g.localStorage;
+    }
+  };
+
+  test('the widget shows the user\'s own Dot name in both states', () => {
+    assert.match(widget({ dotName: 'Nova' }), /title="Call Nova"/);
     assert.match(widget({ dotName: 'Nova' }, { expanded: true }), /Loading Nova…/);
-    const raiden = widget({ dotName: 'Raiden' });
-    assert.match(raiden, /raiden-spritesheet\.png/);
-    assert.match(visible(raiden), /title="Call Raiden"/);
+    assert.match(widget({ dotName: 'Raiden' }), /title="Call Raiden"/);
     assert.match(renderToStaticMarkup(h(DotAvatar, { dotName: 'Nova' })), /aria-label="Nova"/);
+  });
+
+  test('compact card and expanded header are neutral by default for every name, Raiden included', () => {
+    withStorage({}, () => {
+      assert.equal(readDotCatAvatar(), false);
+      for (const dotName of ['', 'Nova', 'Raiden']) {
+        for (const expanded of [false, true]) {
+          const html = widget({ dotName }, { expanded });
+          assert.doesNotMatch(html, /raiden-spritesheet/, `${dotName || 'no profile'} expanded=${expanded}`);
+          assert.match(html, /lucide-circle-dot/);
+        }
+      }
+      assert.match(renderToStaticMarkup(h(DotIcon)), /lucide-circle-dot/);
+    });
+  });
+
+  test('the cat is a local opt-in that applies to both states and turns off again', () => {
+    withStorage({}, () => {
+      setDotCatAvatar(true);
+      for (const dotName of ['', 'Nova', 'Raiden']) {
+        for (const expanded of [false, true]) {
+          assert.match(widget({ dotName }, { expanded }), /raiden-spritesheet\.png/);
+        }
+      }
+      assert.match(renderToStaticMarkup(h(DotIcon)), /lucide-cat/);
+      setDotCatAvatar(false);
+      assert.doesNotMatch(widget({ dotName: 'Raiden' }), /raiden-spritesheet/);
+    });
+    withStorage({ [DOT_CAT_AVATAR_KEY]: 'true' }, () => assert.equal(readDotCatAvatar(), false));
   });
 
   test('command palette and sidebar shortcut follow the name', () => {
@@ -151,8 +195,8 @@ describe('Dot labels', () => {
   });
 
   test('no source file hardcodes a personal Dot name in anything shown', () => {
-    // The avatar check, and the window-title match that focuses an already-open browser window
-    const allowed = new Set(['shared/dotsUi.ts', 'electron/dotsService.ts']);
+    // The window-title match that focuses an already-open browser window
+    const allowed = new Set(['electron/dotsService.ts']);
     const offenders: string[] = [];
     const walk = (dir: string) => {
       for (const e of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {

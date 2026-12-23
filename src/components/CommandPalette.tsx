@@ -24,6 +24,7 @@ import type { Project, ProviderId, Session } from '../../shared/types';
 import { getProjectDisplayName } from '../../shared/projectName';
 import { dotPaletteLabels } from '../../shared/dotsUi';
 import { DotIcon } from './DotIcon';
+import { setDotCatAvatar, useDotCatAvatar } from '../utils/dotAvatarPref';
 
 export interface PaletteItem {
   id: string;
@@ -115,6 +116,7 @@ const CommandPaletteInner: React.FC<Props> = ({
 
   const projectMap = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
 
+  const dotCatAvatar = useDotCatAvatar();
   const items = useMemo<PaletteItem[]>(() => {
     const out: PaletteItem[] = [
       {
@@ -168,8 +170,16 @@ const CommandPaletteInner: React.FC<Props> = ({
               label: dotPaletteLabels(dotName).toggle,
               subtitle: dotPaletteLabels(dotName).toggleHint,
               shortcut: 'Ctrl+Shift+D',
-              icon: <DotIcon dotName={dotName} className="w-4 h-4 text-brand-300" />,
+              icon: <DotIcon className="w-4 h-4 text-brand-300" />,
               onSelect: () => onOpenDots(),
+            },
+            {
+              id: 'act:dots-avatar',
+              group: 'Actions' as const,
+              label: dotCatAvatar ? 'Use Neutral Dot Avatar' : 'Use Animated Cat Dot Avatar',
+              subtitle: 'How your ChatGPT Dot is drawn in Chud Code on this PC',
+              icon: <DotIcon className="w-4 h-4 text-brand-300" />,
+              onSelect: () => setDotCatAvatar(!dotCatAvatar),
             },
           ]
         : []),
@@ -357,6 +367,7 @@ const CommandPaletteInner: React.FC<Props> = ({
     return out;
   }, [
     activeSession,
+    dotCatAvatar,
     dotName,
     isBrowserOpen,
     isFileBrowserOpen,

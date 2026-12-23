@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Cat, CircleDot } from 'lucide-react';
-import { dotDisplayName, hasBundledDotAvatar } from '../../shared/dotsUi';
+import { dotDisplayName } from '../../shared/dotsUi';
+import { useDotCatAvatar } from '../utils/dotAvatarPref';
 
 // Bundled sprite sheet: 1536×2288 (8×11 grid of 192×208 RGBA cells).
 // Row 0 contains 7 populated idle animation frames (columns 0..6; column 7 is transparent/empty).
@@ -13,8 +14,8 @@ const IDLE_ROW_FRAMES = 7;
 const IDLE_FRAME_MS = 185;
 
 /** Small glyph for menus and buttons. */
-export const DotIcon: React.FC<{ dotName?: string; className?: string }> = ({ dotName, className }) =>
-  hasBundledDotAvatar(dotName) ? <Cat className={className} /> : <CircleDot className={className} />;
+export const DotIcon: React.FC<{ className?: string }> = ({ className }) =>
+  useDotCatAvatar() ? <Cat className={className} /> : <CircleDot className={className} />;
 
 interface AvatarProps {
   dotName?: string;
@@ -50,11 +51,12 @@ const SpriteAvatar: React.FC<{ label: string; scale: number }> = ({ label, scale
   );
 };
 
-/** The widget's avatar: the bundled animated cat for the Dot it belongs to, a neutral icon for every other Dot. */
+/** The widget's avatar: a neutral graphic for every Dot, or the bundled animated cat once the user turned it on. */
 export const DotAvatar: React.FC<AvatarProps> = ({ dotName, size = 'card' }) => {
   const label = dotDisplayName(dotName);
   const scale = size === 'header' ? 0.42 : 1;
-  if (hasBundledDotAvatar(dotName)) return <SpriteAvatar label={label} scale={scale} />;
+  const cat = useDotCatAvatar();
+  if (cat) return <SpriteAvatar label={label} scale={scale} />;
   return (
     <div
       role="img"

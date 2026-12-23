@@ -3017,7 +3017,7 @@ export default function App() {
                   className="w-full flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-white/[0.08] text-left"
                 >
                   <span className="flex items-center gap-2 min-w-0">
-                    <DotIcon dotName={dotsState.dotName} className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <DotIcon className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <span className="truncate">{dotDisplayName(dotsState.dotName)}</span>
                     {dotsState.callStatus === 'active' && (
                       <span className="text-[10.5px] text-emerald-300 tabular-nums shrink-0">
