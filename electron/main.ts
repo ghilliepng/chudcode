@@ -441,7 +441,7 @@ restartResume.start();
 remoteServer = new RemoteControlService(store, runner, broadcast, undefined, analytics);
 const raidenBridge = new RaidenBridge({
   dataDir: store.getDataDir(),
-  enabled: () => store.getSettings().raidenControlEnabled === true,
+  enabled: () => store.getSettings().raidenControlEnabled === true && store.getSettings().raidenPreferredPermissions === true,
   projects: () => store.getSnapshot().projects,
   sessions: () => store.getSnapshot().sessions,
   getSession: (id) => store.getSessionSummary(id),
@@ -1434,7 +1434,7 @@ function registerIpcHandlers(): void {
       };
     }
     const updated = store.updateSettings(safePatch);
-    if ('raidenControlEnabled' in safePatch) void raidenBridge.sync(updated.raidenControlEnabled === true);
+    if ('raidenControlEnabled' in safePatch || 'raidenPreferredPermissions' in safePatch) void raidenBridge.sync(updated.raidenControlEnabled === true && updated.raidenPreferredPermissions === true);
     if (patch.autoResumeAfterLimit !== undefined || patch.autoResumeWeeklyLimit !== undefined) {
       autoResume?.settingsChanged();
     }
@@ -2302,7 +2302,7 @@ app.whenReady().then(() => {
   if (store.getSettings().remoteControl?.enabled) {
     void remoteServer?.syncConfig();
   }
-  void raidenBridge.sync(store.getSettings().raidenControlEnabled === true);
+  void raidenBridge.sync(store.getSettings().raidenControlEnabled === true && store.getSettings().raidenPreferredPermissions === true);
   autoResume?.start();
   roadmap?.start();
   powerMonitor.on('resume', () => autoResume?.rearm());

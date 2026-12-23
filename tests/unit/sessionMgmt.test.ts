@@ -821,7 +821,7 @@ describe('Raiden external peer', () => {
     const t = setup();
     const target = t.make('Raiden test');
     assert.equal((await t.mgmt.sendRaidenMessage(target.id, 'hello', false)).ok, false);
-    t.store.updateSettings({ raidenControlEnabled: true });
+    t.store.updateSettings({ raidenControlEnabled: true, raidenPreferredPermissions: true });
     t.runner.state.needsUser.add(target.id);
     assert.equal((await t.mgmt.sendRaidenMessage(target.id, 'approve', true)).ok, false);
     t.runner.state.needsUser.delete(target.id);
@@ -835,7 +835,7 @@ describe('Raiden external peer', () => {
   test('busy thread is not interrupted; only explicit queue is accepted, then delivered on idle', async () => {
     const t = setup();
     const target = t.make('Busy');
-    t.store.updateSettings({ raidenControlEnabled: true });
+    t.store.updateSettings({ raidenControlEnabled: true, raidenPreferredPermissions: true });
     t.runner.state.busy.add(target.id);
     assert.equal((await t.mgmt.sendRaidenMessage(target.id, 'no queue', false)).ok, false);
     assert.equal((await t.mgmt.sendRaidenMessage(target.id, 'later', true)).delivery, 'queued');
@@ -848,7 +848,7 @@ describe('Raiden external peer', () => {
   test('revoking the Raiden capability removes only its queued messages', async () => {
     const t = setup();
     const target = t.make('Busy');
-    t.store.updateSettings({ raidenControlEnabled: true });
+    t.store.updateSettings({ raidenControlEnabled: true, raidenPreferredPermissions: true });
     t.runner.state.busy.add(target.id);
     assert.equal((await t.mgmt.sendRaidenMessage(target.id, 'Raiden pending', true)).delivery, 'queued');
     assert.match((await t.call('send_message', { session_id: target.id, message: 'ordinary peer pending' })).text, /delivery: queued/);
