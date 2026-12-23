@@ -74,6 +74,7 @@ import {
   type ProjectGitWorkflowMode,
 } from '../shared/gitActions';
 import { resolveLocalPaths } from './localPathResolver';
+import { preserveWindowsMicLevel } from './callAudioPolicy';
 import { ThumbnailService } from './imageThumbs';
 import {
   isValidProviderId,
@@ -140,6 +141,10 @@ import type {
   StreamEventPayload,
   UsageAnalyticsRequest,
 } from '../shared/types';
+
+// Chromium WebRTC's analog gain controller must not change the user's Windows mic slider.
+// Set before app.ready, without removing other disabled Chromium features.
+preserveWindowsMicLevel(app.commandLine, process.platform);
 
 let mainWindow: BrowserWindow | null = null;
 
