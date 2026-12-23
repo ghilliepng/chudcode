@@ -1153,6 +1153,8 @@ export interface DotsState {
   mounted: boolean;
   visible: boolean;
   loading: boolean;
+  /** True while the official /dots SPA is still mounting its real call controls after initial load. */
+  hydrating?: boolean;
   audible: boolean;
   onDotsPage: boolean;
   dotName: string;

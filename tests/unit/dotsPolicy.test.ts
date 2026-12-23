@@ -2,6 +2,8 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { deriveDotsCompactPresentation } from '../../shared/dotsUi';
+import type { DotsState } from '../../shared/types';
 import {
   DOTS_ALLOWED_ORIGIN,
   DOTS_PARTITION,
@@ -12,6 +14,7 @@ import {
   dotsWindowOpenDecision,
   findExternalAppBrowser,
   formatCallTimer,
+  hasStoredDotsSession,
   isAllowedDotsCallAction,
   isCallTimerText,
   isDotsPageUrl,
@@ -305,5 +308,146 @@ describe('Dots UI bridge allowlist and semantic parsers', () => {
     // No official timer yet: anchor on first verified active call and keep it steady
     assert.equal(reconcileCallStartedAt(undefined, '', now), now);
     assert.equal(reconcileCallStartedAt(now, '', now + 5000), now);
+  });
+});
+
+describe('hasStoredDotsSession', () => {
+  test('detects existing ChatGPT IndexedDB folder without reading cookies or tokens', () => {
+    const storagePath = 'C:\\Users\\Test\\AppData\\Roaming\\Chud Code\\Partitions\\chud-dots';
+    assert.equal(
+      hasStoredDotsSession(storagePath, {
+        existsSync: (p) => p.endsWith('IndexedDB'),
+        readdirSync: () => ['https_chatgpt.com_0.indexeddb.leveldb'],
+      }),
+      true
+    );
+    assert.equal(
+      hasStoredDotsSession(storagePath, {
+        existsSync: (p) => p.endsWith('IndexedDB'),
+        readdirSync: () => ['https_other.example_0.indexeddb.leveldb'],
+      }),
+      false
+    );
+    assert.equal(
+      hasStoredDotsSession(storagePath, {
+        existsSync: () => false,
+        readdirSync: () => [],
+      }),
+      false
+    );
+    assert.equal(hasStoredDotsSession(null), false);
+  });
+});
+
+describe('deriveDotsCompactPresentation', () => {
+  const baseState = (over: Partial<DotsState> = {}): DotsState => ({
+    mounted: false,
+    visible: false,
+    loading: false,
+    hydrating: false,
+    audible: false,
+    onDotsPage: false,
+    dotName: 'Raiden',
+    callStatus: 'unknown',
+    muted: false,
+    timerText: '',
+    controls: { canStart: false, canMute: false, canEnd: false },
+    url: DOTS_URL,
+    title: 'Raiden · ChatGPT Dots',
+    canGoBack: false,
+    canGoForward: false,
+    embedFailed: false,
+    ...over,
+  });
+
+  test('holds one stable Connecting state across unmounted, loading, and SPA hydration without flickering', () => {
+    // Frame 0 before ensureView returns
+    assert.deepEqual(deriveDotsCompactPresentation(baseState(), null, ''), {
+      mode: 'connecting',
+      subtitle: 'Connecting…',
+      isConnecting: true,
+      canStartCall: false,
+    });
+    // Mounted & loading before did-navigate sets onDotsPage
+    assert.equal(
+      deriveDotsCompactPresentation(baseState({ mounted: true, loading: true, hydrating: true }), null, '').mode,
+      'connecting'
+    );
+    // did-stop-loading fired on /dots while React SPA is still mounting controls
+    assert.equal(
+      deriveDotsCompactPresentation(
+        baseState({ mounted: true, onDotsPage: true, loading: false, hydrating: true, callStatus: 'unknown' }),
+        null,
+        ''
+      ).mode,
+      'connecting'
+    );
+  });
+
+  test('enables Call immediately once real official Start Call control is confirmed, even if background loading resumes', () => {
+    const ready = baseState({
+      mounted: true,
+      onDotsPage: true,
+      loading: false,
+      hydrating: false,
+      callStatus: 'idle',
+      controls: { canStart: true, canMute: false, canEnd: false },
+    });
+    assert.deepEqual(deriveDotsCompactPresentation(ready, null, ''), {
+      mode: 'ready',
+      subtitle: 'Ready',
+      isConnecting: false,
+      canStartCall: true,
+    });
+    // Clicking Call keeps the ready/calling button state while action is in flight
+    assert.equal(deriveDotsCompactPresentation(ready, 'start', '').subtitle, 'Connecting…');
+    // Background resource load while already confirmed ready must not flicker back to Connecting
+    assert.equal(deriveDotsCompactPresentation({ ...ready, loading: true }, null, '').mode, 'ready');
+  });
+
+  test('transitions cleanly to Sign in or Open Official View only after loading & hydration genuinely settle', () => {
+    assert.deepEqual(
+      deriveDotsCompactPresentation(
+        baseState({ mounted: true, onDotsPage: false, loading: false, hydrating: false }),
+        null,
+        ''
+      ),
+      {
+        mode: 'sign-in',
+        subtitle: 'Sign in',
+        isConnecting: false,
+        canStartCall: false,
+      }
+    );
+    assert.deepEqual(
+      deriveDotsCompactPresentation(
+        baseState({ mounted: true, onDotsPage: true, loading: false, hydrating: false, callStatus: 'unknown' }),
+        null,
+        ''
+      ),
+      {
+        mode: 'open-official',
+        subtitle: 'Open view',
+        isConnecting: false,
+        canStartCall: false,
+      }
+    );
+  });
+
+  test('shows active-call mode with verified timer and embed-failed mode cleanly', () => {
+    const active = baseState({
+      mounted: true,
+      onDotsPage: true,
+      callStatus: 'active',
+      callStartedAt: 1000,
+      controls: { canStart: false, canMute: true, canEnd: true },
+    });
+    assert.deepEqual(deriveDotsCompactPresentation(active, null, '01:23'), {
+      mode: 'active-call',
+      subtitle: '01:23',
+      isConnecting: false,
+      canStartCall: false,
+    });
+    assert.equal(deriveDotsCompactPresentation(baseState({ embedFailed: true }), null, '').mode, 'embed-failed');
   });
 });

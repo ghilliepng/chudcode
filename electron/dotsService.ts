@@ -13,12 +13,35 @@
  */
 import { execFile, spawn } from 'node:child_process';
 import {
+  app,
   BrowserWindow,
+  Menu,
   WebContentsView,
+  clipboard,
+  nativeImage,
   session as electronSession,
   shell,
+  type ContextMenuParams,
   type Session as ElectronSession,
+  type WebContents,
 } from 'electron';
+import {
+  DOTS_MAX_IMAGE_BYTES,
+  DotsImageMemoryCache,
+  canUseDotsMainImageCache,
+  deriveBaseDotsAssetKey,
+  detectImageFormat,
+  isDotsFetchableImageUrl,
+  isNativeImageDirectlySupported,
+  mimeTypeForImageFormat,
+  resolveDotsImageCopyPlan,
+} from './dotsImagePolicy';
+import {
+  DOTS_IMAGE_ENHANCER_GLOBAL,
+  DOTS_PERF_LOG_PREFIX,
+  buildInstallDotsImageEnhancerJs,
+  buildInstallDotsPerfProfilerJs,
+} from './dotsImagePageScript';
 import {
   DOTS_PARTITION,
   DOTS_URL,
@@ -28,6 +51,7 @@ import {
   dotsWindowOpenDecision,
   findExternalAppBrowser,
   formatCallTimer,
+  hasStoredDotsSession,
   isAllowedDotsCallAction,
   isCallTimerText,
   isDotsPageUrl,
@@ -55,6 +79,9 @@ export interface DotsServiceDeps {
 /** Hidden layout size kept when the view is invisible so official Dots controls stay responsive & uncollapsed. */
 const HIDDEN_LAYOUT_BOUNDS: DotsBounds = { x: 0, y: 0, width: 460, height: 680 };
 
+/** Maximum time after did-stop-loading on /dots to keep a stable Connecting state while the SPA mounts controls. */
+const READINESS_WAIT_MS = 8000;
+
 const ALLOWLISTED_SELECTORS: Record<DotsCallAction, string> = {
   start: 'button[aria-label="Start call"], button[aria-label="Call"], button[aria-label="Voice call"]',
   'toggle-mute':
@@ -63,19 +90,41 @@ const ALLOWLISTED_SELECTORS: Record<DotsCallAction, string> = {
 };
 
 /**
+ * Builds the shared read-only DOM availability check.
+ * While the WebContentsView is hidden (compact mode), Chromium pauses CSS animations and
+ * requestAnimationFrame even if `document.hidden` remains `false` after a prior expand/collapse,
+ * which can hold newly mounted call controls at opacity: 0 or scale(0). Passing `viewHidden`
+ * explicitly from main-process layout state avoids false negatives without faking readiness.
+ */
+function buildIsVisibleFnJs(viewHidden: boolean): string {
+  return `const isVisible = (el) => {
+  if (!el || !el.isConnected) return false;
+  if (el.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
+  const s = getComputedStyle(el);
+  if (s.display === 'none' || s.visibility === 'hidden') return false;
+  const r = el.getBoundingClientRect();
+  const isHiddenView = ${JSON.stringify(viewHidden)} || document.hidden;
+  if (!isHiddenView) {
+    if (Number(s.opacity) === 0) {
+      const animating = typeof el.getAnimations === 'function' && el.getAnimations().some((a) => a.playState === 'running');
+      if (!animating) return false;
+    }
+    return r.width > 4 && r.height > 4;
+  }
+  if (s.pointerEvents === 'none') return false;
+  return Math.max(r.width, el.offsetWidth) > 4 && Math.max(r.height, el.offsetHeight) > 4;
+};`;
+}
+
+/**
  * Tightly scoped read-only accessibility observer script.
  * Queries ONLY the allowlisted call control aria-labels, the timer inside the call controls header,
  * and the Dot's profile label ("Open <Name>’s profile"). Never reads chat history, message text,
  * inputs, cookies, or storage, and never screenshots/crops the page.
  */
-const READ_SCOPED_STATE_JS = `(() => {
-  const isVisible = (el) => {
-    if (!el) return false;
-    const s = getComputedStyle(el);
-    if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) return false;
-    const r = el.getBoundingClientRect();
-    return r.width > 4 && r.height > 4;
-  };
+function buildReadScopedStateJs(viewHidden: boolean): string {
+  return `(() => {
+  ${buildIsVisibleFnJs(viewHidden)}
   const info = (el) => ({
     label: (el.getAttribute('aria-label') || el.textContent || '').trim(),
     ariaPressed: el.getAttribute('aria-pressed'),
@@ -119,6 +168,59 @@ const READ_SCOPED_STATE_JS = `(() => {
     profileLabel,
   };
 })()`;
+}
+
+/**
+ * Read-only MutationObserver that resolves the instant any allowlisted Dots call control becomes
+ * available during SPA hydration, eliminating the up-to-1000ms polling lag.
+ */
+function buildWatchControlsReadyJs(viewHidden: boolean): string {
+  return `new Promise((resolve) => {
+  ${buildIsVisibleFnJs(viewHidden)}
+  const sels = [
+    ${JSON.stringify(ALLOWLISTED_SELECTORS.start)},
+    ${JSON.stringify(ALLOWLISTED_SELECTORS.end)},
+    ${JSON.stringify(ALLOWLISTED_SELECTORS['toggle-mute'])},
+  ];
+  const hasReadyControl = () =>
+    sels.some((sel) => Array.from(document.querySelectorAll(sel)).filter(isVisible).length === 1);
+
+  if (hasReadyControl()) return resolve({ ready: true, waitedMs: 0 });
+
+  const t0 = performance.now();
+  let settled = false;
+  let mo = null;
+  let poll = null;
+  let timer = null;
+  const done = (ready) => {
+    if (settled) return;
+    settled = true;
+    if (mo) mo.disconnect();
+    if (poll) clearInterval(poll);
+    if (timer) clearTimeout(timer);
+    resolve({ ready, waitedMs: Math.round(performance.now() - t0) });
+  };
+  const check = () => {
+    if (hasReadyControl()) done(true);
+  };
+  const root = document.body || document.documentElement;
+  if (root) {
+    mo = new MutationObserver(check);
+    mo.observe(root, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['aria-label', 'disabled', 'aria-disabled', 'style', 'class', 'hidden', 'aria-hidden'],
+    });
+  }
+  poll = setInterval(check, 50);
+  timer = setTimeout(() => done(false), ${READINESS_WAIT_MS});
+})`;
+}
+
+function boundsEqual(a: DotsBounds | null, b: DotsBounds): boolean {
+  return Boolean(a && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height);
+}
 
 /** Tries to bring an already-open Chrome/Edge ChatGPT/Dots window to the foreground on Windows. */
 function focusExistingWindowsDotsBrowser(): Promise<boolean> {
@@ -171,19 +273,44 @@ interface ScopedUiRead {
   profileLabel: string;
 }
 
+interface DotsImageHitTarget {
+  src: string;
+  bestUrl: string;
+  pageAssetKey: string | null;
+  mainAssetKey: string | null;
+  naturalWidth: number;
+  naturalHeight: number;
+  inLightbox: boolean;
+  hasCachedBlob: boolean;
+  isBlobOrData: boolean;
+  rawX: number;
+  rawY: number;
+  canCopyImageAt: boolean;
+}
+
 export class DotsService {
   private view: WebContentsView | null = null;
   private attachedWindow: BrowserWindow | null = null;
   private sessionConfigured = false;
+  private readonly imageCache = new DotsImageMemoryCache();
+  private copyInFlight = false;
   private lastBounds: DotsBounds = { ...HIDDEN_LAYOUT_BOUNDS };
+  private appliedBounds: DotsBounds | null = null;
+  private appliedVisible = false;
   private widgetActive = false;
   private actionInFlight = false;
   private syncTimer: NodeJS.Timeout | null = null;
-  private syncInFlight = false;
+  private syncPromise: Promise<DotsState> | null = null;
+  private readinessWatchGen = 0;
+  private readinessWatchInFlight = false;
+  private viewCreatedAt = 0;
+  private firstLoadStoppedAt = 0;
+  private firstReadyLogged = false;
   private state: DotsState = {
     mounted: false,
     visible: false,
     loading: false,
+    hydrating: false,
     audible: false,
     onDotsPage: false,
     dotName: 'Raiden',
@@ -244,7 +371,26 @@ export class DotsService {
     return ses;
   }
 
-  /** Creates and attaches the isolated WebContentsView lazily on first open. */
+  /**
+   * Safely prewarms the isolated Dots view in the background after Chud Code's first paint
+   * ONLY when an existing persist:chud-dots session is already present on disk.
+   * Reuses the same isolated WebContentsView when the user clicks the Raiden shortcut.
+   */
+  prewarm(): boolean {
+    if (this.view && !this.view.webContents.isDestroyed()) return true;
+    const win = this.deps.getMainWindow();
+    if (!win || win.isDestroyed()) return false;
+    const ses = this.configureSession();
+    const storagePath = typeof ses.getStoragePath === 'function' ? ses.getStoragePath() : null;
+    if (!hasStoredDotsSession(storagePath)) {
+      this.deps.log?.('prewarm skipped (no existing persist:chud-dots session)');
+      return false;
+    }
+    this.deps.log?.('prewarming isolated Dots view in background');
+    return Boolean(this.ensureView());
+  }
+
+  /** Creates and attaches the isolated WebContentsView lazily on first open or prewarm. */
   private ensureView(): WebContentsView | null {
     const win = this.deps.getMainWindow();
     if (!win || win.isDestroyed()) return null;
@@ -279,11 +425,27 @@ export class DotsService {
     win.contentView.addChildView(view);
     this.attachedWindow = win;
     this.view = view;
+    // IMPORTANT: Commit non-zero bounds BEFORE setVisible(false) so Chromium initializes
+    // window.innerWidth/innerHeight to 460×680 instead of 0×0 while hidden.
+    const initialBounds = { ...HIDDEN_LAYOUT_BOUNDS };
+    view.setBounds(initialBounds);
     view.setVisible(false);
-    view.setBounds({ ...HIDDEN_LAYOUT_BOUNDS });
+    this.appliedBounds = initialBounds;
+    this.appliedVisible = false;
+    this.viewCreatedAt = Date.now();
+    this.firstLoadStoppedAt = 0;
+    this.firstReadyLogged = false;
 
     const wc = view.webContents;
     this.deps.log?.(`created isolated WebContentsView id=${wc.id} type=${wc.getType()} partition=${DOTS_PARTITION}`);
+    try {
+      const gpu = app.getGPUFeatureStatus();
+      this.deps.log?.(
+        `gpu-status comp=${gpu.gpu_compositing} canvas=${gpu['2d_canvas']} raster=${gpu.rasterization} webgl2=${gpu.webgl2} video=${gpu.video_decode}`
+      );
+    } catch {
+      // ignore
+    }
 
     wc.setWindowOpenHandler(({ url }) => {
       const decision = dotsWindowOpenDecision(url);
@@ -334,20 +496,96 @@ export class DotsService {
     };
 
     wc.on('did-start-loading', () => this.patchState({ loading: true }));
-    wc.on('did-stop-loading', () => {
-      this.patchState({ loading: false });
-      syncNav();
-      void this.syncBridgeState();
+    wc.on('console-message', (event, _level, message) => {
+      const msg =
+        typeof message === 'string'
+          ? message
+          : typeof (event as unknown as { message?: unknown })?.message === 'string'
+            ? String((event as unknown as { message: string }).message)
+            : '';
+      if (msg.startsWith(DOTS_PERF_LOG_PREFIX)) {
+        const payload = msg.slice(DOTS_PERF_LOG_PREFIX.length, DOTS_PERF_LOG_PREFIX.length + 4000);
+        this.deps.log?.(`image-perf ${payload}`);
+      }
     });
-    wc.on('did-navigate', (_e, _url, httpResponseCode) => {
+    wc.on('unresponsive', () => {
+      this.deps.log?.('view-unresponsive');
+    });
+    wc.on('responsive', () => {
+      this.deps.log?.('view-responsive');
+    });
+    wc.on('context-menu', (_event, params) => {
+      void this.handleContextMenu(wc, params);
+    });
+    wc.on('dom-ready', () => {
+      syncNav();
+      const curUrl = wc.getURL();
+      if (isDotsPageUrl(curUrl)) {
+        void this.ensureImageEnhancerInstalled(wc);
+        void this.syncBridgeState().then((st) => {
+          if (st.onDotsPage && st.callStatus === 'unknown') {
+            void this.watchForReadiness();
+          }
+        });
+      }
+    });
+    wc.on('did-stop-loading', () => {
+      if (!this.firstLoadStoppedAt) this.firstLoadStoppedAt = Date.now();
+      const curUrl = wc.getURL();
+      const onDots = isDotsPageUrl(curUrl);
+      const curTitle = wc.getTitle() || 'Raiden · ChatGPT Dots';
+      if (onDots) {
+        void this.ensureImageEnhancerInstalled(wc);
+        // Atomically transition loading -> hydrating (when controls are not yet confirmed) so UI never flickers.
+        this.patchState({
+          loading: false,
+          hydrating: this.state.callStatus === 'unknown' ? true : false,
+          url: curUrl || this.state.url,
+          title: curTitle,
+          onDotsPage: true,
+          canGoBack: wc.navigationHistory.canGoBack(),
+          canGoForward: wc.navigationHistory.canGoForward(),
+        });
+        void this.syncBridgeState().then((st) => {
+          if (st.onDotsPage && st.callStatus === 'unknown') {
+            void this.watchForReadiness();
+          }
+        });
+      } else {
+        this.cancelReadinessWatch();
+        this.patchState({
+          loading: false,
+          hydrating: false,
+          url: curUrl || this.state.url,
+          title: curTitle,
+          onDotsPage: false,
+          canGoBack: wc.navigationHistory.canGoBack(),
+          canGoForward: wc.navigationHistory.canGoForward(),
+        });
+        void this.syncBridgeState();
+      }
+    });
+    wc.on('did-navigate', (_e, url, httpResponseCode) => {
       if (httpResponseCode >= 200 && httpResponseCode < 400) {
         this.patchState({ embedFailed: false, errorMessage: undefined });
       }
+      if (!isDotsPageUrl(url)) {
+        this.cancelReadinessWatch();
+        this.patchState({ hydrating: false });
+      }
       syncNav();
     });
-    wc.on('did-navigate-in-page', () => {
+    wc.on('did-navigate-in-page', (_e, url) => {
+      this.deps.log?.(`did-navigate-in-page url=${safeDotsUrlForLog(url)}`);
       syncNav();
-      void this.syncBridgeState();
+      if (isDotsPageUrl(wc.getURL())) {
+        void this.ensureImageEnhancerInstalled(wc);
+      }
+      void this.syncBridgeState().then((st) => {
+        if (st.onDotsPage && st.callStatus === 'unknown') {
+          void this.watchForReadiness();
+        }
+      });
     });
     wc.on('page-title-updated', () => syncNav());
     wc.on('audio-state-changed', (event) => {
@@ -357,9 +595,11 @@ export class DotsService {
 
     wc.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL, isMainFrame) => {
       if (!isMainFrame || errorCode === -3) return;
+      this.cancelReadinessWatch();
       this.deps.log?.(`main-frame load failed code=${errorCode} desc=${errorDescription} url=${safeDotsUrlForLog(validatedURL)}`);
       this.patchState({
         loading: false,
+        hydrating: false,
         embedFailed: true,
         errorMessage: `Could not load ChatGPT Dots (${errorDescription || `error ${errorCode}`}).`,
       });
@@ -367,9 +607,11 @@ export class DotsService {
 
     wc.on('render-process-gone', (_e, details) => {
       if (details.reason === 'clean-exit') return;
+      this.cancelReadinessWatch();
       this.deps.log?.(`render-process-gone reason=${details.reason} exitCode=${details.exitCode}`);
       this.patchState({
         loading: false,
+        hydrating: false,
         audible: false,
         callStatus: 'unknown',
         callStartedAt: undefined,
@@ -379,13 +621,384 @@ export class DotsService {
       });
     });
 
-    this.patchState({ mounted: true, loading: true, embedFailed: false, errorMessage: undefined });
+    this.patchState({
+      mounted: true,
+      loading: true,
+      hydrating: true,
+      embedFailed: false,
+      errorMessage: undefined,
+    });
     void wc.loadURL(DOTS_URL).catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
       this.deps.log?.(`loadURL error: ${msg}`);
     });
     this.ensureSyncTimer();
     return view;
+  }
+
+  private cancelReadinessWatch(): void {
+    this.readinessWatchGen += 1;
+    this.readinessWatchInFlight = false;
+  }
+
+  /** Installs the idempotent on-demand image context-menu & clipboard helper ONLY on https://chatgpt.com/dots*. */
+  private async ensureImageEnhancerInstalled(wc: WebContents): Promise<boolean> {
+    if (wc.isDestroyed() || !isDotsPageUrl(wc.getURL())) return false;
+    try {
+      const ok = await wc.executeJavaScript(buildInstallDotsImageEnhancerJs(), false);
+      if (!wc.isDestroyed()) {
+        await wc.executeJavaScript(buildInstallDotsPerfProfilerJs(), false).catch(() => {});
+      }
+      return Boolean(ok);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Shows a brief, privacy-safe toast inside the Dots view (never includes URLs). */
+  private async showImageToast(wc: WebContents, message: string, isError = false): Promise<void> {
+    if (wc.isDestroyed()) return;
+    try {
+      await wc.executeJavaScript(
+        `window[${JSON.stringify(DOTS_IMAGE_ENHANCER_GLOBAL)}]?.showToast?.(${JSON.stringify(message)}, ${JSON.stringify(isError)})`,
+        false
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  /** Native right-click context menu for inline and enlarged images on https://chatgpt.com/dots*. */
+  private async handleContextMenu(wc: WebContents, params: ContextMenuParams): Promise<void> {
+    if (wc.isDestroyed() || !isDotsPageUrl(wc.getURL())) return;
+    await this.ensureImageEnhancerInstalled(wc);
+    if (wc.isDestroyed()) return;
+
+    const zoom = wc.getZoomFactor() || 1;
+    const cssX = params.x / zoom;
+    const cssY = params.y / zoom;
+
+    interface DotsPageHitResult {
+      found?: boolean;
+      src?: string;
+      bestUrl?: string;
+      baseAssetKey?: string | null;
+      naturalWidth?: number;
+      naturalHeight?: number;
+      inLightbox?: boolean;
+      hasCachedBlob?: boolean;
+      isBlobOrData?: boolean;
+    }
+
+    let hit: DotsPageHitResult | null = null;
+
+    try {
+      hit = (await wc.executeJavaScript(
+        `window[${JSON.stringify(DOTS_IMAGE_ENHANCER_GLOBAL)}]?.hitTestImageAt?.(${JSON.stringify(cssX)}, ${JSON.stringify(cssY)})`,
+        false
+      )) as DotsPageHitResult | null;
+    } catch {
+      hit = null;
+    }
+
+    const fallbackIsImage = params.mediaType === 'image' && Boolean(params.srcURL);
+    if (!hit?.found && !fallbackIsImage) return;
+
+    const src = (hit?.found ? hit.src : params.srcURL) || params.srcURL || '';
+    const bestUrl = (hit?.found ? hit.bestUrl : params.srcURL) || src;
+    if (!src && !bestUrl) return;
+
+    const mainAssetKey = deriveBaseDotsAssetKey(bestUrl) || deriveBaseDotsAssetKey(src);
+    const target: DotsImageHitTarget = {
+      src,
+      bestUrl,
+      pageAssetKey: hit?.found ? (hit.baseAssetKey ?? null) : null,
+      mainAssetKey,
+      naturalWidth: hit?.found ? Number(hit.naturalWidth || 0) : 0,
+      naturalHeight: hit?.found ? Number(hit.naturalHeight || 0) : 0,
+      inLightbox: Boolean(hit?.found && hit.inLightbox),
+      hasCachedBlob: Boolean(hit?.found && hit.hasCachedBlob),
+      isBlobOrData: Boolean(
+        (hit?.found && hit.isBlobOrData) || /^(blob:|data:image\/)/i.test(bestUrl) || /^(blob:|data:image\/)/i.test(src)
+      ),
+      rawX: params.x,
+      rawY: params.y,
+      canCopyImageAt: params.mediaType === 'image',
+    };
+
+    const win = this.attachedWindow && !this.attachedWindow.isDestroyed() ? this.attachedWindow : undefined;
+    const menu = Menu.buildFromTemplate([
+      {
+        label: 'Copy image',
+        click: () => {
+          void this.copyImageFromDots(wc, target);
+        },
+      },
+    ]);
+    menu.popup({ window: win });
+  }
+
+  private async readRendererImageBuffer(
+    wc: WebContents,
+    pageAssetKey: string | null,
+    preferredUrl: string,
+    allowCanvasFallback: boolean
+  ): Promise<{ buffer: Buffer; width: number; height: number; source: string } | null> {
+    if (wc.isDestroyed()) return null;
+    try {
+      const res = (await wc.executeJavaScript(
+        `window[${JSON.stringify(DOTS_IMAGE_ENHANCER_GLOBAL)}]?.readImageForClipboard?.(${JSON.stringify(pageAssetKey)}, ${JSON.stringify(preferredUrl)}, ${JSON.stringify(allowCanvasFallback)})`,
+        true
+      )) as { ok?: boolean; base64?: string; width?: number; height?: number; source?: string } | null;
+      if (!res?.ok || !res.base64) return null;
+      const buf = Buffer.from(res.base64, 'base64');
+      if (buf.length === 0 || buf.length > DOTS_MAX_IMAGE_BYTES) return null;
+      return {
+        buffer: buf,
+        width: Number(res.width || 0),
+        height: Number(res.height || 0),
+        source: String(res.source || 'renderer'),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async fetchAndPrepareImageBuffer(
+    wc: WebContents,
+    url: string
+  ): Promise<{ buffer: Buffer; img: Electron.NativeImage; width: number; height: number } | null> {
+    if (!isDotsFetchableImageUrl(url)) return null;
+    const ses = this.configureSession();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15_000);
+    try {
+      const resp = await ses.fetch(url, {
+        credentials: 'include',
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+      if (!resp.ok) return null;
+
+      const contentLength = Number(resp.headers.get('content-length') || '0');
+      if (Number.isFinite(contentLength) && contentLength > DOTS_MAX_IMAGE_BYTES) return null;
+
+      const chunks: Buffer[] = [];
+      let total = 0;
+      if (resp.body) {
+        const reader = resp.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          total += value.byteLength;
+          if (total > DOTS_MAX_IMAGE_BYTES) {
+            try {
+              await reader.cancel();
+            } catch {
+              // ignore
+            }
+            return null;
+          }
+          chunks.push(Buffer.from(value));
+        }
+      } else {
+        const ab = await resp.arrayBuffer();
+        if (ab.byteLength > DOTS_MAX_IMAGE_BYTES) return null;
+        chunks.push(Buffer.from(ab));
+      }
+
+      const rawBuf = Buffer.concat(chunks);
+      const fmt = detectImageFormat(rawBuf);
+      if (!fmt) return null;
+
+      if (isNativeImageDirectlySupported(rawBuf)) {
+        const img = nativeImage.createFromBuffer(rawBuf);
+        if (img.isEmpty()) return null;
+        const sz = img.getSize();
+        return { buffer: rawBuf, img, width: sz.width, height: sz.height };
+      }
+
+      // Decode WebP / AVIF / GIF / BMP at full original resolution into lossless PNG via Chromium
+      if (wc.isDestroyed()) return null;
+      const decoded = (await wc.executeJavaScript(
+        `window[${JSON.stringify(DOTS_IMAGE_ENHANCER_GLOBAL)}]?.decodeBytesToPngBase64?.(${JSON.stringify(rawBuf.toString('base64'))}, ${JSON.stringify(mimeTypeForImageFormat(fmt))})`,
+        false
+      )) as { ok?: boolean; base64?: string; width?: number; height?: number } | null;
+      if (!decoded?.ok || !decoded.base64) return null;
+      const pngBuf = Buffer.from(decoded.base64, 'base64');
+      if (pngBuf.length === 0 || pngBuf.length > DOTS_MAX_IMAGE_BYTES) return null;
+      const img = nativeImage.createFromBuffer(pngBuf);
+      if (img.isEmpty()) return null;
+      const sz = img.getSize();
+      return { buffer: pngBuf, img, width: sz.width, height: sz.height };
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  /**
+   * Copies an inline or enlarged Dots image at its original resolution to the system clipboard.
+   * Never copies the URL or filename, and never exposes private attachment URLs in logs or notices.
+   */
+  private async copyImageFromDots(wc: WebContents, target: DotsImageHitTarget): Promise<boolean> {
+    if (this.copyInFlight) return false;
+    this.copyInFlight = true;
+    try {
+      const cachedEntry = this.imageCache.get(target.mainAssetKey);
+      const canUseMainCache = canUseDotsMainImageCache(cachedEntry, target);
+      const plan = resolveDotsImageCopyPlan({
+        baseAssetKey: target.mainAssetKey,
+        hasMainCache: canUseMainCache,
+        hasRendererCachedBlob: target.hasCachedBlob,
+        bestUrl: target.bestUrl,
+        isBlobOrData: target.isBlobOrData,
+        canCopyImageAt: target.canCopyImageAt,
+      });
+
+      for (const step of plan) {
+        if (step === 'main-cache' && cachedEntry) {
+          const img = nativeImage.createFromBuffer(cachedEntry.buffer);
+          if (!img.isEmpty()) {
+            clipboard.writeImage(img);
+            const sz = img.getSize();
+            this.deps.log?.(`image-copy ok=true source=main-cache size=${sz.width}x${sz.height}`);
+            await this.showImageToast(wc, 'Copied image');
+            return true;
+          }
+        } else if (step === 'renderer-cached-or-local') {
+          const read = await this.readRendererImageBuffer(
+            wc,
+            target.pageAssetKey,
+            target.bestUrl || target.src,
+            false
+          );
+          if (read) {
+            const img = nativeImage.createFromBuffer(read.buffer);
+            if (!img.isEmpty()) {
+              const sz = img.getSize();
+              clipboard.writeImage(img);
+              this.imageCache.set(target.mainAssetKey, {
+                buffer: read.buffer,
+                width: sz.width,
+                height: sz.height,
+                isFullRes: target.inLightbox || target.hasCachedBlob,
+                updatedAt: Date.now(),
+              });
+              this.deps.log?.(`image-copy ok=true source=${read.source} size=${sz.width}x${sz.height}`);
+              await this.showImageToast(wc, 'Copied image');
+              return true;
+            }
+          }
+        } else if (step === 'session-fetch') {
+          const fetched = await this.fetchAndPrepareImageBuffer(wc, target.bestUrl);
+          if (fetched) {
+            clipboard.writeImage(fetched.img);
+            this.imageCache.set(target.mainAssetKey, {
+              buffer: fetched.buffer,
+              width: fetched.width,
+              height: fetched.height,
+              isFullRes: target.inLightbox || (target.naturalWidth > 0 && fetched.width > target.naturalWidth),
+              updatedAt: Date.now(),
+            });
+            this.deps.log?.(`image-copy ok=true source=session-fetch size=${fetched.width}x${fetched.height}`);
+            await this.showImageToast(wc, 'Copied image');
+            return true;
+          }
+        } else if (step === 'renderer-canvas') {
+          const read = await this.readRendererImageBuffer(
+            wc,
+            target.pageAssetKey,
+            target.src,
+            true
+          );
+          if (read) {
+            const img = nativeImage.createFromBuffer(read.buffer);
+            if (!img.isEmpty()) {
+              const sz = img.getSize();
+              clipboard.writeImage(img);
+              this.imageCache.set(target.mainAssetKey, {
+                buffer: read.buffer,
+                width: sz.width,
+                height: sz.height,
+                isFullRes: target.inLightbox,
+                updatedAt: Date.now(),
+              });
+              this.deps.log?.(`image-copy ok=true source=renderer-canvas size=${sz.width}x${sz.height}`);
+              await this.showImageToast(wc, 'Copied image');
+              return true;
+            }
+          }
+        } else if (step === 'copy-image-at' && !wc.isDestroyed()) {
+          try {
+            wc.copyImageAt(target.rawX, target.rawY);
+            this.deps.log?.('image-copy ok=true source=copy-image-at');
+            await this.showImageToast(wc, 'Copied image');
+            return true;
+          } catch {
+            // continue to failure notice
+          }
+        }
+      }
+
+      this.deps.log?.('image-copy ok=false reason=unavailable');
+      await this.showImageToast(wc, "Couldn't copy image", true);
+      return false;
+    } catch {
+      this.deps.log?.('image-copy ok=false reason=error');
+      await this.showImageToast(wc, "Couldn't copy image", true);
+      return false;
+    } finally {
+      this.copyInFlight = false;
+    }
+  }
+
+  /**
+   * Watches the /dots DOM with a read-only MutationObserver during initial SPA hydration so
+   * Call becomes enabled immediately when the real official control appears (rather than waiting
+   * for the 1-second polling interval) while keeping one stable Connecting state until confirmed.
+   */
+  private async watchForReadiness(): Promise<void> {
+    if (!this.view || this.view.webContents.isDestroyed()) return;
+    if (this.readinessWatchInFlight) return;
+    if (!isDotsPageUrl(this.view.webContents.getURL())) return;
+    if (this.state.callStatus !== 'unknown') {
+      if (this.state.hydrating) this.patchState({ hydrating: false });
+      return;
+    }
+
+    const gen = ++this.readinessWatchGen;
+    this.readinessWatchInFlight = true;
+    this.patchState({ hydrating: true });
+
+    try {
+      const res = (await this.view.webContents.executeJavaScript(
+        buildWatchControlsReadyJs(!this.appliedVisible),
+        false
+      )) as {
+        ready: boolean;
+        waitedMs: number;
+      };
+      if (gen !== this.readinessWatchGen) return;
+      const fresh = await this.syncBridgeState();
+      if (gen !== this.readinessWatchGen) return;
+      if (this.state.hydrating) this.patchState({ hydrating: false });
+      if (!res?.ready && fresh.callStatus === 'unknown') {
+        this.deps.log?.(
+          `readiness watch settled without call controls after ${res?.waitedMs ?? READINESS_WAIT_MS}ms`
+        );
+      }
+    } catch {
+      if (gen === this.readinessWatchGen) {
+        this.patchState({ hydrating: false });
+      }
+    } finally {
+      if (gen === this.readinessWatchGen) {
+        this.readinessWatchInFlight = false;
+      }
+    }
   }
 
   private ensureSyncTimer(): void {
@@ -408,7 +1021,7 @@ export class DotsService {
   /** Reads ONLY the minimum visible semantic call state from the official Dots view. */
   async syncBridgeState(): Promise<DotsState> {
     if (!this.view || this.view.webContents.isDestroyed()) return this.getState();
-    if (this.syncInFlight) return this.getState();
+    if (this.syncPromise) return this.syncPromise;
     const wc = this.view.webContents;
     const curUrl = wc.getURL();
     const onDotsPage = isDotsPageUrl(curUrl);
@@ -417,6 +1030,8 @@ export class DotsService {
     if (!onDotsPage) {
       this.patchState({
         onDotsPage: false,
+        // Preserve hydrating while initial navigation to /dots is still in flight (e.g. about:blank -> /dots).
+        hydrating: this.state.loading ? this.state.hydrating : false,
         audible,
         callStatus: 'unknown',
         muted: false,
@@ -427,52 +1042,74 @@ export class DotsService {
       return this.getState();
     }
 
-    this.syncInFlight = true;
-    try {
-      const snap = (await wc.executeJavaScript(READ_SCOPED_STATE_JS, false)) as ScopedUiRead;
-      const now = Date.now();
-      let callStatus: DotsCallStatus = 'unknown';
-      let muted = this.state.muted;
-      if (snap.end.found || snap.mute.found) {
-        callStatus = 'active';
-        const derivedMuted = snap.mute.found ? deriveMutedState(snap.mute.label, snap.mute.ariaPressed) : null;
-        if (derivedMuted !== null) muted = derivedMuted;
-      } else if (snap.start.found) {
-        callStatus = 'idle';
-        muted = false;
+    const run = (async (): Promise<DotsState> => {
+      try {
+        const tExec0 = Date.now();
+        const snap = (await wc.executeJavaScript(
+          buildReadScopedStateJs(!this.appliedVisible),
+          false
+        )) as ScopedUiRead;
+        const execMs = Date.now() - tExec0;
+        if (execMs >= 60) {
+          this.deps.log?.(`sync-bridge-slow execMs=${execMs}`);
+        }
+        const now = Date.now();
+        let callStatus: DotsCallStatus = 'unknown';
+        let muted = this.state.muted;
+        if (snap.end.found || snap.mute.found) {
+          callStatus = 'active';
+          const derivedMuted = snap.mute.found ? deriveMutedState(snap.mute.label, snap.mute.ariaPressed) : null;
+          if (derivedMuted !== null) muted = derivedMuted;
+        } else if (snap.start.found) {
+          callStatus = 'idle';
+          muted = false;
+        }
+
+        const parsedName = parseDotNameFromProfileLabel(snap.profileLabel);
+        const officialTimer = isCallTimerText(snap.timerText) ? snap.timerText.trim() : '';
+        const callStartedAt =
+          callStatus === 'active'
+            ? reconcileCallStartedAt(this.state.callStartedAt, officialTimer || undefined, now)
+            : undefined;
+        const timerText =
+          callStatus === 'active'
+            ? officialTimer || formatCallTimer(Math.floor((now - (callStartedAt ?? now)) / 1000))
+            : '';
+
+        if (callStatus !== 'unknown' && !this.firstReadyLogged && this.viewCreatedAt > 0) {
+          this.firstReadyLogged = true;
+          const totalMs = now - this.viewCreatedAt;
+          const loadMs = this.firstLoadStoppedAt > 0 ? this.firstLoadStoppedAt - this.viewCreatedAt : -1;
+          const hydrateMs = this.firstLoadStoppedAt > 0 ? Math.max(0, now - this.firstLoadStoppedAt) : -1;
+          this.deps.log?.(
+            `ready status=${callStatus} totalMs=${totalMs} loadMs=${loadMs} hydrateMs=${hydrateMs}`
+          );
+        }
+
+        this.patchState({
+          onDotsPage: true,
+          hydrating: callStatus !== 'unknown' ? false : this.state.hydrating,
+          audible,
+          dotName: parsedName || this.state.dotName,
+          callStatus,
+          muted,
+          timerText,
+          callStartedAt,
+          controls: {
+            canStart: snap.start.found && !snap.start.disabled,
+            canMute: snap.mute.found && !snap.mute.disabled,
+            canEnd: snap.end.found && !snap.end.disabled,
+          },
+        });
+      } catch {
+        // ignore transient page reload errors
+      } finally {
+        this.syncPromise = null;
       }
-
-      const parsedName = parseDotNameFromProfileLabel(snap.profileLabel);
-      const officialTimer = isCallTimerText(snap.timerText) ? snap.timerText.trim() : '';
-      const callStartedAt =
-        callStatus === 'active'
-          ? reconcileCallStartedAt(this.state.callStartedAt, officialTimer || undefined, now)
-          : undefined;
-      const timerText =
-        callStatus === 'active'
-          ? officialTimer || formatCallTimer(Math.floor((now - (callStartedAt ?? now)) / 1000))
-          : '';
-
-      this.patchState({
-        onDotsPage: true,
-        audible,
-        dotName: parsedName || this.state.dotName,
-        callStatus,
-        muted,
-        timerText,
-        callStartedAt,
-        controls: {
-          canStart: snap.start.found && !snap.start.disabled,
-          canMute: snap.mute.found && !snap.mute.disabled,
-          canEnd: snap.end.found && !snap.end.disabled,
-        },
-      });
-    } catch {
-      // ignore transient page reload errors
-    } finally {
-      this.syncInFlight = false;
-    }
-    return this.getState();
+      return this.getState();
+    })();
+    this.syncPromise = run;
+    return run;
   }
 
   /**
@@ -517,18 +1154,15 @@ export class DotsService {
     }
 
     const sel = ALLOWLISTED_SELECTORS[action];
+    const verifyTimeoutMs = action === 'start' ? 10000 : 4000;
     this.actionInFlight = true;
     const tStart = Date.now();
     try {
       const res = (await view.webContents.executeJavaScript(
         `new Promise((resolve) => {
-          const isVisible = (el) => {
-            if (!el) return false;
-            const s = getComputedStyle(el);
-            if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) return false;
-            const r = el.getBoundingClientRect();
-            return r.width > 4 && r.height > 4;
-          };
+          ${buildIsVisibleFnJs(!this.appliedVisible)}
+          const findVisible = (selector) =>
+            Array.from(document.querySelectorAll(selector)).find(isVisible) || null;
           const matches = Array.from(document.querySelectorAll(${JSON.stringify(sel)})).filter(isVisible);
           if (matches.length !== 1) {
             return resolve({ ok: false, reason: matches.length === 0 ? 'not-found' : 'ambiguous', count: matches.length });
@@ -551,11 +1185,13 @@ export class DotsService {
 
           let settled = false;
           let mo = null;
+          let poll = null;
           let timer = null;
           const done = (payload) => {
             if (settled) return;
             settled = true;
             if (mo) mo.disconnect();
+            if (poll) clearInterval(poll);
             if (timer) clearTimeout(timer);
             resolve(payload);
           };
@@ -563,9 +1199,9 @@ export class DotsService {
           const check = (tClick) => {
             const elapsed = Math.round(performance.now() - tClick);
             if (action === 'toggle-mute') {
-              const cur = btn.isConnected
+              const cur = btn.isConnected && isVisible(btn)
                 ? btn
-                : Array.from(document.querySelectorAll(${JSON.stringify(ALLOWLISTED_SELECTORS['toggle-mute'])})).find(isVisible);
+                : findVisible(${JSON.stringify(ALLOWLISTED_SELECTORS['toggle-mute'])});
               if (!cur) return;
               const curMuted = readMuted(cur);
               const curLabel = (cur.getAttribute('aria-label') || '').trim();
@@ -575,36 +1211,40 @@ export class DotsService {
               }
             } else if (action === 'start') {
               const activeCtrl =
-                document.querySelector(${JSON.stringify(ALLOWLISTED_SELECTORS.end)}) ||
-                document.querySelector(${JSON.stringify(ALLOWLISTED_SELECTORS['toggle-mute'])});
-              if (activeCtrl && isVisible(activeCtrl)) {
+                findVisible(${JSON.stringify(ALLOWLISTED_SELECTORS.end)}) ||
+                findVisible(${JSON.stringify(ALLOWLISTED_SELECTORS['toggle-mute'])});
+              if (activeCtrl) {
                 done({ ok: true, clickToDomMs: elapsed, beforeLabel, afterLabel: (activeCtrl.getAttribute('aria-label') || '').trim() });
               }
             } else if (action === 'end') {
-              const stillActive = document.querySelector(${JSON.stringify(ALLOWLISTED_SELECTORS.end)});
-              const startBack = document.querySelector(${JSON.stringify(ALLOWLISTED_SELECTORS.start)});
-              if ((!stillActive || !isVisible(stillActive)) && startBack && isVisible(startBack)) {
+              const stillActive = findVisible(${JSON.stringify(ALLOWLISTED_SELECTORS.end)});
+              const startBack = findVisible(${JSON.stringify(ALLOWLISTED_SELECTORS.start)});
+              if (!stillActive && startBack) {
                 done({ ok: true, clickToDomMs: elapsed, beforeLabel, afterLabel: (startBack.getAttribute('aria-label') || '').trim() });
               }
             }
           };
 
-          const observeTarget = action === 'toggle-mute' ? (btn.parentElement || btn) : document.body;
+          const observeTarget = action === 'toggle-mute' ? (btn.parentElement || btn) : (document.body || document.documentElement);
           const tClick = performance.now();
-          mo = new MutationObserver(() => check(tClick));
-          mo.observe(observeTarget, {
-            attributes: true,
-            attributeFilter: ['aria-label', 'aria-pressed', 'disabled', 'aria-disabled'],
-            childList: true,
-            subtree: true,
-          });
+          if (observeTarget) {
+            mo = new MutationObserver(() => check(tClick));
+            mo.observe(observeTarget, {
+              attributes: true,
+              attributeFilter: ['aria-label', 'aria-pressed', 'disabled', 'aria-disabled', 'style', 'class', 'hidden', 'aria-hidden'],
+              childList: true,
+              subtree: true,
+            });
+          }
 
           btn.click();
           check(tClick);
+          // Fallback poll catches CSS animations/transitions that change computed style without DOM mutations.
+          poll = setInterval(() => check(tClick), 50);
 
           timer = setTimeout(() => {
             done({ ok: false, reason: 'unverified-state', beforeLabel, clickToDomMs: Math.round(performance.now() - tClick) });
-          }, 4000);
+          }, ${verifyTimeoutMs});
         })`,
         true
       )) as {
@@ -618,7 +1258,7 @@ export class DotsService {
       };
 
       const bridgeTotalMs = Date.now() - tStart;
-      // Commit verified state immediately (timer starts ONLY after active call is verified!)
+      // Commit verified state atomically with matching controls (timer starts ONLY after active call is verified!)
       if (res?.ok) {
         const now = Date.now();
         if (action === 'toggle-mute' && typeof res.muted === 'boolean') {
@@ -627,37 +1267,48 @@ export class DotsService {
           const startedAt = this.state.callStartedAt ?? now;
           this.patchState({
             callStatus: 'active',
+            hydrating: false,
             muted: false,
             callStartedAt: startedAt,
             timerText: formatCallTimer(Math.floor((now - startedAt) / 1000)),
+            controls: { canStart: false, canMute: true, canEnd: true },
           });
         } else if (action === 'end') {
           this.patchState({
             callStatus: 'idle',
+            hydrating: false,
             muted: false,
             callStartedAt: undefined,
             timerText: '',
+            controls: { canStart: true, canMute: false, canEnd: false },
           });
         }
       }
       const freshState = await this.syncBridgeState();
 
+      // Reconcile if the official UI transitioned right around the observer boundary.
+      const verifiedByFreshState =
+        !res?.ok &&
+        ((action === 'start' && freshState.callStatus === 'active') ||
+          (action === 'end' && freshState.callStatus === 'idle'));
+      const succeeded = Boolean(res?.ok || verifiedByFreshState);
+
       this.deps.log?.(
-        `call-action ${action} ok=${Boolean(res?.ok)} reason=${res?.reason || 'verified'} domMs=${res?.clickToDomMs ?? -1} totalMs=${bridgeTotalMs}`
+        `call-action ${action} ok=${succeeded} reason=${succeeded ? (res?.ok ? 'verified' : 'reconciled') : res?.reason || 'unverified'} domMs=${res?.clickToDomMs ?? -1} totalMs=${bridgeTotalMs}`
       );
 
-      if (!res || !res.ok) {
+      if (!succeeded) {
         return {
           ok: false,
           action,
           reason: res?.reason || 'unverified',
           message:
             res?.reason === 'not-found' || res?.reason === 'ambiguous'
-              ? 'Could not uniquely verify that control in the official Dots UI — opening the official view.'
+              ? 'Could not uniquely verify that control in the official Dots UI. Click Expand to inspect.'
               : res?.reason === 'disabled'
                 ? 'That control is currently disabled in the official Dots UI.'
-                : 'Did not observe the expected state change in the official Dots UI — opening the official view.',
-          fallbackToOfficial: true,
+                : 'Did not observe the expected state change in the official Dots UI. Click Expand to inspect.',
+          fallbackToOfficial: false,
           clickToDomMs: res?.clickToDomMs,
           bridgeTotalMs,
           state: freshState,
@@ -667,9 +1318,9 @@ export class DotsService {
       return {
         ok: true,
         action,
-        message: `${res.beforeLabel || action} → ${res.afterLabel || 'verified'}`,
+        message: `${res?.beforeLabel || action} → ${res?.afterLabel || 'verified'}`,
         fallbackToOfficial: false,
-        clickToDomMs: res.clickToDomMs,
+        clickToDomMs: res?.clickToDomMs,
         bridgeTotalMs,
         state: freshState,
       };
@@ -679,8 +1330,8 @@ export class DotsService {
         ok: false,
         action,
         reason: 'bridge-error',
-        message: 'Could not reach the official Dots view — opening it directly.',
-        fallbackToOfficial: true,
+        message: 'Could not reach the official Dots view. Click Expand to inspect.',
+        fallbackToOfficial: false,
         bridgeTotalMs: Date.now() - tStart,
         state: freshState,
       };
@@ -699,20 +1350,35 @@ export class DotsService {
     rawBounds?: unknown,
     opts?: { widgetActive?: boolean }
   ): DotsState {
+    const prevWidgetActive = this.widgetActive;
+    const prevVisible = this.appliedVisible;
     if (opts && typeof opts.widgetActive === 'boolean') this.widgetActive = opts.widgetActive;
 
     if (!visible) {
       if (this.widgetActive) {
+        const hadView = Boolean(this.view && !this.view.webContents.isDestroyed());
         const view = this.ensureView();
         if (view && !view.webContents.isDestroyed()) {
-          view.setVisible(false);
           const keepW = this.lastBounds.width >= 360 ? this.lastBounds.width : HIDDEN_LAYOUT_BOUNDS.width;
           const keepH = this.lastBounds.height >= 480 ? this.lastBounds.height : HIDDEN_LAYOUT_BOUNDS.height;
-          view.setBounds({ x: 0, y: 0, width: keepW, height: keepH });
-          void this.syncBridgeState();
+          const hiddenBounds: DotsBounds = { x: 0, y: 0, width: keepW, height: keepH };
+          if (!boundsEqual(this.appliedBounds, hiddenBounds)) {
+            view.setBounds(hiddenBounds);
+            this.appliedBounds = hiddenBounds;
+          }
+          if (this.appliedVisible) {
+            view.setVisible(false);
+            this.appliedVisible = false;
+          }
+          if (!hadView || !prevWidgetActive || prevVisible) {
+            void this.syncBridgeState();
+          }
         }
       } else if (this.view && !this.view.webContents.isDestroyed()) {
-        this.view.setVisible(false);
+        if (this.appliedVisible) {
+          this.view.setVisible(false);
+          this.appliedVisible = false;
+        }
       }
       this.patchState({ visible: false });
       return this.getState();
@@ -720,13 +1386,15 @@ export class DotsService {
 
     const bounds = sanitizeDotsBounds(rawBounds) ?? this.lastBounds;
     if (bounds.width <= 0 || bounds.height <= 0) {
-      if (this.view && !this.view.webContents.isDestroyed()) {
+      if (this.view && !this.view.webContents.isDestroyed() && this.appliedVisible) {
         this.view.setVisible(false);
+        this.appliedVisible = false;
       }
       this.patchState({ visible: false });
       return this.getState();
     }
 
+    const hadView = Boolean(this.view && !this.view.webContents.isDestroyed());
     const view = this.ensureView();
     if (!view) {
       this.patchState({
@@ -738,10 +1406,20 @@ export class DotsService {
     }
 
     this.lastBounds = bounds;
-    view.setBounds(bounds);
-    view.setVisible(true);
+    if (!boundsEqual(this.appliedBounds, bounds)) {
+      view.setBounds(bounds);
+      this.appliedBounds = bounds;
+      this.deps.log?.(`layout bounds=${bounds.x},${bounds.y},${bounds.width}x${bounds.height} vis=${this.appliedVisible}`);
+    }
+    if (!this.appliedVisible) {
+      view.setVisible(true);
+      this.appliedVisible = true;
+      this.deps.log?.(`layout vis=true bounds=${bounds.width}x${bounds.height}`);
+    }
     this.patchState({ visible: true });
-    void this.syncBridgeState();
+    if (!hadView || !prevWidgetActive || !prevVisible) {
+      void this.syncBridgeState();
+    }
     return this.getState();
   }
 
@@ -754,7 +1432,8 @@ export class DotsService {
   navigateHome(): DotsState {
     const view = this.ensureView();
     if (!view) return this.getState();
-    this.patchState({ embedFailed: false, errorMessage: undefined, loading: true });
+    this.cancelReadinessWatch();
+    this.patchState({ embedFailed: false, errorMessage: undefined, loading: true, hydrating: true });
     void view.webContents.loadURL(DOTS_URL).catch(() => {});
     return this.getState();
   }
@@ -763,7 +1442,8 @@ export class DotsService {
     if (!this.view || this.view.webContents.isDestroyed()) {
       return this.navigateHome();
     }
-    this.patchState({ embedFailed: false, errorMessage: undefined, loading: true });
+    this.cancelReadinessWatch();
+    this.patchState({ embedFailed: false, errorMessage: undefined, loading: true, hydrating: true });
     if (!this.view.webContents.getURL() || this.view.webContents.getURL() === 'about:blank') {
       void this.view.webContents.loadURL(DOTS_URL).catch(() => {});
     } else {
@@ -807,8 +1487,13 @@ export class DotsService {
 
   /** Tears down the embedded view cleanly when mainWindow closes or app quits. */
   dispose(): void {
+    this.cancelReadinessWatch();
     this.stopSyncTimer();
+    this.imageCache.clear();
+    this.copyInFlight = false;
     this.widgetActive = false;
+    this.appliedVisible = false;
+    this.appliedBounds = null;
     if (this.view) {
       try {
         if (this.attachedWindow && !this.attachedWindow.isDestroyed()) {
@@ -832,6 +1517,7 @@ export class DotsService {
       mounted: false,
       visible: false,
       loading: false,
+      hydrating: false,
       audible: false,
       onDotsPage: false,
       callStatus: 'unknown',
@@ -849,6 +1535,7 @@ export class DotsService {
       next.mounted !== this.state.mounted ||
       next.visible !== this.state.visible ||
       next.loading !== this.state.loading ||
+      Boolean(next.hydrating) !== Boolean(this.state.hydrating) ||
       next.audible !== this.state.audible ||
       next.onDotsPage !== this.state.onDotsPage ||
       next.dotName !== this.state.dotName ||
