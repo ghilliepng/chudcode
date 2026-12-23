@@ -166,6 +166,12 @@ process.stdin.on('data', (d) => {
     } else if (word === 'bg') {
       say({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 't1', description: 'bg job' }] });
       result('done');
+    } else if (word === 'bgtypes') {
+      say({ type: 'system', subtype: 'background_tasks_changed', tasks: [
+        { task_id: 'a1', task_type: 'local_agent', subagent_type: 'general-purpose', description: 'npm run dev' },
+        { task_id: 'b1', task_type: 'local_bash', description: 'Agent: subagent watcher' },
+      ] });
+      result('done');
     } else if (word === 'closestdin') {
       result('done');
       process.stdin.destroy();
@@ -365,6 +371,18 @@ describe('with a fake CLI', () => {
     a.store.updateSettings({ autoCompactPct: 0 } as never);
     await a.send('four');
     assert.deepEqual(a.starts(), ['100000|', '140000|', '|1']);
+  });
+
+  test('background tasks keep the task type the CLI reports', async () => {
+    const a = app();
+    await a.send('bgtypes');
+    assert.deepEqual(
+      a.s.activeBackgroundTasks?.map((t) => [t.id, t.taskType, t.subagentType]),
+      [
+        ['a1', 'local_agent', 'general-purpose'],
+        ['b1', 'local_bash', undefined],
+      ]
+    );
   });
 
   test('an auto-compact change does not restart a process running background tasks', async () => {

@@ -2,7 +2,7 @@
 // while the cache is still warm. A user who comes back within the hour continues the original; one who
 // comes back later continues the compacted fork instead of re-reading the whole chat at full price.
 import type { AppSettings, IdleCompactTestSettings, Session } from './types';
-import { COLD_CACHE_MS, COLD_COMPACT_MIN_TOKENS, lastClaudeCallAt } from './autoCompact';
+import { COLD_CACHE_MS, COLD_COMPACT_MIN_TOKENS, isParkedChat, lastClaudeCallAt } from './autoCompact';
 
 /** Fork and compact at this much idle time (the cache lasts COLD_CACHE_MS). */
 export const IDLE_COMPACT_AFTER_MS = 55 * 60_000;
@@ -59,7 +59,9 @@ export function idleCompactEnabled(settings: Pick<AppSettings, 'autoCompactPct' 
  */
 export function idleForkDue(session: Session, now: number, cfg: IdleCompactConfig): boolean {
   if (session.provider !== 'claude' || !session.cliSessionId || session.idleFork) return false;
-  if (session.originToolUseId || session.archived || session.forkFromCliSessionId) return false;
+  if (session.originToolUseId || session.forkFromCliSessionId) return false;
+  // The user is done with it: it must not spend usage in the background.
+  if (isParkedChat(session)) return false;
   // Sub-sessions started by another session are never resumed; only detached ones (adopted by the user) count.
   if (session.startedBy && !session.detached) return false;
   if (session.status === 'running' || session.status === 'rate_limited') return false;
@@ -107,19 +109,22 @@ export function forkMatchesBase(session: Session, base: IdleForkBase): boolean {
 /**
  * When a message is about to be sent: 'adopt' the compacted fork (the original's cache has expired),
  * 'drop' it (the user came back in time, it is stale, or the feature is off), or 'none' (no fork).
+ * `compactsAnyway`: the original is over the auto-compact threshold, so the CLI would compact it for this
+ * message. The fork is that compaction, already paid for, so it is adopted even within the hour.
  */
 export function idleForkDecision(
   session: Session,
   now: number,
   cfg: IdleCompactConfig,
   enabled: boolean,
-  nextProvider: string
+  nextProvider: string,
+  compactsAnyway = false
 ): 'adopt' | 'drop' | 'none' {
   const fork = session.idleFork;
   if (!fork) return 'none';
   if (!enabled || nextProvider !== 'claude' || session.provider !== 'claude') return 'drop';
   if (!forkMatchesBase(session, fork)) return 'drop';
-  return now - fork.baseLastCallAt >= cfg.switchMs ? 'adopt' : 'drop';
+  return compactsAnyway || now - fork.baseLastCallAt >= cfg.switchMs ? 'adopt' : 'drop';
 }
 
 export interface CompactionTokens {

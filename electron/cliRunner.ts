@@ -14,6 +14,10 @@ import {
   MIN_COMPACT_WINDOW,
   autoCompactWindow,
   isAutoCompactPct,
+  isContextCommand,
+  isParkedChat,
+  CLAUDE_COMPACT_RESERVE_TOKENS,
+  thresholdCompactDue,
   lastClaudeCallAt,
   modelContextWindow,
   needsColdCompact,
@@ -664,10 +668,15 @@ const AI_TITLE_TIMEOUT_MS = 15_000;
 const AI_TITLE_MAX_DESCRIPTION_CHARS = 4000;
 const COLD_COMPACT_TIMEOUT_MS = 10 * 60_000;
 
+/** A compaction running ahead of a message that waits for it (see compactThenSend). */
 interface ColdCompaction {
   markCompacted: () => void;
   markStopped: () => void;
-  succeeded: () => boolean;
+  /**
+   * Asked when the compaction's turn ends: true when the waiting message follows, so the chat stays
+   * "running" with no run-finished (which would let a queued message in between).
+   */
+  holds: (turnOk: boolean) => boolean;
   finish: () => void;
 }
 const MAX_IDLE_LIVE_CLAUDE = 4;
@@ -677,6 +686,8 @@ const ACP_WAKE_QUIET_MS = 8000;
 /** An idle compaction in progress (see startIdleFork). */
 interface IdleJob {
   baseLastCallAt: number;
+  /** Its entry in idleAttempted. */
+  key: string;
   /** Resolves once the job is over and its outcome recorded. */
   done: Promise<void>;
   cancel: (reason: string) => void;
@@ -1092,7 +1103,6 @@ export class CliRunner {
     string,
     { resolve: (value: unknown) => void; timer: NodeJS.Timeout }
   >();
-  private readonly autoCompactCooldown = new Map<string, { at: number; msgCount: number }>();
   private sdkMcpHost: ClaudeSdkMcpHost | null = null;
   private sessionToolBridge: SessionToolBridge | null = null;
   private claudeMcpConfig: { key: string; path: string } | null = null;
@@ -1106,7 +1116,7 @@ export class CliRunner {
    * number: when a newer turn owns the session, it finalises only its own message.
    */
   private readonly turnSeq = new Map<string, number>();
-  /** Cold-resume compactions in progress (see compactThenSend). */
+  /** Compactions a message is waiting for (see compactThenSend). */
   private readonly coldCompactions = new Map<string, ColdCompaction>();
   private readonly skipColdCompactOnce = new Set<string>();
   /** Idle compactions running, per session (see startIdleFork). */
@@ -1730,7 +1740,8 @@ export class CliRunner {
         const held = await this.settleIdleFork(session, req);
         if (held) return held;
       }
-      if (session && this.shouldCompactFirst(session, req)) return await this.compactThenSend(session, req, internal);
+      const reason = session ? this.compactFirstReason(session, req) : null;
+      if (session && reason) return await this.compactThenSend(session, req, internal, reason);
       return await this.sendMessageNow(req, internal);
     } finally {
       if (typeof id === 'string') {
@@ -1828,26 +1839,58 @@ export class CliRunner {
     );
   }
 
-  private shouldCompactFirst(session: Session, req: SendMessageRequest): boolean {
-    if (this.store.getSettings().autoCompactPct === 0) return false;
-    if (req.provider && req.provider !== 'claude') return false;
-    if (/^\/(compact|clear)(\s|$)/i.test((req.prompt || '').trim())) return false;
-    if (session.status === 'running' || !needsColdCompact(session, this.clock())) return false;
+  /**
+   * Whether this message has to compact the chat first: 'cold' (a big Claude chat whose cache has
+   * expired) or 'threshold' (a Gemini or local chat the last turn left over the auto-compact threshold).
+   * A Claude chat over the threshold needs nothing here: its CLI compacts before it runs the message.
+   */
+  private compactFirstReason(session: Session, req: SendMessageRequest): 'cold' | 'threshold' | null {
+    const pct = this.store.getSettings().autoCompactPct;
+    if (pct === 0 || session.status === 'running' || isContextCommand(req.prompt)) return null;
+    if (req.provider && req.provider !== session.provider) return null;
+    let reason: 'cold' | 'threshold';
+    if (needsColdCompact(session, this.clock())) {
+      reason = 'cold';
+    } else if (
+      thresholdCompactDue(session, pct) &&
+      // Studio chats trim their own history; background work must not be cut off by a compaction.
+      !(session.provider === 'ollama' && this.usesOpenAiBackend()) &&
+      !session.activeBackgroundTasks?.length &&
+      this.getBackgroundTaskCount(session.id) === 0
+    ) {
+      reason = 'threshold';
+    } else {
+      return null;
+    }
     // A compaction that failed is not repeated for the very next message, so the chat can't get stuck.
-    return !this.skipColdCompactOnce.delete(session.id);
+    return this.skipColdCompactOnce.delete(session.id) ? null : reason;
   }
 
-  /** Cold cache: compact the chat first, then send the message into the much smaller context. */
+  /** True when Claude's CLI would compact this chat before running the message (over the threshold). */
+  private claudeCompactsOnSend(session: Session, req: SendMessageRequest): boolean {
+    const { autoCompactPct: pct, pricing } = this.store.getSettings();
+    if (pct === 0 || session.provider !== 'claude' || isContextCommand(req.prompt)) return false;
+    const model = req.model || session.model;
+    const window = isAutoCompactPct(pct) ? this.claudeCompactWindow(session, model, pct) : modelContextWindow(model, pricing);
+    return (session.lastContextTokens || 0) >= window - CLAUDE_COMPACT_RESERVE_TOKENS;
+  }
+
+  /** Compact the chat first, then send the message into the much smaller context. */
   private async compactThenSend(
     session: Session,
     req: SendMessageRequest,
-    internal: { origin?: TurnOrigin; autoResume?: boolean }
+    internal: { origin?: TurnOrigin; autoResume?: boolean },
+    reason: 'cold' | 'threshold'
   ): Promise<{ ok: boolean; error?: string }> {
     let compacted = false;
     let stopped = false;
+    let timedOut = false;
     let finish: () => void = () => {};
     const done = new Promise<void>((resolve) => (finish = resolve));
-    const timeout = setTimeout(() => finish(), COLD_COMPACT_TIMEOUT_MS);
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      finish();
+    }, COLD_COMPACT_TIMEOUT_MS);
     this.coldCompactions.set(session.id, {
       markCompacted: () => {
         compacted = true;
@@ -1856,11 +1899,19 @@ export class CliRunner {
         stopped = true;
         finish();
       },
-      succeeded: () => compacted && !stopped,
+      holds: (turnOk) => {
+        if (stopped) return false;
+        if (reason === 'cold') return turnOk && compacted;
+        // These CLIs report no compaction event: a clean end of the turn is the sign.
+        if (turnOk) compacted = true;
+        // The chat still fits its window, so a failed compaction doesn't keep the message back.
+        return session.status !== 'rate_limited';
+      },
       finish: () => finish(),
     });
+    const command = session.provider === 'ollama' ? '/compress' : '/compact';
     try {
-      const started = await this.sendMessageNow({ ...req, prompt: '/compact', attachments: undefined }, internal);
+      const started = await this.sendMessageNow({ ...req, prompt: command, attachments: undefined }, internal);
       if (!started.ok) return started;
       await done;
     } finally {
@@ -1868,7 +1919,9 @@ export class CliRunner {
       this.coldCompactions.delete(session.id);
     }
 
-    if (compacted && !stopped) {
+    const sendAnyway = reason === 'threshold' && !timedOut && session.status !== 'rate_limited';
+    if (!stopped && (compacted || sendAnyway)) {
+      if (!compacted) this.skipColdCompactOnce.add(session.id);
       // The session stayed "running" through the compaction so nothing else slipped in between.
       session.status = 'idle';
       let res: { ok: boolean; error?: string } = { ok: false, error: 'Failed to send after compacting.' };
@@ -1894,7 +1947,7 @@ export class CliRunner {
     this.skipColdCompactOnce.add(session.id);
     return {
       ok: false,
-      error: "Compacting this cold chat failed, so your message wasn't sent. Send it again to skip compacting.",
+      error: "Compacting this chat failed, so your message wasn't sent. Send it again to skip compacting.",
     };
   }
 
@@ -1924,6 +1977,24 @@ export class CliRunner {
   }
 
   /**
+   * Call when chats were settled or archived: one that is compacting in the background stops now. (One
+   * that isn't due yet never starts: idleForkDue reads the same state.) A fork that is already finished
+   * is kept, as it costs nothing and is ready if the chat is reopened.
+   */
+  cancelParkedCompactions(sessions: readonly Session[] = this.store.getSnapshot().sessions): void {
+    if (this.idleJobs.size === 0) return;
+    for (const session of sessions) {
+      if (!isParkedChat(session)) continue;
+      const job = this.idleJobs.get(session.id);
+      // A message is waiting for this one, so the chat is being reopened.
+      if (!job || this.idleWaiters.has(session.id)) continue;
+      // Undoing the settle before the cache expires lets it run again.
+      this.idleAttempted.delete(job.key);
+      job.cancel(session.archived ? 'The chat was archived.' : 'The chat was settled.');
+    }
+  }
+
+  /**
    * Called every few seconds: starts the idle compactions that are due and drops prepared forks that
    * went stale. Never touches a chat that is running, starting, waiting on the user or running tasks.
    */
@@ -1931,6 +2002,7 @@ export class CliRunner {
     const settings = this.store.getSettings();
     const enabled = idleCompactEnabled(settings);
     const cfg = idleCompactConfig(settings);
+    this.cancelParkedCompactions();
     for (const session of this.store.getSnapshot().sessions) {
       if (session.provider !== 'claude') continue;
       if (session.idleFork) {
@@ -1955,24 +2027,26 @@ export class CliRunner {
       const live = this.liveClaude.get(session.id);
       if (live && live.child.exitCode === null && (live.isTurnActive() || live.hasBackgroundTasks())) continue;
       this.idleAttempted.add(key);
-      this.startIdleFork(session);
+      this.startIdleFork(session, key);
     }
   }
 
   /**
    * Before a message goes out: cancel or wait for a running idle compaction, then switch the chat to
-   * its compacted fork (the original's cache has expired) or drop the fork (the user came back in time,
-   * or the chat changed since). Returns an error when the message must not be sent (Stop while waiting).
+   * its compacted fork (the original's cache has expired, or it is over the auto-compact threshold and
+   * would be compacted for this message anyway) or drop the fork (the user came back in time, or the chat
+   * changed since). Returns an error when the message must not be sent (Stop while waiting).
    */
   private async settleIdleFork(session: Session, req: SendMessageRequest): Promise<{ ok: false; error: string } | null> {
     const settings = this.store.getSettings();
     const cfg = idleCompactConfig(settings);
     const forkUsable = settings.autoCompactPct !== 0;
     const nextProvider = req.provider || session.provider;
+    const compactsAnyway = this.claudeCompactsOnSend(session, req);
     const job = this.idleJobs.get(session.id);
     if (job) {
-      const late = this.clock() - job.baseLastCallAt >= cfg.switchMs;
-      if (!late || !forkUsable || nextProvider !== 'claude') {
+      const needed = compactsAnyway || this.clock() - job.baseLastCallAt >= cfg.switchMs;
+      if (!needed || !forkUsable || nextProvider !== 'claude') {
         // Back within the hour: the original is still cached, so it continues and the fork is abandoned
         // asynchronously — don't block the user's send waiting up to 3 s for taskkill to exit the fork.
         job.cancel('The chat was used again before the compaction finished.');
@@ -1981,7 +2055,7 @@ export class CliRunner {
         return { ok: false, error: "Stopped while the idle compaction finished. Your message wasn't sent." };
       }
     }
-    const decision = idleForkDecision(session, this.clock(), cfg, forkUsable, nextProvider);
+    const decision = idleForkDecision(session, this.clock(), cfg, forkUsable, nextProvider, compactsAnyway);
     if (decision === 'adopt') {
       if (!this.adoptIdleFork(session)) this.dropIdleFork(session, 'dropped');
     } else if (decision === 'drop') {
@@ -2086,11 +2160,12 @@ export class CliRunner {
     this.emit({ type: 'idle-compact-status', idleCompactStatus: next });
   }
 
-  private startIdleFork(session: Session): void {
+  private startIdleFork(session: Session, key: string): void {
     const base = idleForkBase(session);
     const ctl = { cancelled: false, reason: '', child: null as ChildProcessWithoutNullStreams | null, wake: () => {} };
     const job: IdleJob = {
       baseLastCallAt: base.baseLastCallAt,
+      key,
       done: Promise.resolve(),
       cancel: (reason) => {
         if (ctl.cancelled) return;
@@ -3327,6 +3402,8 @@ ${effectivePrompt}`
               label: String(t.description || t.task_type || 'Background task'),
               startedAt: prev.get(id)?.startedAt ?? Date.now(),
               status: 'running' as const,
+              taskType: typeof t.task_type === 'string' ? t.task_type : undefined,
+              subagentType: typeof t.subagent_type === 'string' ? t.subagent_type : undefined,
             };
           });
           bgTaskCount = tasks.length;
@@ -4106,8 +4183,8 @@ ${effectivePrompt}`
           turnActive = false;
           lastActiveAt = Date.now();
           const cold = this.coldCompactions.get(session.id);
-          // After a successful cold-resume compaction the user's message follows: stay "running".
-          if (cold && !turnErrored && cold.succeeded()) {
+          // After a compaction the message waiting for it follows: stay "running".
+          if (cold?.holds(!turnErrored)) {
             continuing = true;
           } else if (session.status === 'running') {
             session.status = turnErrored ? 'error' : 'idle';
@@ -4136,7 +4213,8 @@ ${effectivePrompt}`
         this.emit({ type: 'session-updated', session });
         if (type === 'result' || type === 'done') {
           if (!continuing) this.emit({ type: 'run-finished', sessionId: session.id });
-          this.coldCompactions.get(session.id)?.finish();
+          // Qwen's CLI still has to save the compressed chat: its message goes out once it has exited.
+          if (session.provider === 'claude') this.coldCompactions.get(session.id)?.finish();
         }
       }
     };
@@ -4282,7 +4360,7 @@ ${effectivePrompt}`
         session.updatedAt = Date.now();
         this.store.scheduleSave();
         this.emit({ type: 'session-updated', session });
-        if (session.status === 'idle' && !assistantMsg.isError) this.maybeTriggerAutoCompact(session, req.prompt);
+        if (session.provider !== 'claude') this.coldCompactions.get(session.id)?.finish();
         return;
       }
 
@@ -4338,6 +4416,8 @@ ${effectivePrompt}`
       } else if (session.status === 'running') {
         session.status = 'idle';
       }
+      const held = session.provider !== 'claude' && !!this.coldCompactions.get(session.id)?.holds(effectiveOk);
+      if (held) session.status = 'running';
 
       if (!assistantMsg.completedAt) {
         assistantMsg.completedAt = Date.now();
@@ -4350,11 +4430,8 @@ ${effectivePrompt}`
       this.store.scheduleSave();
       this.emit({ type: 'session-updated', session });
       void this.attachTurnDiffIfChanged(workingCwd, preTurnGit, session, assistantMsg);
-      this.emit({ type: 'run-finished', sessionId: session.id });
+      if (!held) this.emit({ type: 'run-finished', sessionId: session.id });
       this.coldCompactions.get(session.id)?.finish();
-      if (effectiveOk && session.status === 'idle') {
-        this.maybeTriggerAutoCompact(session, req.prompt);
-      }
     });
 
     return { ok: true };
@@ -4671,35 +4748,6 @@ ${effectivePrompt}`
       });
       this.emit({ type: 'confirmation-requested', sessionId: session.id, confirmation });
     });
-  }
-
-  private maybeTriggerAutoCompact(session: Session, lastPrompt: string): void {
-    const pct = this.store.getSettings().autoCompactPct;
-    if (typeof pct !== 'number' || pct < 20 || pct > 95) return;
-    // Claude CLI honors CLAUDE_CODE_AUTO_COMPACT_WINDOW natively mid-turn and pre-turn
-    if (session.provider === 'claude') return;
-    if (session.parentId || session.status !== 'idle') return;
-    if (session.activeBackgroundTasks?.length) return;
-    const cleanPrompt = (lastPrompt || '').trim().toLowerCase();
-    if (cleanPrompt === '/compact' || cleanPrompt === '/compress') return;
-    if (!session.contextWindowTokens || session.contextWindowTokens <= 0) return;
-    if (!session.lastContextTokens || session.lastContextTokens <= 0) return;
-
-    const usedPct = (session.lastContextTokens / session.contextWindowTokens) * 100;
-    if (usedPct < pct) return;
-
-    const prev = this.autoCompactCooldown.get(session.id);
-    if (prev && (Date.now() - prev.at < 60_000 || session.messages.length <= prev.msgCount)) {
-      return;
-    }
-    this.autoCompactCooldown.set(session.id, { at: Date.now(), msgCount: session.messages.length });
-
-    const compactCmd = session.provider === 'ollama' ? '/compress' : '/compact';
-    setTimeout(() => {
-      const latest = this.store.getSession(session.id);
-      if (!latest || latest.status !== 'idle' || latest.activeBackgroundTasks?.length) return;
-      void this.sendMessage({ sessionId: latest.id, prompt: compactCmd });
-    }, 350);
   }
 
   private async attachTurnDiffIfChanged(
@@ -5336,6 +5384,8 @@ ${effectivePrompt}`
 
       if (alreadyYielded && !isError && !forceKill) {
         scheduleIdleShutdownIfClear();
+        this.coldCompactions.get(session.id)?.holds(true);
+        this.coldCompactions.get(session.id)?.finish();
         return;
       }
 
@@ -5357,7 +5407,9 @@ ${effectivePrompt}`
         }
       }
       this.clearPendingConfirmationsForSession(session.id);
-      if (session.status === 'running') {
+      // After a compaction the message waiting for it follows: stay "running".
+      const held = !!this.coldCompactions.get(session.id)?.holds(!isError);
+      if (session.status === 'running' && !held) {
         session.status = isError ? 'error' : 'idle';
       }
       if (!msg.completedAt) {
@@ -5368,7 +5420,7 @@ ${effectivePrompt}`
       this.store.scheduleSave();
       this.emit({ type: 'session-updated', session });
       void this.attachTurnDiffIfChanged(workingCwd, currentTurn.preTurnGit, session, msg);
-      this.emit({ type: 'run-finished', sessionId: session.id });
+      if (!held) this.emit({ type: 'run-finished', sessionId: session.id });
 
       if (forceKill || isError) {
         if (this.persistentAcp.get(session.id) === entry) {
@@ -5377,14 +5429,8 @@ ${effectivePrompt}`
         entry.dispose();
       } else {
         scheduleIdleShutdownIfClear();
-        if (
-          entry.activeSubagents.size === 0 &&
-          !(session.activeBackgroundTasks?.length) &&
-          session.status === 'idle'
-        ) {
-          this.maybeTriggerAutoCompact(session, currentTurn.effectivePrompt);
-        }
       }
+      this.coldCompactions.get(session.id)?.finish();
     };
 
     const configureAndPrompt = (sid: string, isWarmTurn = false) => {

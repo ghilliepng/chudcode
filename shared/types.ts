@@ -225,6 +225,10 @@ export interface BackgroundTaskInfo {
   startedAt: number;
   status: 'running' | 'done' | 'error';
   stateDetail?: string;
+  /** The Claude CLI's own task type: "local_bash", "local_agent", "local_workflow", ... */
+  taskType?: string;
+  /** Agent type of a "local_agent" task ("general-purpose", ...); "main-session" for a backgrounded main session. */
+  subagentType?: string;
 }
 
 export interface Session {

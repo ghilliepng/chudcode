@@ -34,6 +34,43 @@ export function lastClaudeCallAt(session: Session): number {
   return 0;
 }
 
+/**
+ * Claude's CLI compacts this much below its window (room for the reply and the summary; seen compacting
+ * from about 365K of a 400K window). A little generous, because the new message counts too.
+ */
+export const CLAUDE_COMPACT_RESERVE_TOKENS = 40_000;
+
+/** `/compact`, `/compress` or `/clear`: the message deals with the context itself. */
+export function isContextCommand(prompt: string | undefined): boolean {
+  return /^\/(compact|compress|clear)(\s|$)/i.test((prompt || '').trim());
+}
+
+/** Settled (the user's own triage state, never the reply's wording) or archived: no compaction on its own. */
+export function isParkedChat(session: Pick<Session, 'settledOverride' | 'archived'>): boolean {
+  return session.settledOverride === 'settled' || !!session.archived;
+}
+
+/**
+ * For the CLIs Chud Code compacts itself (Gemini, local Qwen): the last turn left the chat over the
+ * threshold, so the next message compacts first. Nothing is stored or timed: an idle chat stays as it is,
+ * and this is worked out again from the chat when a message is sent. Claude's CLI does the same natively.
+ */
+export function thresholdCompactDue(session: Session, pct: unknown): boolean {
+  if (session.provider !== 'antigravity' && session.provider !== 'ollama') return false;
+  if (!isAutoCompactPct(pct) || session.parentId || !session.messages.length) return false;
+  const used = session.lastContextTokens || 0;
+  const window = session.contextWindowTokens || 0;
+  if (used <= 0 || window <= 0 || (used / window) * 100 < pct) return false;
+  // Right after a compaction the recorded size is still that of the chat it summarised.
+  for (let i = session.messages.length - 1; i >= 0; i--) {
+    const m = session.messages[i];
+    if (m.role !== 'user') continue;
+    const reply = session.messages[i + 1];
+    return !(isContextCommand(m.content) && reply && !reply.isError);
+  }
+  return true;
+}
+
 /** True when sending to this chat now would re-read a large context that is no longer cached. */
 export function needsColdCompact(session: Session, now: number): boolean {
   if (session.provider !== 'claude' || !session.cliSessionId) return false;
