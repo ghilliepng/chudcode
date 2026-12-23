@@ -231,7 +231,7 @@ export const MergePrConfirmModal: React.FC<Props> = ({ pr, onClose, onMerged }) 
                           } disabled:opacity-50`}
                         >
                           <span className="font-medium">{formatMergeMethodLabel(method)}</span>
-                          <span className="font-mono text-[11px] text-slate-400">--{method}</span>
+                          <span className="font-mono text-[11px] text-slate-400">{method}</span>
                         </button>
                       );
                     })}
@@ -244,12 +244,12 @@ export const MergePrConfirmModal: React.FC<Props> = ({ pr, onClose, onMerged }) 
                 <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-3 space-y-1 text-[11.5px] text-slate-300">
                   <div className="flex items-center gap-1.5 font-medium text-emerald-300 text-[12px]">
                     <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                    <span>Protected GitHub merge</span>
+                    <span>Direct GitHub merge</span>
                   </div>
                   <p className="leading-relaxed">
-                    Executes GitHub&apos;s authenticated merge locked to exact head commit{' '}
-                    <code className="font-mono text-slate-100">{headSha.slice(0, 7)}</code>. No admin bypass, no
-                    auto-merge, no force-push, and the source branch will not be deleted.
+                    Executes GitHub&apos;s direct REST merge locked to exact head commit{' '}
+                    <code className="font-mono text-slate-100">{headSha.slice(0, 7)}</code>. No merge queue, no
+                    auto-merge, no admin bypass, no force-push, and the source branch will not be deleted.
                   </p>
                 </div>
               )}

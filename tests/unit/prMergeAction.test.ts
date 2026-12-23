@@ -1,12 +1,14 @@
 // @timeout 180
-// Isolated unit tests for the explicit host-only Merge PR action (strictly mocked GitHub only):
+// Isolated unit tests for the explicit host-only direct Merge PR action (strictly mocked GitHub only):
 // - Fail-closed readiness matrix: clean, conflicts, behind/blocked, pending/failing checks,
 //   review required / changes requested, draft, unknown/checking, unauthorized role, archived repo,
-//   already merged, closed, active local repair, and newer unpushed local commits
+//   known/unknown merge-queue requirement, already merged, closed, active local repair, and unpushed commits
 // - Resolution of UNKNOWN PR status via read-only refresh (failing closed when still UNKNOWN)
-// - Live preview & host-only execution guards: confirmation required, stale head SHA, target change,
-//   disallowed merge method, duplicate in-flight lock, exact gh pr merge flags (no --admin/--auto/--delete-branch),
-//   roadmap task reconciliation to done/merged on success, and honest error handling on failure.
+// - Live preview & host-only direct-only execution via GitHub REST PUT repos/{owner}/{repo}/pulls/{number}/merge
+//   with exact sha and merge_method (never `gh pr merge`, no admin/bypass/auto/queue/delete-branch)
+// - Post-response strict confirmation: never infer success from exit 0; fail closed on merged:false,
+//   unknown/unparseable output, or OPEN post-view without marking roadmap done or auto-retrying mutation
+// - Exact head SHA & actual base branch guards, duplicate in-flight lock, and host-only privilege boundary.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -14,7 +16,10 @@ import path from 'node:path';
 import {
   evaluatePrMergeEligibility,
   parseGhListedPr,
+  parseGhPrMergeQueueStatus,
   parseGhRepoCapabilities,
+  parseGhRestPrMergeResponse,
+  type PullRequestMergeQueueStatus,
   type RepoMergeCapabilities,
 } from '../../shared/pullRequests';
 import { phaseOf, type Job } from '../../shared/roadmap';
@@ -38,6 +43,36 @@ function makeCleanCapabilities(overrides: Partial<RepoMergeCapabilities> = {}): 
     defaultMergeMethod: 'squash',
     ...overrides,
   };
+}
+
+function makeDirectQueueStatus(
+  overrides: Partial<PullRequestMergeQueueStatus> = {}
+): PullRequestMergeQueueStatus {
+  return {
+    mergeQueueRequired: false,
+    inMergeQueue: false,
+    ...overrides,
+  };
+}
+
+function makeGraphQlQueueResponse(opts: {
+  isMergeQueueEnabled?: unknown;
+  isInMergeQueue?: unknown;
+  mergeQueue?: unknown;
+  errors?: unknown[];
+} = {}) {
+  return JSON.stringify({
+    ...(opts.errors ? { errors: opts.errors } : {}),
+    data: {
+      repository: {
+        pullRequest: {
+          isMergeQueueEnabled: 'isMergeQueueEnabled' in opts ? opts.isMergeQueueEnabled : false,
+          isInMergeQueue: 'isInMergeQueue' in opts ? opts.isInMergeQueue : false,
+          mergeQueue: 'mergeQueue' in opts ? opts.mergeQueue : null,
+        },
+      },
+    },
+  });
 }
 
 function makeRawPr(overrides: Record<string, unknown> = {}) {
@@ -100,12 +135,59 @@ function makeSession(overrides: Partial<Session> = {}): Session {
   };
 }
 
-describe('strict fail-closed PR merge eligibility matrix', () => {
-  it('allows merge ONLY when open, non-draft, MERGEABLE, CLEAN, reviews & checks satisfied, authorized, and locally clean', () => {
+function isDirectMergeApiCall(args: readonly string[]): boolean {
+  return args[0] === 'api' && args.includes('PUT') && args.some((a) => /\/pulls\/\d+\/merge$/.test(a));
+}
+
+describe('strict fail-closed PR merge eligibility & response parsers', () => {
+  it('parses GraphQL merge-queue status and REST merge responses fail-closed', () => {
+    assert.deepEqual(parseGhPrMergeQueueStatus(JSON.parse(makeGraphQlQueueResponse())), {
+      mergeQueueRequired: false,
+      inMergeQueue: false,
+    });
+    assert.deepEqual(
+      parseGhPrMergeQueueStatus(JSON.parse(makeGraphQlQueueResponse({ isMergeQueueEnabled: true }))),
+      { mergeQueueRequired: true, inMergeQueue: false }
+    );
+    assert.deepEqual(
+      parseGhPrMergeQueueStatus(JSON.parse(makeGraphQlQueueResponse({ isInMergeQueue: true }))),
+      { mergeQueueRequired: false, inMergeQueue: true }
+    );
+    assert.deepEqual(
+      parseGhPrMergeQueueStatus(JSON.parse(makeGraphQlQueueResponse({ mergeQueue: { id: 'MQ_1' } }))),
+      { mergeQueueRequired: true, inMergeQueue: false }
+    );
+    // GraphQL errors or missing booleans must fail closed (null)
+    assert.equal(
+      parseGhPrMergeQueueStatus(JSON.parse(makeGraphQlQueueResponse({ errors: [{ message: 'denied' }] }))),
+      null
+    );
+    assert.equal(
+      parseGhPrMergeQueueStatus(JSON.parse(makeGraphQlQueueResponse({ isMergeQueueEnabled: null }))),
+      null
+    );
+    assert.equal(parseGhPrMergeQueueStatus({}), null);
+
+    // REST PUT merge response parser never treats missing/non-boolean merged as true
+    assert.deepEqual(
+      parseGhRestPrMergeResponse({ merged: true, sha: MERGE_COMMIT_SHA, message: 'Pull Request successfully merged' }),
+      { merged: true, sha: MERGE_COMMIT_SHA, message: 'Pull Request successfully merged' }
+    );
+    assert.deepEqual(parseGhRestPrMergeResponse({ merged: false, message: 'Not mergeable' }), {
+      merged: false,
+      message: 'Not mergeable',
+    });
+    assert.equal(parseGhRestPrMergeResponse({ merged: 'true' }), null);
+    assert.equal(parseGhRestPrMergeResponse({ message: 'Queued' }), null);
+    assert.equal(parseGhRestPrMergeResponse(null), null);
+  });
+
+  it('allows merge ONLY when open, non-draft, MERGEABLE, CLEAN, reviews & checks satisfied, authorized, verified non-queued, and locally clean', () => {
     const cleanPr = parseGhListedPr(makeRawPr())!;
     const ok = evaluatePrMergeEligibility({
       pr: cleanPr,
       repoCapabilities: makeCleanCapabilities(),
+      mergeQueueStatus: makeDirectQueueStatus(),
     });
     assert.equal(ok.canMerge, true);
     assert.deepEqual(ok.allowedMergeMethods, ['squash', 'merge']);
@@ -116,23 +198,59 @@ describe('strict fail-closed PR merge eligibility matrix', () => {
       makeRawPr({ reviewDecision: '', statusCheckRollup: [] })
     )!;
     assert.equal(
-      evaluatePrMergeEligibility({ pr: cleanNoChecksPr, repoCapabilities: makeCleanCapabilities() }).canMerge,
+      evaluatePrMergeEligibility({
+        pr: cleanNoChecksPr,
+        repoCapabilities: makeCleanCapabilities(),
+        mergeQueueStatus: makeDirectQueueStatus(),
+      }).canMerge,
       true
     );
   });
 
-  it('fails closed on conflicts, pending/failing checks, review required/changes requested, draft, unknown, unauthorized, already merged, and local repair/unpushed commits', () => {
+  it('fails closed on conflicts, merge queue required/unknown, pending/failing checks, review required, draft, unknown, unauthorized, already merged, and local repair/unpushed commits', () => {
     const caps = makeCleanCapabilities();
+    const directQueue = makeDirectQueueStatus();
+
+    // Known merge queue required on target branch (even if GitHub reports MERGEABLE + CLEAN)
+    const queueRequired = evaluatePrMergeEligibility({
+      pr: parseGhListedPr(makeRawPr())!,
+      repoCapabilities: caps,
+      mergeQueueStatus: { mergeQueueRequired: true, inMergeQueue: false },
+    });
+    assert.equal(queueRequired.canMerge, false);
+    assert.equal(queueRequired.blockKind, 'merge_queue_required');
+    assert.match(queueRequired.blockReason || '', /merge queue/i);
+
+    // PR already in a merge queue
+    const inQueue = evaluatePrMergeEligibility({
+      pr: parseGhListedPr(makeRawPr())!,
+      repoCapabilities: caps,
+      mergeQueueStatus: { mergeQueueRequired: true, inMergeQueue: true },
+    });
+    assert.equal(inQueue.canMerge, false);
+    assert.equal(inQueue.blockKind, 'merge_queue_required');
+    assert.match(inQueue.blockReason || '', /merge queue/i);
+
+    // Unknown merge queue requirement fails closed
+    const unknownQueue = evaluatePrMergeEligibility({
+      pr: parseGhListedPr(makeRawPr())!,
+      repoCapabilities: caps,
+      mergeQueueStatus: null,
+    });
+    assert.equal(unknownQueue.canMerge, false);
+    assert.equal(unknownQueue.blockKind, 'unknown_state');
+    assert.match(unknownQueue.blockReason || '', /merge queue/i);
 
     // Conflicts
     const conflicting = evaluatePrMergeEligibility({
       pr: parseGhListedPr(makeRawPr({ mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }))!,
       repoCapabilities: caps,
+      mergeQueueStatus: directQueue,
     });
     assert.equal(conflicting.canMerge, false);
     assert.equal(conflicting.blockKind, 'conflicting');
 
-    // Mergeable without CLEAN (BEHIND, BLOCKED, UNSTABLE, HAS_HOOKS)
+    // Mergeable without CLEAN (BEHIND, BLOCKED, UNSTABLE, HAS_HOOKS, UNKNOWN)
     for (const [mergeStateStatus, expectedKind] of [
       ['BEHIND', 'behind_base'],
       ['BLOCKED', 'branch_rules_blocked'],
@@ -143,6 +261,7 @@ describe('strict fail-closed PR merge eligibility matrix', () => {
       const res = evaluatePrMergeEligibility({
         pr: parseGhListedPr(makeRawPr({ mergeable: 'MERGEABLE', mergeStateStatus }))!,
         repoCapabilities: caps,
+        mergeQueueStatus: directQueue,
       });
       assert.equal(res.canMerge, false, `must block when mergeStateStatus=${mergeStateStatus}`);
       assert.equal(res.blockKind, expectedKind);
@@ -154,6 +273,7 @@ describe('strict fail-closed PR merge eligibility matrix', () => {
         makeRawPr({ statusCheckRollup: [{ status: 'IN_PROGRESS', conclusion: '' }] })
       )!,
       repoCapabilities: caps,
+      mergeQueueStatus: directQueue,
     });
     assert.equal(pendingChecks.canMerge, false);
     assert.equal(pendingChecks.blockKind, 'checks_not_satisfied');
@@ -162,6 +282,7 @@ describe('strict fail-closed PR merge eligibility matrix', () => {
     const reviewReq = evaluatePrMergeEligibility({
       pr: parseGhListedPr(makeRawPr({ reviewDecision: 'REVIEW_REQUIRED' }))!,
       repoCapabilities: caps,
+      mergeQueueStatus: directQueue,
     });
     assert.equal(reviewReq.canMerge, false);
     assert.equal(reviewReq.blockKind, 'review_required');
@@ -169,6 +290,7 @@ describe('strict fail-closed PR merge eligibility matrix', () => {
     const changesReq = evaluatePrMergeEligibility({
       pr: parseGhListedPr(makeRawPr({ reviewDecision: 'CHANGES_REQUESTED' }))!,
       repoCapabilities: caps,
+      mergeQueueStatus: directQueue,
     });
     assert.equal(changesReq.canMerge, false);
     assert.equal(changesReq.blockKind, 'review_required');
@@ -177,6 +299,7 @@ describe('strict fail-closed PR merge eligibility matrix', () => {
     const draft = evaluatePrMergeEligibility({
       pr: parseGhListedPr(makeRawPr({ isDraft: true }))!,
       repoCapabilities: caps,
+      mergeQueueStatus: directQueue,
     });
     assert.equal(draft.canMerge, false);
     assert.equal(draft.blockKind, 'draft');
@@ -185,6 +308,7 @@ describe('strict fail-closed PR merge eligibility matrix', () => {
     const unknownMergeable = evaluatePrMergeEligibility({
       pr: parseGhListedPr(makeRawPr({ mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' }))!,
       repoCapabilities: caps,
+      mergeQueueStatus: directQueue,
     });
     assert.equal(unknownMergeable.canMerge, false);
     assert.equal(unknownMergeable.blockKind, 'unknown_state');
@@ -192,11 +316,12 @@ describe('strict fail-closed PR merge eligibility matrix', () => {
     const missingCaps = evaluatePrMergeEligibility({
       pr: parseGhListedPr(makeRawPr())!,
       repoCapabilities: null,
+      mergeQueueStatus: directQueue,
     });
     assert.equal(missingCaps.canMerge, false);
     assert.equal(missingCaps.blockKind, 'unknown_state');
 
-    // Unauthorized role (READ / TRIAGE) and archived repo
+    // Unauthorized role (READ) and archived repo
     const readOnlyCaps = parseGhRepoCapabilities({
       mergeCommitAllowed: true,
       squashMergeAllowed: true,
@@ -208,6 +333,7 @@ describe('strict fail-closed PR merge eligibility matrix', () => {
     const unauthorized = evaluatePrMergeEligibility({
       pr: parseGhListedPr(makeRawPr())!,
       repoCapabilities: readOnlyCaps,
+      mergeQueueStatus: directQueue,
     });
     assert.equal(unauthorized.canMerge, false);
     assert.equal(unauthorized.blockKind, 'unauthorized');
@@ -220,17 +346,29 @@ describe('strict fail-closed PR merge eligibility matrix', () => {
       isArchived: true,
     })!;
     assert.equal(
-      evaluatePrMergeEligibility({ pr: parseGhListedPr(makeRawPr())!, repoCapabilities: archivedCaps }).blockKind,
+      evaluatePrMergeEligibility({
+        pr: parseGhListedPr(makeRawPr())!,
+        repoCapabilities: archivedCaps,
+        mergeQueueStatus: directQueue,
+      }).blockKind,
       'unauthorized'
     );
 
     // Already merged & closed
     assert.equal(
-      evaluatePrMergeEligibility({ pr: parseGhListedPr(makeRawPr({ state: 'MERGED' }))!, repoCapabilities: caps }).blockKind,
+      evaluatePrMergeEligibility({
+        pr: parseGhListedPr(makeRawPr({ state: 'MERGED' }))!,
+        repoCapabilities: caps,
+        mergeQueueStatus: directQueue,
+      }).blockKind,
       'already_merged'
     );
     assert.equal(
-      evaluatePrMergeEligibility({ pr: parseGhListedPr(makeRawPr({ state: 'CLOSED' }))!, repoCapabilities: caps }).blockKind,
+      evaluatePrMergeEligibility({
+        pr: parseGhListedPr(makeRawPr({ state: 'CLOSED' }))!,
+        repoCapabilities: caps,
+        mergeQueueStatus: directQueue,
+      }).blockKind,
       'pr_closed'
     );
 
@@ -238,6 +376,7 @@ describe('strict fail-closed PR merge eligibility matrix', () => {
     const localRepair = evaluatePrMergeEligibility({
       pr: parseGhListedPr(makeRawPr())!,
       repoCapabilities: caps,
+      mergeQueueStatus: directQueue,
       taskLink: {
         phase: 'running',
         hasFreshReviewedCommitForPr: false,
@@ -261,6 +400,7 @@ describe('strict fail-closed PR merge eligibility matrix', () => {
     const unpushed = evaluatePrMergeEligibility({
       pr: parseGhListedPr(makeRawPr())!,
       repoCapabilities: caps,
+      mergeQueueStatus: directQueue,
       workerMatch: { hasWorker: true, workerActivity: 'completed', workerHeadSha: NEW_HEAD_SHA },
       canUpdatePr: true,
     });
@@ -269,11 +409,9 @@ describe('strict fail-closed PR merge eligibility matrix', () => {
   });
 });
 
-describe('host-only PR merge preview, execution, revalidation, and roadmap sync (mocked GitHub)', () => {
-  it('resolves UNKNOWN PRs by read-only refresh, fails closed when still UNKNOWN, and surfaces Merge PR when verified CLEAN', async () => {
+describe('host-only direct PR merge preview, execution, revalidation, and roadmap sync (mocked GitHub)', () => {
+  it('resolves UNKNOWN PRs by read-only refresh, fails closed on still-UNKNOWN, pending checks, queue-required, and unknown queue policy', async () => {
     const project = makeProject();
-    let pr26Mergeable = 'MERGEABLE';
-    let pr26StateStatus = 'CLEAN';
 
     const service = new PullRequestsService({
       getProjects: () => [project],
@@ -293,6 +431,13 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
             stdout: JSON.stringify([
               makeRawPr({ number: 26, url: 'https://github.com/team/spindle/pull/26', mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' }),
               makeRawPr({ number: 27, url: 'https://github.com/team/spindle/pull/27', mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' }),
+              makeRawPr({ number: 28, url: 'https://github.com/team/spindle/pull/28', baseRefName: 'main' }),
+              makeRawPr({ number: 29, url: 'https://github.com/team/spindle/pull/29', baseRefName: 'release' }),
+              makeRawPr({
+                number: 30,
+                url: 'https://github.com/team/spindle/pull/30',
+                statusCheckRollup: [{ status: 'IN_PROGRESS', conclusion: '' }],
+              }),
             ]),
             stderr: '',
           };
@@ -300,7 +445,7 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
         if (args[0] === 'pr' && args[1] === 'view' && args[2] === '26') {
           return {
             stdout: JSON.stringify(
-              makeRawPr({ number: 26, url: 'https://github.com/team/spindle/pull/26', mergeable: pr26Mergeable, mergeStateStatus: pr26StateStatus })
+              makeRawPr({ number: 26, url: 'https://github.com/team/spindle/pull/26', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN' })
             ),
             stderr: '',
           };
@@ -326,6 +471,18 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
             stderr: '',
           };
         }
+        if (args[0] === 'api' && args[1] === 'graphql') {
+          const numArg = args.find((a) => a.startsWith('number=')) || '';
+          if (numArg === 'number=26' || numArg === 'number=30') {
+            return { stdout: makeGraphQlQueueResponse(), stderr: '' };
+          }
+          if (numArg === 'number=28') {
+            return { stdout: makeGraphQlQueueResponse({ isMergeQueueEnabled: true }), stderr: '' };
+          }
+          if (numArg === 'number=29') {
+            throw new Error('GraphQL field unavailable');
+          }
+        }
         throw new Error('Unexpected gh call: ' + args.join(' '));
       },
     });
@@ -333,12 +490,24 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
     const list = await service.listPullRequests({ force: true });
     const pr26 = list.pullRequests.find((p) => p.number === 26)!;
     const pr27 = list.pullRequests.find((p) => p.number === 27)!;
+    const pr28 = list.pullRequests.find((p) => p.number === 28)!;
+    const pr29 = list.pullRequests.find((p) => p.number === 29)!;
+    const pr30 = list.pullRequests.find((p) => p.number === 30)!;
+
     assert.equal(pr26.canMerge, true);
     assert.equal(pr27.canMerge, false);
     assert.equal(pr27.mergeEligibility?.blockKind, 'unknown_state');
+    assert.equal(pr28.canMerge, false);
+    assert.equal(pr28.mergeEligibility?.blockKind, 'merge_queue_required');
+    assert.match(pr28.mergeEligibility?.blockReason || '', /merge queue/i);
+    assert.equal(pr29.canMerge, false);
+    assert.equal(pr29.mergeEligibility?.blockKind, 'unknown_state');
+    assert.match(pr29.mergeEligibility?.blockReason || '', /merge queue/i);
+    assert.equal(pr30.canMerge, false);
+    assert.equal(pr30.mergeEligibility?.blockKind, 'checks_not_satisfied');
   });
 
-  it('executes confirmed merge with exact --match-head-commit and no --admin/--auto/--delete-branch, and marks linked roadmap task merged/done', async () => {
+  it('executes confirmed direct-only REST PUT merge with exact sha and merge_method, never calls gh pr merge, and marks linked roadmap task merged/done only after confirmed merged:true', async () => {
     const dir = tempDir('pr-merge-happy');
     const root = path.join(dir, 'spindle');
     const workerDir = path.join(root, '.claude', 'worktrees', 'spd-025');
@@ -434,6 +603,11 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
       sendMessage: async () => ({ ok: true }),
       roadmap: roadmapService,
       runGh: async (_cwd, args) => {
+        assert.notEqual(
+          args[0] === 'pr' && args[1] === 'merge',
+          true,
+          'Must NEVER invoke gh pr merge (which can enqueue or enable auto-merge)'
+        );
         if (args[0] === 'repo' && args[1] === 'view') {
           return {
             stdout: JSON.stringify({
@@ -447,6 +621,9 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
             stderr: '',
           };
         }
+        if (args[0] === 'api' && args[1] === 'graphql') {
+          return { stdout: makeGraphQlQueueResponse(), stderr: '' };
+        }
         if (args[0] === 'pr' && args[1] === 'view') {
           if (mergedOnRemote) {
             return {
@@ -459,16 +636,23 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
           }
           return { stdout: JSON.stringify(makeRawPr({ headRefOid: exactSha })), stderr: '' };
         }
-        if (args[0] === 'pr' && args[1] === 'merge') {
+        if (isDirectMergeApiCall(args)) {
           ghMergeCalls.push([...args]);
           mergedOnRemote = true;
-          return { stdout: 'Merged pull request #25\n', stderr: '' };
+          return {
+            stdout: JSON.stringify({
+              sha: MERGE_COMMIT_SHA,
+              merged: true,
+              message: 'Pull Request successfully merged',
+            }),
+            stderr: '',
+          };
         }
         throw new Error('Unexpected gh call: ' + args.join(' '));
       },
     });
 
-    // 1. Live preview verifies repo settings, exact head SHA, and allowed methods
+    // 1. Live preview verifies repo settings, merge-queue policy, exact head SHA, and allowed methods
     const preview = await service.previewMergePullRequest({
       projectId: project.id,
       prNumber: 25,
@@ -504,7 +688,7 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
     assert.equal(badMethod.errorKind, 'method_not_allowed');
     assert.equal(ghMergeCalls.length, 0);
 
-    // 3. Confirmed squash merge executes cleanly with strict flags
+    // 3. Confirmed squash merge executes direct-only REST PUT locked to exact head SHA
     const res = await service.mergePullRequest({
       projectId: project.id,
       prNumber: 25,
@@ -524,14 +708,18 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
 
     const mergeArgs = ghMergeCalls[0]!;
     assert.deepEqual(mergeArgs, [
-      'pr',
-      'merge',
-      '25',
-      '--repo',
-      'team/spindle',
-      '--squash',
-      '--match-head-commit',
-      exactSha,
+      'api',
+      '--method',
+      'PUT',
+      '-H',
+      'Accept: application/vnd.github+json',
+      '-H',
+      'X-GitHub-Api-Version: 2022-11-28',
+      'repos/team/spindle/pulls/25/merge',
+      '-f',
+      `sha=${exactSha}`,
+      '-f',
+      'merge_method=squash',
     ]);
     assert.equal(mergeArgs.includes('--admin'), false);
     assert.equal(mergeArgs.includes('--auto'), false);
@@ -546,7 +734,7 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
     assert.equal(afterTask.integratedCommit, MERGE_COMMIT_SHA);
     assert.equal(await runGit(root, 'rev-parse', 'HEAD'), baseTip, 'local master must never be modified');
 
-    // 5. Attempting to merge again sees already_merged honestly
+    // 5. Attempting to merge again sees already_merged honestly without mutating
     const secondAttempt = await service.mergePullRequest({
       projectId: project.id,
       prNumber: 25,
@@ -564,12 +752,182 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
     assert.equal(ghMergeCalls.length, 1);
   });
 
-  it('guards against unconfirmed call, stale head SHA, target change, unauthorized role, local repair, duplicate in-flight merge, and honest GitHub rejection', async () => {
+  it('never infers merge success from exit 0: fails closed on merged:false, unknown/unparseable output, or OPEN post-view without marking roadmap done or retrying', async () => {
+    const scenarios = [
+      {
+        name: 'merged:false JSON response',
+        mergeStdout: JSON.stringify({ merged: false, message: 'Pull Request is not mergeable' }),
+        postViewResponse: { ok: true as const, stdout: JSON.stringify({ state: 'OPEN' }) },
+        expectMerged: false,
+      },
+      {
+        name: 'exit 0 empty/unparseable stdout with unreadable post-view',
+        mergeStdout: '',
+        postViewResponse: { ok: false as const, error: new Error('network timeout') },
+        expectMerged: false,
+      },
+      {
+        name: 'exit 0 non-JSON stdout with OPEN post-view',
+        mergeStdout: 'Added pull request #25 to merge queue',
+        postViewResponse: { ok: true as const, stdout: JSON.stringify({ state: 'OPEN' }) },
+        expectMerged: false,
+      },
+      {
+        name: 'exit 0 merged:true contradicted by OPEN post-view',
+        mergeStdout: JSON.stringify({ merged: true, sha: MERGE_COMMIT_SHA }),
+        postViewResponse: { ok: true as const, stdout: JSON.stringify({ state: 'OPEN' }) },
+        expectMerged: false,
+      },
+      {
+        name: 'exit 0 unknown stdout but verified MERGED post-view',
+        mergeStdout: '{}',
+        postViewResponse: {
+          ok: true as const,
+          stdout: JSON.stringify({ state: 'MERGED', mergeCommit: { oid: MERGE_COMMIT_SHA } }),
+        },
+        expectMerged: true,
+      },
+      {
+        name: 'exit 0 authenticated merged:true with unreadable post-view',
+        mergeStdout: JSON.stringify({ merged: true, sha: MERGE_COMMIT_SHA }),
+        postViewResponse: { ok: false as const, error: new Error('transient read error') },
+        expectMerged: true,
+      },
+    ];
+
+    for (const sc of scenarios) {
+      const project = makeProject();
+      let mergeCalls = 0;
+      let recordMergedCalls = 0;
+      let prViewCalls = 0;
+
+      const roadmapFile = JSON.stringify({
+        version: 1,
+        updatedAt: '2026-12-23T22:00:00Z',
+        milestones: [
+          {
+            id: 'm1',
+            title: 'M1',
+            tasks: [
+              {
+                id: 'SPD-025',
+                title: 'Shader cache eviction',
+                summary: 'Evict stale cache entries',
+                acceptance: ['Works'],
+                ownedPaths: ['cache.ts'],
+                resourceProfile: 'light',
+                model: 'claude-sonnet',
+                verifier: 'claude-opus',
+                effort: 'high',
+                estimatedQuotaPercent: 4,
+                status: 'in-progress',
+                phase: 'awaiting remote review',
+                pullRequest: {
+                  url: 'https://github.com/team/spindle/pull/25',
+                  number: 25,
+                  commit: HEAD_SHA,
+                  headOid: HEAD_SHA,
+                  headBranch: 'feat/spd-025-shader-cache',
+                  baseBranch: 'master',
+                  state: 'approved',
+                  mergeability: 'mergeable',
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+      const service = new PullRequestsService({
+        getProjects: () => [project],
+        getSessions: () => [],
+        isSessionBusy: () => false,
+        hasPendingConfirmation: () => false,
+        sendMessage: async () => ({ ok: true }),
+        pathExists: () => true,
+        readFile: async () => roadmapFile,
+        roadmap: {
+          beginPrConflictRepair: async () => ({ ok: true }),
+          markPrConflictRepairBlocked: async () => {},
+          recordTaskPrMerged: async () => {
+            recordMergedCalls++;
+            return { ok: true, phase: 'done' };
+          },
+        },
+        runGit: async (_cwd, args) => {
+          if (args[0] === 'rev-parse') return { stdout: '.git\n', stderr: '' };
+          return { stdout: 'https://github.com/team/spindle.git\n', stderr: '' };
+        },
+        runGh: async (_cwd, args) => {
+          if (args[0] === 'repo' && args[1] === 'view') {
+            return {
+              stdout: JSON.stringify({
+                mergeCommitAllowed: true,
+                squashMergeAllowed: true,
+                rebaseMergeAllowed: false,
+                viewerDefaultMergeMethod: 'SQUASH',
+                viewerPermission: 'WRITE',
+                isArchived: false,
+              }),
+              stderr: '',
+            };
+          }
+          if (args[0] === 'api' && args[1] === 'graphql') {
+            return { stdout: makeGraphQlQueueResponse(), stderr: '' };
+          }
+          if (args[0] === 'pr' && args[1] === 'view') {
+            prViewCalls++;
+            if (prViewCalls === 1) {
+              return { stdout: JSON.stringify(makeRawPr()), stderr: '' };
+            }
+            if (!sc.postViewResponse.ok) throw sc.postViewResponse.error;
+            return { stdout: sc.postViewResponse.stdout, stderr: '' };
+          }
+          if (isDirectMergeApiCall(args)) {
+            mergeCalls++;
+            return { stdout: sc.mergeStdout, stderr: '' };
+          }
+          throw new Error('Unexpected gh call: ' + args.join(' '));
+        },
+      });
+
+      const res = await service.mergePullRequest({
+        projectId: project.id,
+        prNumber: 25,
+        prUrl: 'https://github.com/team/spindle/pull/25',
+        repoSlug: 'team/spindle',
+        expectedHeadBranch: 'feat/spd-025-shader-cache',
+        expectedHeadSha: HEAD_SHA,
+        expectedBaseBranch: 'master',
+        mergeMethod: 'squash',
+        taskId: 'SPD-025',
+        confirmed: true,
+      });
+
+      assert.equal(mergeCalls, 1, `${sc.name}: must attempt mutation exactly once (no auto-retry)`);
+      if (sc.expectMerged) {
+        assert.equal(res.ok, true, `${sc.name}: expected confirmed merge`);
+        assert.equal(res.merged, true, `${sc.name}: expected merged=true`);
+        assert.equal(res.mergeCommitSha, MERGE_COMMIT_SHA, `${sc.name}: expected mergeCommitSha`);
+        assert.equal(recordMergedCalls, 1, `${sc.name}: expected roadmap task marked merged`);
+      } else {
+        assert.equal(res.ok, false, `${sc.name}: must fail closed`);
+        assert.equal(res.merged, false, `${sc.name}: must report merged=false`);
+        assert.equal(res.errorKind, 'merge_unconfirmed', `${sc.name}: expected merge_unconfirmed`);
+        assert.equal(recordMergedCalls, 0, `${sc.name}: must NEVER mark roadmap task merged/done`);
+      }
+    }
+  });
+
+  it('guards against unconfirmed call, queue-required target, unknown queue policy, stale head SHA, HTTP 409 head changed, target change, unauthorized role, duplicate in-flight merge, and honest GitHub rejection', async () => {
     const project = makeProject();
     let livePrRaw = makeRawPr();
     let viewerPermission = 'WRITE';
+    let queueResp: { ok: true; stdout: string } | { ok: false; err: Error } = {
+      ok: true,
+      stdout: makeGraphQlQueueResponse(),
+    };
     let ghMergeErr: Error | null = null;
-    let releaseMerge: (() => void) | null = null;
     let ghMergeCalls = 0;
 
     const service = new PullRequestsService({
@@ -598,24 +956,22 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
             stderr: '',
           };
         }
+        if (args[0] === 'api' && args[1] === 'graphql') {
+          if (!queueResp.ok) throw queueResp.err;
+          return { stdout: queueResp.stdout, stderr: '' };
+        }
         if (args[0] === 'pr' && args[1] === 'view') {
           return { stdout: JSON.stringify(livePrRaw), stderr: '' };
         }
-        if (args[0] === 'pr' && args[1] === 'merge') {
+        if (isDirectMergeApiCall(args)) {
           ghMergeCalls++;
-          if (releaseMerge !== null) {
-            await new Promise<void>((resolve) => {
-              const fn = releaseMerge!;
-              releaseMerge = () => {
-                fn();
-                resolve();
-              };
-            });
-          }
           if (ghMergeErr) throw ghMergeErr;
-          return { stdout: 'Merged\n', stderr: '' };
+          return {
+            stdout: JSON.stringify({ sha: MERGE_COMMIT_SHA, merged: true, message: 'Merged' }),
+            stderr: '',
+          };
         }
-        throw new Error('Unexpected gh call');
+        throw new Error('Unexpected gh call: ' + args.join(' '));
       },
     });
 
@@ -636,6 +992,30 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
     assert.equal(unconf.ok, false);
     assert.equal(unconf.errorKind, 'confirmation_required');
 
+    // Known queue-required target blocks BOTH preview and merge before mutation
+    queueResp = { ok: true, stdout: makeGraphQlQueueResponse({ isMergeQueueEnabled: true }) };
+    const queuePreview = await service.previewMergePullRequest({
+      projectId: project.id,
+      prNumber: 25,
+      prUrl: baseReq.prUrl,
+      expectedHeadSha: HEAD_SHA,
+    });
+    assert.equal(queuePreview.ok, true);
+    assert.equal(queuePreview.canMerge, false);
+    assert.equal(queuePreview.blockKind, 'merge_queue_required');
+    const queueMerge = await service.mergePullRequest(baseReq);
+    assert.equal(queueMerge.ok, false);
+    assert.equal(queueMerge.errorKind, 'merge_queue_required');
+    assert.equal(ghMergeCalls, 0);
+
+    // Unknown queue requirement fails closed before mutation
+    queueResp = { ok: false, err: new Error('GraphQL unavailable') };
+    const unknownQueueMerge = await service.mergePullRequest(baseReq);
+    assert.equal(unknownQueueMerge.ok, false);
+    assert.equal(unknownQueueMerge.errorKind, 'unknown_state');
+    assert.equal(ghMergeCalls, 0);
+    queueResp = { ok: true, stdout: makeGraphQlQueueResponse() };
+
     // Stale head SHA (GitHub head moved to NEW_HEAD_SHA)
     livePrRaw = makeRawPr({ headRefOid: NEW_HEAD_SHA });
     const stalePreview = await service.previewMergePullRequest({
@@ -649,12 +1029,14 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
     const staleMerge = await service.mergePullRequest(baseReq);
     assert.equal(staleMerge.ok, false);
     assert.equal(staleMerge.errorKind, 'head_changed');
+    assert.equal(ghMergeCalls, 0);
 
     // Target branch changed
     livePrRaw = makeRawPr({ baseRefName: 'release-v2' });
     const targetChanged = await service.mergePullRequest(baseReq);
     assert.equal(targetChanged.ok, false);
     assert.equal(targetChanged.errorKind, 'target_changed');
+    assert.equal(ghMergeCalls, 0);
 
     // Unauthorized role
     livePrRaw = makeRawPr();
@@ -664,8 +1046,26 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
     assert.equal(unauth.errorKind, 'unauthorized');
     assert.equal(ghMergeCalls, 0);
 
-    // GitHub 405 branch protection rejection stays honest
+    // GitHub 405 merge-queue rejection from direct REST PUT stays honest
     viewerPermission = 'WRITE';
+    ghMergeErr = Object.assign(new Error('HTTP 405: Changes must be made through the merge queue'), {
+      stderr: 'HTTP 405: Changes must be made through the merge queue',
+    });
+    const queueApiRejected = await service.mergePullRequest(baseReq);
+    assert.equal(queueApiRejected.ok, false);
+    assert.equal(queueApiRejected.errorKind, 'merge_queue_required');
+    assert.equal(ghMergeCalls, 1);
+
+    // GitHub 409 head-modified race from REST PUT classifies as head_changed
+    ghMergeErr = Object.assign(new Error('HTTP 409: Head branch was modified. Review and try the merge again.'), {
+      stderr: 'HTTP 409: Head branch was modified',
+    });
+    const headConflict = await service.mergePullRequest(baseReq);
+    assert.equal(headConflict.ok, false);
+    assert.equal(headConflict.errorKind, 'head_changed');
+    assert.equal(ghMergeCalls, 2);
+
+    // GitHub 405 branch protection rejection stays honest
     ghMergeErr = Object.assign(new Error('HTTP 405: Base branch policy prohibits the merge (required status check missing)'), {
       stderr: 'HTTP 405: Base branch policy prohibits the merge',
     });
@@ -673,7 +1073,7 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
     assert.equal(rejected.ok, false);
     assert.equal(rejected.merged, undefined);
     assert.equal(rejected.errorKind, 'branch_rules_blocked');
-    assert.equal(ghMergeCalls, 1);
+    assert.equal(ghMergeCalls, 3);
 
     // Duplicate concurrent in-flight merge blocked
     ghMergeErr = null;
@@ -681,6 +1081,7 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
     const gate = new Promise<void>((resolve) => {
       unblock = resolve;
     });
+    let concurrentMerged = false;
     const concurrentService = new PullRequestsService({
       getProjects: () => [project],
       getSessions: () => [],
@@ -707,13 +1108,25 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
             stderr: '',
           };
         }
-        if (args[0] === 'pr' && args[1] === 'view') return { stdout: JSON.stringify(makeRawPr()), stderr: '' };
-        if (args[0] === 'pr' && args[1] === 'merge') {
+        if (args[0] === 'api' && args[1] === 'graphql') {
+          return { stdout: makeGraphQlQueueResponse(), stderr: '' };
+        }
+        if (args[0] === 'pr' && args[1] === 'view') {
+          if (concurrentMerged) {
+            return { stdout: JSON.stringify({ state: 'MERGED', mergeCommit: { oid: MERGE_COMMIT_SHA } }), stderr: '' };
+          }
+          return { stdout: JSON.stringify(makeRawPr()), stderr: '' };
+        }
+        if (isDirectMergeApiCall(args)) {
           ghMergeCalls++;
           await gate;
-          return { stdout: 'Merged\n', stderr: '' };
+          concurrentMerged = true;
+          return {
+            stdout: JSON.stringify({ sha: MERGE_COMMIT_SHA, merged: true, message: 'Merged' }),
+            stderr: '',
+          };
         }
-        throw new Error('Unexpected gh call');
+        throw new Error('Unexpected gh call: ' + args.join(' '));
       },
     });
 
@@ -726,10 +1139,11 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
     unblock();
     const r1 = await p1;
     assert.equal(r1.ok, true);
-    assert.equal(ghMergeCalls, 2);
+    assert.equal(r1.merged, true);
+    assert.equal(ghMergeCalls, 4);
   });
 
-  it('never exposes privileged pull-requests:merge to worker tools, Raiden bridge, or remote server', () => {
+  it('never exposes privileged pull-requests:merge to worker tools, Raiden bridge, or remote server, and never shells out to `gh pr merge`', () => {
     const repoRoot = path.resolve(process.cwd());
     for (const rel of ['electron/sessionTools.ts', 'electron/raidenBridge.ts', 'electron/remoteServer.ts']) {
       const content = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
@@ -739,5 +1153,11 @@ describe('host-only PR merge preview, execution, revalidation, and roadmap sync 
         `${rel} must never expose privileged PR merge`
       );
     }
+    const prServiceSource = fs.readFileSync(path.join(repoRoot, 'electron/pullRequests.ts'), 'utf8');
+    assert.equal(
+      /\[\s*['"]pr['"]\s*,\s*['"]merge['"]/.test(prServiceSource),
+      false,
+      'electron/pullRequests.ts must use direct-only REST API merge, never `gh pr merge`'
+    );
   });
 });

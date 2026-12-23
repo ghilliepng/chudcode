@@ -24,15 +24,19 @@ import {
   evaluatePrMergeEligibility,
   isPullRequestMergeMethod,
   parseGhListedPr,
+  parseGhPrMergeQueueStatus,
   parseGhRepoCapabilities,
+  parseGhRestPrMergeResponse,
   type MergePrRequest,
   type MergePrResult,
   type ParsedGhListedPr,
+  type ParsedGhRestMergeResponse,
   type PreviewMergePrRequest,
   type PreviewMergePrResult,
   type ProjectPullRequestSourceStatus,
   type PullRequestItem,
   type PullRequestMergeBlockKind,
+  type PullRequestMergeQueueStatus,
   type PullRequestTaskLink,
   type PullRequestWorkerMatch,
   type PullRequestsListRequest,
@@ -63,6 +67,19 @@ export const PR_LIST_JSON_FIELDS =
 
 export const REPO_CAPABILITIES_JSON_FIELDS =
   'mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed,viewerDefaultMergeMethod,viewerPermission,isArchived';
+
+export const PR_MERGE_QUEUE_GRAPHQL_QUERY =
+  'query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { isMergeQueueEnabled isInMergeQueue mergeQueue { id } } } }';
+
+const REPO_SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
+
+function splitGitHubRepoSlug(repoSlug: string): { owner: string; repo: string } | null {
+  const parts = repoSlug.trim().split('/');
+  if (parts.length !== 2) return null;
+  const [owner, repo] = parts;
+  if (!owner || !repo || !REPO_SEGMENT_RE.test(owner) || !REPO_SEGMENT_RE.test(repo)) return null;
+  return { owner, repo };
+}
 
 export interface CommandOutput {
   stdout: string;
@@ -274,6 +291,12 @@ function classifyGhMergeError(err: unknown): { kind: PullRequestMergeBlockKind; 
   ) {
     return { kind: 'method_not_allowed', message: raw || 'Selected merge method is not allowed by repository settings.' };
   }
+  if (lower.includes('merge queue') || lower.includes('merge_queue')) {
+    return {
+      kind: 'merge_queue_required',
+      message: raw || 'Target branch requires a GitHub merge queue; direct manual merge was rejected by GitHub.',
+    };
+  }
   if (
     lower.includes('required status check') ||
     lower.includes('checks') ||
@@ -297,11 +320,18 @@ interface RepoCapabilitiesCacheEntry {
   capabilities: RepoMergeCapabilities | null;
 }
 
+interface PrMergeQueueCacheEntry {
+  fetchedAtMs: number;
+  status: PullRequestMergeQueueStatus | null;
+}
+
 export class PullRequestsService {
   private readonly repoCache = new Map<string, RepoCacheEntry>();
   private readonly repoCapabilitiesCache = new Map<string, RepoCapabilitiesCacheEntry>();
+  private readonly prMergeQueueCache = new Map<string, PrMergeQueueCacheEntry>();
   private readonly inFlightBySlug = new Map<string, Promise<RepoCacheEntry>>();
   private readonly inFlightCapabilitiesBySlug = new Map<string, Promise<RepoMergeCapabilities | null>>();
+  private readonly inFlightMergeQueueByPr = new Map<string, Promise<PullRequestMergeQueueStatus | null>>();
   private readonly inFlightConflictDispatches = new Set<string>();
   private readonly inFlightMerges = new Set<string>();
   /** Tracks active conflict dispatches for non-roadmap PRs while the worker is still running on the same head OID. */
@@ -335,12 +365,68 @@ export class PullRequestsService {
 
   clearCache(repoSlug?: string): void {
     if (repoSlug) {
+      const prefix = `${repoSlug.toLowerCase()}#`;
       this.repoCache.delete(repoSlug.toLowerCase());
       this.repoCapabilitiesCache.delete(repoSlug.toLowerCase());
+      for (const key of this.prMergeQueueCache.keys()) {
+        if (key.startsWith(prefix)) this.prMergeQueueCache.delete(key);
+      }
     } else {
       this.repoCache.clear();
       this.repoCapabilitiesCache.clear();
+      this.prMergeQueueCache.clear();
     }
+  }
+
+  private async fetchPrMergeQueueStatus(
+    repoSlug: string,
+    prNumber: number,
+    cwd: string,
+    force: boolean
+  ): Promise<PullRequestMergeQueueStatus | null> {
+    if (!Number.isInteger(prNumber) || prNumber <= 0) return null;
+    const slugParts = splitGitHubRepoSlug(repoSlug);
+    if (!slugParts) return null;
+
+    const key = `${repoSlug.toLowerCase()}#${prNumber}`;
+    const nowMs = this.now();
+    const cached = this.prMergeQueueCache.get(key);
+    if (!force && cached && nowMs - cached.fetchedAtMs < this.cacheTtlMs) {
+      return cached.status;
+    }
+
+    const inFlight = this.inFlightMergeQueueByPr.get(key);
+    if (inFlight && !force) {
+      return inFlight;
+    }
+
+    const work = (async (): Promise<PullRequestMergeQueueStatus | null> => {
+      try {
+        const out = await this.runGh(cwd, [
+          'api',
+          'graphql',
+          '-f',
+          `query=${PR_MERGE_QUEUE_GRAPHQL_QUERY}`,
+          '-f',
+          `owner=${slugParts.owner}`,
+          '-f',
+          `repo=${slugParts.repo}`,
+          '-F',
+          `number=${prNumber}`,
+        ]);
+        const status = parseGhPrMergeQueueStatus(JSON.parse(out.stdout || '{}'));
+        this.prMergeQueueCache.set(key, { fetchedAtMs: this.now(), status });
+        return status;
+      } catch {
+        // Fail closed: never assume direct merge is allowed when merge-queue status cannot be verified.
+        return null;
+      } finally {
+        this.inFlightMergeQueueByPr.delete(key);
+      }
+    })();
+
+    this.inFlightMergeQueueByPr.set(key, work);
+    return work;
   }
 
   private async fetchRepoCapabilities(
@@ -876,25 +962,30 @@ export class PullRequestsService {
 
     const repoResults = new Map<string, { entry: RepoCacheEntry; fromCache: boolean }>();
     const repoCapabilitiesBySlug = new Map<string, RepoMergeCapabilities | null>();
+    const mergeQueueByPrId = new Map<string, PullRequestMergeQueueStatus | null>();
     await Promise.all(
       [...slugsToQuery.entries()].map(async ([slugKey, target]) => {
         const res = await this.fetchRepoPullRequests(target.repoSlug, target.cwd, force);
         repoResults.set(slugKey, res);
-        // Only query repo merge settings when there is at least one open non-draft PR that might be eligible.
-        const hasCandidateOpenPr =
-          res.entry.ok &&
-          res.entry.prs.some(
-            (p) =>
-              p.state === 'open' &&
-              !p.isDraft &&
-              p.mergeability === 'mergeable' &&
-              (p.mergeStateStatus || '').toUpperCase() === 'CLEAN'
-          );
-        if (hasCandidateOpenPr) {
-          repoCapabilitiesBySlug.set(
-            slugKey,
-            await this.fetchRepoCapabilities(target.repoSlug, target.cwd, force)
-          );
+        // Only query repo merge settings & merge-queue policy when there is at least one open non-draft CLEAN PR.
+        const candidatePrs = res.entry.ok
+          ? res.entry.prs.filter(
+              (p) =>
+                p.state === 'open' &&
+                !p.isDraft &&
+                p.mergeability === 'mergeable' &&
+                (p.mergeStateStatus || '').toUpperCase() === 'CLEAN'
+            )
+          : [];
+        if (candidatePrs.length > 0) {
+          const [caps] = await Promise.all([
+            this.fetchRepoCapabilities(target.repoSlug, target.cwd, force),
+            ...candidatePrs.map(async (pr) => {
+              const qStatus = await this.fetchPrMergeQueueStatus(target.repoSlug, pr.number, target.cwd, force);
+              mergeQueueByPrId.set(`${slugKey}#${pr.number}`, qStatus);
+            }),
+          ]);
+          repoCapabilitiesBySlug.set(slugKey, caps);
         } else {
           repoCapabilitiesBySlug.set(slugKey, this.repoCapabilitiesCache.get(slugKey)?.capabilities ?? null);
         }
@@ -1007,6 +1098,7 @@ export class PullRequestsService {
         const mergeEligibility = evaluatePrMergeEligibility({
           pr,
           repoCapabilities: repoCapabilitiesBySlug.get(slugKey) ?? null,
+          mergeQueueStatus: mergeQueueByPrId.get(prId) ?? null,
           taskLink,
           workerMatch,
           canUpdatePr,
@@ -1422,7 +1514,7 @@ export class PullRequestsService {
   /**
    * Shared fresh-state loader for merge preview & merge execution.
    * Always reads fresh GitHub PR metadata, fresh repository merge settings/permissions,
-   * and fresh local roadmap/worker HEAD state without using stale caches.
+   * fresh merge-queue policy, and fresh local roadmap/worker HEAD state without using stale caches.
    */
   private async loadFreshPrMergeContext(req: {
     projectId: string;
@@ -1437,6 +1529,7 @@ export class PullRequestsService {
         repoSlug: string;
         livePr: ParsedGhListedPr;
         repoCapabilities: RepoMergeCapabilities | null;
+        mergeQueueStatus: PullRequestMergeQueueStatus | null;
         matchedTask: { project: Project; task: Job } | null;
         taskLink?: PullRequestTaskLink;
         workerMatch: PullRequestWorkerMatch;
@@ -1469,10 +1562,10 @@ export class PullRequestsService {
       };
     }
 
-    // Fetch FRESH live PR state and FRESH repository merge settings/permissions in parallel.
+    // Fetch FRESH live PR state, FRESH repository merge settings/permissions, and FRESH merge-queue policy in parallel.
     let livePr: ParsedGhListedPr | null = null;
     let ghViewError: { kind: PullRequestMergeBlockKind; message: string } | null = null;
-    const [prViewRes, repoCapabilities] = await Promise.all([
+    const [prViewRes, repoCapabilities, mergeQueueStatus] = await Promise.all([
       this.runGh(project.path, [
         'pr',
         'view',
@@ -1489,6 +1582,7 @@ export class PullRequestsService {
           return null;
         }),
       this.fetchRepoCapabilities(repoSlug, project.path, true),
+      this.fetchPrMergeQueueStatus(repoSlug, req.prNumber, project.path, true),
     ]);
     livePr = prViewRes;
 
@@ -1587,6 +1681,7 @@ export class PullRequestsService {
       repoSlug,
       livePr,
       repoCapabilities,
+      mergeQueueStatus,
       matchedTask,
       ...(taskLink ? { taskLink } : {}),
       workerMatch,
@@ -1596,7 +1691,7 @@ export class PullRequestsService {
 
   /**
    * Read-only pre-flight merge preview shown in the explicit owner confirmation dialog.
-   * Re-fetches fresh GitHub PR status, repository merge settings/permissions, and local worker HEAD.
+   * Re-fetches fresh GitHub PR status, repository merge settings/permissions, merge-queue policy, and local worker HEAD.
    */
   async previewMergePullRequest(req: PreviewMergePrRequest): Promise<PreviewMergePrResult> {
     const fetchedAt = new Date(this.now()).toISOString();
@@ -1629,10 +1724,11 @@ export class PullRequestsService {
       return failResult(ctx.errorKind, ctx.error);
     }
 
-    const { livePr, repoSlug, repoCapabilities, matchedTask, taskLink, workerMatch, canUpdatePr } = ctx;
+    const { livePr, repoSlug, repoCapabilities, mergeQueueStatus, matchedTask, taskLink, workerMatch, canUpdatePr } = ctx;
     let eligibility = evaluatePrMergeEligibility({
       pr: livePr,
       repoCapabilities,
+      mergeQueueStatus,
       taskLink,
       workerMatch,
       canUpdatePr,
@@ -1692,9 +1788,11 @@ export class PullRequestsService {
   }
 
   /**
-   * Host-only explicit Pull Request merge via authenticated GitHub CLI (`gh pr merge --match-head-commit`).
-   * Never auto-merges, never uses --admin or --auto, never deletes branches, never force-pushes, and
-   * revalidates fresh server status, exact head SHA, target branch, permissions, and local state before executing.
+   * Host-only explicit Pull Request merge via GitHub's direct-only REST API
+   * (`gh api --method PUT repos/{owner}/{repo}/pulls/{number}/merge` with exact `sha` and `merge_method`).
+   * Never uses `gh pr merge` (which can enqueue into a merge queue or enable auto-merge),
+   * never auto-merges, never bypasses branch rules, never deletes branches, never retries mutations,
+   * and ONLY marks merged/roadmap done after authenticated confirmation (`merged: true` or verified `MERGED` state).
    */
   async mergePullRequest(req: MergePrRequest): Promise<MergePrResult> {
     if (req.confirmed !== true) {
@@ -1704,7 +1802,7 @@ export class PullRequestsService {
         error: 'Explicit owner confirmation is required before merging a pull request.',
       };
     }
-    if (!Number.isFinite(req.prNumber) || req.prNumber <= 0) {
+    if (!Number.isInteger(req.prNumber) || req.prNumber <= 0) {
       return { ok: false, errorKind: 'unknown', error: 'Invalid pull request number.' };
     }
     if (!isPullRequestMergeMethod(req.mergeMethod)) {
@@ -1760,7 +1858,17 @@ export class PullRequestsService {
         return { ok: false, errorKind: ctx.errorKind, error: ctx.error };
       }
 
-      const { project, repoSlug, livePr, repoCapabilities, matchedTask, taskLink, workerMatch, canUpdatePr } = ctx;
+      const {
+        project,
+        repoSlug,
+        livePr,
+        repoCapabilities,
+        mergeQueueStatus,
+        matchedTask,
+        taskLink,
+        workerMatch,
+        canUpdatePr,
+      } = ctx;
 
       // If GitHub reports already merged, refresh cache/task honestly and return already_merged (not ok: true).
       if (livePr.state === 'merged') {
@@ -1815,10 +1923,11 @@ export class PullRequestsService {
         };
       }
 
-      // Re-run full strict fail-closed eligibility right before executing GitHub merge.
+      // Re-run full strict fail-closed eligibility (including merge-queue policy) right before executing direct merge.
       const eligibility = evaluatePrMergeEligibility({
         pr: livePr,
         repoCapabilities,
+        mergeQueueStatus,
         taskLink,
         workerMatch,
         canUpdatePr,
@@ -1838,26 +1947,70 @@ export class PullRequestsService {
         };
       }
 
-      // Execute authenticated GitHub merge with exact head SHA lock.
-      // Explicitly NEVER passes --admin, --auto, or --delete-branch.
-      const methodFlag =
-        req.mergeMethod === 'squash' ? '--squash' : req.mergeMethod === 'rebase' ? '--rebase' : '--merge';
+      const slugParts = splitGitHubRepoSlug(repoSlug);
+      if (!slugParts) {
+        return {
+          ok: false,
+          errorKind: 'target_changed',
+          error: `Invalid GitHub repository slug "${repoSlug}".`,
+        };
+      }
+
+      const readPostMergeState = async (): Promise<{ state: string; mergeCommitSha?: string } | null> => {
+        try {
+          const postView = await this.runGh(project.path, [
+            'pr',
+            'view',
+            String(livePr.number),
+            '--repo',
+            repoSlug,
+            '--json',
+            'state,mergeCommit,mergedAt',
+          ]);
+          const postData = JSON.parse(postView.stdout || '{}') as {
+            state?: unknown;
+            mergeCommit?: { oid?: unknown } | null;
+          };
+          const state = typeof postData?.state === 'string' ? postData.state.trim().toUpperCase() : '';
+          const sha =
+            postData?.mergeCommit &&
+            typeof postData.mergeCommit.oid === 'string' &&
+            /^[0-9a-f]{40,64}$/i.test(postData.mergeCommit.oid.trim())
+              ? postData.mergeCommit.oid.trim()
+              : undefined;
+          return { state, ...(sha ? { mergeCommitSha: sha } : {}) };
+        } catch {
+          return null;
+        }
+      };
+
+      // Execute direct-only server-enforced GitHub REST merge locked to exact head SHA.
+      // Single mutation attempt only (never auto-retried); no merge queue, no auto-merge, no admin bypass, no branch deletion.
+      const mergeEndpoint = `repos/${encodeURIComponent(slugParts.owner)}/${encodeURIComponent(slugParts.repo)}/pulls/${livePr.number}/merge`;
+      let mergeStdout = '';
       try {
-        await this.runGh(project.path, [
-          'pr',
-          'merge',
-          String(livePr.number),
-          '--repo',
-          repoSlug,
-          methodFlag,
-          '--match-head-commit',
-          expectedHeadSha,
+        const res = await this.runGh(project.path, [
+          'api',
+          '--method',
+          'PUT',
+          '-H',
+          'Accept: application/vnd.github+json',
+          '-H',
+          'X-GitHub-Api-Version: 2022-11-28',
+          mergeEndpoint,
+          '-f',
+          `sha=${expectedHeadSha}`,
+          '-f',
+          `merge_method=${req.mergeMethod}`,
         ]);
+        mergeStdout = res.stdout || '';
       } catch (err) {
         const classified = classifyGhMergeError(err);
         if (classified.kind === 'already_merged') {
           this.clearCache(repoSlug);
-          if (matchedTask && this.deps.roadmap?.recordTaskPrMerged) {
+          // Only reconcile linked task as merged if a read-only check confirms verified MERGED state.
+          const verified = await readPostMergeState();
+          if (verified?.state === 'MERGED' && matchedTask && this.deps.roadmap?.recordTaskPrMerged) {
             await this.deps.roadmap
               .recordTaskPrMerged(matchedTask.project.id, matchedTask.task.id, {
                 prNumber: livePr.number,
@@ -1865,6 +2018,7 @@ export class PullRequestsService {
                 headSha: expectedHeadSha,
                 baseBranch: livePr.baseRefName,
                 headBranch: livePr.headRefName,
+                ...(verified.mergeCommitSha ? { mergeCommitSha: verified.mergeCommitSha } : {}),
               })
               .catch(() => {});
           }
@@ -1876,28 +2030,54 @@ export class PullRequestsService {
         };
       }
 
-      // Merge succeeded on GitHub: invalidate cache, read merge commit OID if available, and mark linked task merged.
+      // Always invalidate cached PR listing after a merge request, regardless of confirmation outcome.
       this.clearCache(repoSlug);
-      let mergeCommitSha: string | undefined;
+
+      let parsedMergeResponse: ParsedGhRestMergeResponse | null = null;
       try {
-        const postView = await this.runGh(project.path, [
-          'pr',
-          'view',
-          String(livePr.number),
-          '--repo',
-          repoSlug,
-          '--json',
-          'state,mergeCommit,mergedAt',
-        ]);
-        const postData = JSON.parse(postView.stdout || '{}') as {
-          mergeCommit?: { oid?: unknown } | null;
-        };
-        if (postData?.mergeCommit && typeof postData.mergeCommit.oid === 'string' && postData.mergeCommit.oid.trim()) {
-          mergeCommitSha = postData.mergeCommit.oid.trim();
-        }
+        parsedMergeResponse = parseGhRestPrMergeResponse(JSON.parse(mergeStdout));
       } catch {
-        // Post-merge metadata read is best-effort; GitHub merge already succeeded.
+        parsedMergeResponse = null;
       }
+
+      // Explicit merged:false response -> fail closed immediately; never mark merged or retry.
+      if (parsedMergeResponse && parsedMergeResponse.merged === false) {
+        return {
+          ok: false,
+          merged: false,
+          errorKind: 'merge_unconfirmed',
+          error: parsedMergeResponse.message
+            ? `GitHub did not merge PR #${livePr.number}: ${parsedMergeResponse.message}`
+            : `GitHub returned merged=false for PR #${livePr.number}. Refresh to inspect current PR state.`,
+        };
+      }
+
+      // Read-only post-check to verify remote state and obtain mergeCommitSha if needed.
+      const postState = await readPostMergeState();
+
+      // If GitHub explicitly still reports OPEN or CLOSED, NEVER mark merged or roadmap done.
+      if (postState && (postState.state === 'OPEN' || postState.state === 'CLOSED')) {
+        return {
+          ok: false,
+          merged: false,
+          errorKind: 'merge_unconfirmed',
+          error: `PR #${livePr.number} is still ${postState.state} on GitHub (not merged; it may be pending or queued). Refresh to inspect current PR state.`,
+        };
+      }
+
+      // Never infer success from exit code 0: require authenticated `merged: true` OR verified `MERGED` state.
+      const confirmedByApi = parsedMergeResponse?.merged === true;
+      const confirmedByPostView = postState?.state === 'MERGED';
+      if (!confirmedByApi && !confirmedByPostView) {
+        return {
+          ok: false,
+          merged: false,
+          errorKind: 'merge_unconfirmed',
+          error: `GitHub merge response for PR #${livePr.number} did not confirm merged=true and post-merge state could not be verified as MERGED. Refresh to check PR status before taking action.`,
+        };
+      }
+
+      const mergeCommitSha = parsedMergeResponse?.sha || postState?.mergeCommitSha;
 
       if (matchedTask && this.deps.roadmap?.recordTaskPrMerged) {
         await this.deps.roadmap

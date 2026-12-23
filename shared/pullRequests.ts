@@ -101,6 +101,7 @@ export type PullRequestMergeBlockKind =
   | 'conflicting'
   | 'behind_base'
   | 'branch_rules_blocked'
+  | 'merge_queue_required'
   | 'review_required'
   | 'checks_not_satisfied'
   | 'unknown_state'
@@ -111,11 +112,25 @@ export type PullRequestMergeBlockKind =
   | 'head_changed'
   | 'target_changed'
   | 'duplicate_in_flight'
+  | 'merge_unconfirmed'
   | 'gh_missing'
   | 'gh_unauthenticated'
   | 'network'
   | 'merge_failed'
   | 'unknown';
+
+export interface PullRequestMergeQueueStatus {
+  /** Server-verified boolean: true if the target branch has a merge queue enabled (direct merge disallowed). */
+  mergeQueueRequired: boolean;
+  /** Server-verified boolean: true if the PR is currently enqueued in a GitHub merge queue. */
+  inMergeQueue: boolean;
+}
+
+export interface ParsedGhRestMergeResponse {
+  merged: boolean;
+  sha?: string;
+  message?: string;
+}
 
 export interface RepoMergeCapabilities {
   viewerPermission: string;
@@ -767,6 +782,57 @@ export function parseGhRepoCapabilities(raw: unknown): RepoMergeCapabilities | n
   };
 }
 
+/**
+ * Parses GitHub GraphQL pull request merge-queue policy response.
+ * Fails closed (returns null) if GraphQL returned errors, repository/pullRequest is missing,
+ * or explicit boolean `isMergeQueueEnabled` / `isInMergeQueue` fields are absent.
+ */
+export function parseGhPrMergeQueueStatus(raw: unknown): PullRequestMergeQueueStatus | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const root = raw as Record<string, unknown>;
+  if (Array.isArray(root.errors) && root.errors.length > 0) return null;
+
+  let prNode: Record<string, unknown> | null = null;
+  if (root.data && typeof root.data === 'object' && !Array.isArray(root.data)) {
+    const repo = (root.data as Record<string, unknown>).repository;
+    if (!repo || typeof repo !== 'object' || Array.isArray(repo)) return null;
+    const pr = (repo as Record<string, unknown>).pullRequest;
+    if (!pr || typeof pr !== 'object' || Array.isArray(pr)) return null;
+    prNode = pr as Record<string, unknown>;
+  } else if ('isMergeQueueEnabled' in root || 'isInMergeQueue' in root) {
+    prNode = root;
+  }
+  if (!prNode) return null;
+
+  if (typeof prNode.isMergeQueueEnabled !== 'boolean' || typeof prNode.isInMergeQueue !== 'boolean') {
+    return null;
+  }
+
+  const hasMergeQueueObj = prNode.mergeQueue !== null && prNode.mergeQueue !== undefined;
+  return {
+    mergeQueueRequired: prNode.isMergeQueueEnabled || hasMergeQueueObj,
+    inMergeQueue: prNode.isInMergeQueue,
+  };
+}
+
+/**
+ * Parses GitHub REST `PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge` response JSON.
+ * Strictly requires boolean `merged`; returns null for empty, plain-text, or malformed outputs
+ * so callers never infer merge success from exit code 0.
+ */
+export function parseGhRestPrMergeResponse(raw: unknown): ParsedGhRestMergeResponse | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.merged !== 'boolean') return null;
+  const sha = typeof rec.sha === 'string' && SHA_RE.test(rec.sha.trim()) ? rec.sha.trim() : undefined;
+  const message = typeof rec.message === 'string' && rec.message.trim() ? rec.message.trim() : undefined;
+  return {
+    merged: rec.merged,
+    ...(sha ? { sha } : {}),
+    ...(message ? { message } : {}),
+  };
+}
+
 export interface EvaluatePrMergeEligibilityInput {
   pr: Pick<
     ParsedGhListedPr,
@@ -782,6 +848,8 @@ export interface EvaluatePrMergeEligibilityInput {
     | 'checks'
   >;
   repoCapabilities: RepoMergeCapabilities | null | undefined;
+  /** Server-verified merge-queue status for this PR/target branch. Must confirm direct merge (fails closed when null/undefined). */
+  mergeQueueStatus: PullRequestMergeQueueStatus | null | undefined;
   taskLink?: Pick<
     PullRequestTaskLink,
     'phase' | 'conflictRepair' | 'localReviewFailedCommit' | 'hasFreshReviewedCommitForPr'
@@ -791,12 +859,12 @@ export interface EvaluatePrMergeEligibilityInput {
 }
 
 /**
- * Strictly determines whether a Pull Request is verified genuinely ready to merge via GitHub.
- * Fails closed on any missing, unknown, stale, conflicting, blocked, pending, unapproved,
- * unauthorized, or locally active/unpushed state.
+ * Strictly determines whether a Pull Request is verified genuinely ready for direct manual merge via GitHub.
+ * Fails closed on any missing, unknown, stale, conflicting, queued/queue-required, blocked, pending,
+ * unapproved, unauthorized, or locally active/unpushed state.
  */
 export function evaluatePrMergeEligibility(input: EvaluatePrMergeEligibilityInput): PullRequestMergeEligibility {
-  const { pr, repoCapabilities, taskLink, workerMatch, canUpdatePr } = input;
+  const { pr, repoCapabilities, mergeQueueStatus, taskLink, workerMatch, canUpdatePr } = input;
   const allowedMethods = repoCapabilities?.allowedMergeMethods ?? [];
   const defaultMethod = repoCapabilities?.defaultMergeMethod;
 
@@ -871,6 +939,21 @@ export function evaluatePrMergeEligibility(input: EvaluatePrMergeEligibilityInpu
   if (pr.mergeability === 'conflicting' || mergeableUpper === 'CONFLICTING' || mergeStateUpper === 'DIRTY') {
     return blocked('conflicting', 'Pull request has merge conflicts with the target branch.');
   }
+
+  // Known merge queue requirement or active queue entry disables direct manual merge immediately.
+  if (mergeQueueStatus?.inMergeQueue) {
+    return blocked(
+      'merge_queue_required',
+      'Pull request is currently in a GitHub merge queue; direct manual merge is disabled.'
+    );
+  }
+  if (mergeQueueStatus?.mergeQueueRequired) {
+    return blocked(
+      'merge_queue_required',
+      `Target branch "${pr.baseRefName}" requires a GitHub merge queue; direct manual merge is not supported here. Use GitHub to merge via the queue.`
+    );
+  }
+
   if (mergeableUpper !== 'MERGEABLE' || pr.mergeability !== 'mergeable') {
     return blocked('unknown_state', 'GitHub has not confirmed mergeability as MERGEABLE; refresh to check.');
   }
@@ -929,6 +1012,14 @@ export function evaluatePrMergeEligibility(input: EvaluatePrMergeEligibilityInpu
   }
   if (repoCapabilities.allowedMergeMethods.length === 0) {
     return blocked('method_not_allowed', 'No merge methods are allowed by repository settings.');
+  }
+
+  // Unknown merge-queue requirement fails closed: direct merge readiness cannot be assumed.
+  if (!mergeQueueStatus) {
+    return blocked(
+      'unknown_state',
+      `Could not verify whether target branch "${pr.baseRefName}" requires a GitHub merge queue; refresh to verify direct merge readiness.`
+    );
   }
 
   return {

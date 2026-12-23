@@ -666,6 +666,16 @@ export const PullRequestsPage: React.FC<Props> = ({
                   {pr.workerMatch.disabledReason}
                 </span>
               )}
+
+            {/* Meaningful fail-closed reason when target branch requires a GitHub merge queue */}
+            {pr.state === 'open' &&
+              !pr.canMerge &&
+              pr.mergeEligibility?.blockKind === 'merge_queue_required' &&
+              pr.mergeEligibility.blockReason && (
+                <span className="text-4xs text-muted-foreground">
+                  {pr.mergeEligibility.blockReason}
+                </span>
+              )}
           </div>
         </div>
       </article>
