@@ -133,6 +133,22 @@ export const CALL_CONTROLS_GRACE_MS = 5000;
 /** How long Start call must stay visible (with no call control) before a confirmed call counts as ended. */
 export const CALL_IDLE_CONFIRM_MS = 800;
 
+/** A page read or click with no answer by then counts as failed; Electron never settles one whose page went away. */
+export const PAGE_READ_TIMEOUT_MS = 4000;
+/** A click script that only gets to run this long after the user's click (busy page) must not click any more. */
+export const CLICK_EXPIRY_MS = 2500;
+/** Loading or waiting for controls longer than this is offered a way out instead of an endless "Connecting…". */
+export const CONNECT_STALL_MS = 25_000;
+
+/** Rejects when `promise` has not settled in time. The promise itself can't be cancelled; its late result is ignored. */
+export function settleWithin<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('timed out')), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
 export interface DotsCallTrack {
   status: DotsCallStatus;
   /** See DotsState.callControlsLost. */

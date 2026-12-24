@@ -1332,6 +1332,17 @@ export interface DotsState {
   canGoForward: boolean;
   embedFailed: boolean;
   errorMessage?: string;
+  /** Loading or waiting for call controls has gone on for far too long, so a way out has to be offered. */
+  connectStalled?: boolean;
+}
+
+/**
+ * controls-back: a fresh check found usable controls, nothing was reloaded. confirm: only rebuilding the Dot view
+ * is left and a call could still be on, so the user has to agree first. reset: the Dot view was rebuilt.
+ */
+export interface DotsRecoverResult {
+  outcome: 'controls-back' | 'confirm' | 'reset' | 'busy' | 'failed';
+  state: DotsState;
 }
 
 export interface DotsFallbackResult {
@@ -1531,6 +1542,8 @@ export interface CommandDeckAPI {
   dotsFocus: () => Promise<void>;
   dotsNavigateHome: () => Promise<DotsState>;
   dotsReload: () => Promise<DotsState>;
+  /** Looks for the call controls again; rebuilds only the Dot view if they stay gone (confirmed = a call may end). */
+  dotsRecover: (confirmed: boolean) => Promise<DotsRecoverResult>;
   dotsGoBack: () => Promise<void>;
   dotsGoForward: () => Promise<void>;
   dotsCallAction: (action: DotsCallAction) => Promise<DotsBridgeActionResult>;
