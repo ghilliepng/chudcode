@@ -24,6 +24,7 @@ import { createProjectFolder, defaultProjectParent } from './projectCreate';
 import { WALLPAPER_SCHEME, WALLPAPER_VIDEO_EXTENSIONS, isWallpaperFile } from '../shared/wallpaper';
 import { createWallpaperRequestHandler } from './wallpaperProtocol';
 import { sanitizeProjectGroups } from '../shared/projectGroups';
+import { settledTriagePatch } from '../shared/threadList';
 import { sanitizeIdleCompactTest } from '../shared/idleCompact';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LocalStore } from './store';
@@ -536,6 +537,14 @@ roadmap = new RoadmapService({
       }
     : {}),
 });
+/** Saves sidebar triage changes and tells everyone who follows them (compactions, windows, Codex tokens). */
+const applySessionTriage = (updates: Array<{ sessionId: string; patch: SessionTriagePatch }>): Session[] => {
+  const changed = store.updateSessionTriage(updates);
+  runner.cancelParkedCompactions(changed);
+  for (const s of changed) broadcast({ type: 'session-updated', session: s });
+  for (const s of changed) if (s.archived) runner.releaseCodexIfOff(s.id); // archived GPT/Gemini session: revoke its tokens
+  return changed;
+};
 pullRequests = new PullRequestsService({
   getProjects: () => store.getSnapshot().projects,
   getSessions: () => store.getSnapshot().sessions,
@@ -543,6 +552,9 @@ pullRequests = new PullRequestsService({
   hasPendingConfirmation: (sessionId) => Boolean(runner.getPendingConfirmationForSession(sessionId)),
   sendMessage: (req, internal) => runner.sendMessage(req, internal),
   roadmap,
+  settleSession: (sessionId) =>
+    runner.getBackgroundTaskCount(sessionId) === 0 &&
+    applySessionTriage([{ sessionId, patch: settledTriagePatch(Date.now()) }]).length > 0,
 });
 // Continues Claude and GPT sessions after a usage-limit reset, through the same send path as the composer.
 autoResume = new AutoResumeService({
@@ -1591,13 +1603,7 @@ function registerIpcHandlers(): void {
   );
   handle(
     'session:update-triage',
-    (_e, updates: Array<{ sessionId: string; patch: SessionTriagePatch }>) => {
-      const changed = store.updateSessionTriage(updates);
-      runner.cancelParkedCompactions(changed);
-      for (const s of changed) broadcast({ type: 'session-updated', session: s });
-      for (const s of changed) if (s.archived) runner.releaseCodexIfOff(s.id); // archived GPT/Gemini session: revoke its tokens
-      return changed;
-    }
+    (_e, updates: Array<{ sessionId: string; patch: SessionTriagePatch }>) => applySessionTriage(updates)
   );
 
   handle('session:send', (_e, req: SendMessageRequest) => runner.sendMessage(req));

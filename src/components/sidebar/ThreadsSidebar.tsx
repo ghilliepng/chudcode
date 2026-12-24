@@ -37,6 +37,7 @@ import {
   resolveNextThreadAfterPark,
   resolveRootThreadId,
   resolveSnoozePresets,
+  settledTriagePatch,
   THREAD_LIST_SETTLED_INITIAL_COUNT,
   THREAD_LIST_SETTLED_PAGE_COUNT,
   type ThreadListSection,
@@ -618,17 +619,7 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
         const s = sessionById.get(id);
         if (!s) continue;
         restore.push({ sessionId: id, patch: snapshotTriage(s) });
-        updates.push({
-          sessionId: id,
-          patch: {
-            settledOverride: 'settled',
-            settledAt: now,
-            pinnedAt: null,
-            pinOrderKey: null,
-            snoozedAt: null,
-            snoozedUntil: null,
-          },
-        });
+        updates.push({ sessionId: id, patch: settledTriagePatch(now) });
       }
       if (updates.length === 0) return;
       const parkedSet = new Set(ids);

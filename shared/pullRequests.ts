@@ -354,6 +354,38 @@ export interface MergePrRequest {
   confirmed: boolean;
 }
 
+/**
+ * What happened to the merged PR's linked task chat. Only ever set after GitHub confirmed the merge:
+ * - `settled` / `already_settled`: the exact original worker chat is settled
+ * - `busy`: it (or something it started) is still working, so it was left alone
+ * - `needs_attention`: it is waiting on the user or stopped on an error, so it was left alone
+ * - `unverified`: a task is linked, but its chat could not be proven to be this PR's worker
+ * - `not_linked`: no task chat is linked to this PR
+ */
+export type MergedTaskChatOutcome =
+  | 'settled'
+  | 'already_settled'
+  | 'busy'
+  | 'needs_attention'
+  | 'unverified'
+  | 'not_linked';
+
+/** Sentence for the merge success notice; empty when there is nothing worth telling the user. */
+export function describeMergedTaskChat(outcome: MergedTaskChatOutcome | undefined): string {
+  switch (outcome) {
+    case 'settled':
+      return 'Its task chat was settled.';
+    case 'busy':
+      return 'Its task chat is still working, so it was not settled.';
+    case 'needs_attention':
+      return 'Its task chat needs your attention, so it was not settled.';
+    case 'unverified':
+      return 'Its task chat could not be verified, so it was not settled.';
+    default:
+      return '';
+  }
+}
+
 export interface MergePrResult {
   ok: boolean;
   merged?: boolean;
@@ -364,6 +396,7 @@ export interface MergePrResult {
   mergeMethod?: PullRequestMergeMethod;
   mergeCommitSha?: string;
   taskId?: string;
+  taskChat?: MergedTaskChatOutcome;
   alreadyInProgress?: boolean;
   errorKind?: PullRequestMergeBlockKind;
   error?: string;

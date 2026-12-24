@@ -31,6 +31,7 @@ import {
   recommendPrMergeMethod,
   type MergePrRequest,
   type MergePrResult,
+  type MergedTaskChatOutcome,
   type ParsedGhListedPr,
   type ParsedGhRestMergeResponse,
   type PreviewMergePrRequest,
@@ -51,6 +52,7 @@ import {
 } from '../shared/pullRequests';
 import { phaseOf, validateRemainingIssueDispositions, type Job } from '../shared/roadmap';
 import { sessionActivityWithDescendants } from '../shared/roadmapSession';
+import { computeDescendantRunSummary } from '../shared/threadList';
 import type { Project, Session } from '../shared/types';
 import { getProjectDisplayName } from '../shared/projectName';
 
@@ -129,6 +131,11 @@ export interface PullRequestsServiceDeps {
     internal?: { origin?: 'human' | 'peer' | 'side_event' | 'brief' | 'auto' }
   ) => Promise<{ ok: boolean; error?: string }>;
   roadmap?: RoadmapConflictCoordinator | null;
+  /**
+   * Settles one idle chat through the same path as the sidebar's Settle action. Returns false when the
+   * chat is busy after all. Only called after GitHub confirmed a merge the owner asked for.
+   */
+  settleSession?: (sessionId: string) => boolean;
   runGit?: (cwd: string, args: string[]) => Promise<CommandOutput>;
   runGh?: (cwd: string, args: string[]) => Promise<CommandOutput>;
   readFile?: (filePath: string) => Promise<string | null>;
@@ -1551,6 +1558,7 @@ export class PullRequestsService {
         livePr: ParsedGhListedPr;
         repoCapabilities: RepoMergeCapabilities | null;
         mergeQueueStatus: PullRequestMergeQueueStatus | null;
+        matchedProjectIds: string[];
         matchedTask: { project: Project; task: Job } | null;
         taskLink?: PullRequestTaskLink;
         workerMatch: PullRequestWorkerMatch;
@@ -1718,6 +1726,7 @@ export class PullRequestsService {
       livePr,
       repoCapabilities,
       mergeQueueStatus,
+      matchedProjectIds,
       matchedTask,
       ...(taskLink ? { taskLink } : {}),
       workerMatch,
@@ -1890,6 +1899,66 @@ export class PullRequestsService {
   }
 
   /**
+   * After a confirmed merge: settles the task's original worker chat, and nothing else.
+   * The chat must be the one linked on the task, in this repository, and checked out on the PR's branch
+   * at the exact merged head; titles are never compared. Its state is read again here, because the merge
+   * took a few seconds. Never throws: a merge that happened is reported as merged whatever comes of this.
+   */
+  private settleMergedTaskChat(input: {
+    livePr: ParsedGhListedPr;
+    mergedHeadSha: string;
+    matchedProjectIds: readonly string[];
+    matchedTask: { project: Project; task: Job } | null;
+    workerMatch: PullRequestWorkerMatch;
+  }): MergedTaskChatOutcome {
+    const { livePr, mergedHeadSha, matchedProjectIds, matchedTask, workerMatch } = input;
+    const workerId = matchedTask?.task.linkedThreadId;
+    if (!matchedTask || !workerId) return 'not_linked';
+    try {
+      const taskPrUrl = matchedTask.task.pullRequest?.url?.trim().toLowerCase();
+      if (
+        (taskPrUrl && taskPrUrl !== livePr.url.trim().toLowerCase()) ||
+        workerMatch.workerSessionId !== workerId ||
+        workerMatch.workerBranch !== livePr.headRefName ||
+        workerMatch.workerHeadSha?.toLowerCase() !== mergedHeadSha.toLowerCase()
+      ) {
+        return 'unverified';
+      }
+
+      const sessions = this.deps.getSessions();
+      const worker = sessions.find((s) => s.id === workerId);
+      if (
+        !worker ||
+        worker.archived ||
+        worker.originToolUseId ||
+        worker.parentId ||
+        !matchedProjectIds.includes(worker.projectId) ||
+        (worker.roadmapTask &&
+          (worker.roadmapTask.role === 'reviewer' || worker.roadmapTask.id !== matchedTask.task.id))
+      ) {
+        return 'unverified';
+      }
+      if (worker.settledOverride === 'settled') return 'already_settled';
+
+      const activity = sessionActivityWithDescendants(worker, sessions, (sid) =>
+        this.deps.hasPendingConfirmation(sid)
+      );
+      if (
+        activity === 'active' ||
+        this.deps.isSessionBusy(worker.id) ||
+        // Covers a running reviewer, which the activity above leaves out.
+        computeDescendantRunSummary(sessions).runningAncestors.has(worker.id)
+      ) {
+        return 'busy';
+      }
+      if (activity !== 'completed' && activity !== 'draft') return 'needs_attention';
+      return this.deps.settleSession?.(worker.id) ? 'settled' : 'busy';
+    } catch {
+      return 'unverified';
+    }
+  }
+
+  /**
    * Host-only explicit Pull Request merge via GitHub's direct-only REST API
    * (`gh api --method PUT repos/{owner}/{repo}/pulls/{number}/merge` with exact `sha` and `merge_method`).
    * Never uses `gh pr merge` (which can enqueue into a merge queue or enable auto-merge),
@@ -1966,6 +2035,7 @@ export class PullRequestsService {
         livePr,
         repoCapabilities,
         mergeQueueStatus,
+        matchedProjectIds,
         matchedTask,
         taskLink,
         workerMatch,
@@ -2194,6 +2264,14 @@ export class PullRequestsService {
           .catch(() => {});
       }
 
+      const taskChat = this.settleMergedTaskChat({
+        livePr,
+        mergedHeadSha: expectedHeadSha,
+        matchedProjectIds,
+        matchedTask,
+        workerMatch,
+      });
+
       return {
         ok: true,
         merged: true,
@@ -2204,6 +2282,7 @@ export class PullRequestsService {
         mergeMethod: req.mergeMethod,
         ...(mergeCommitSha ? { mergeCommitSha } : {}),
         ...(matchedTask ? { taskId: matchedTask.task.id } : {}),
+        taskChat,
       };
     } finally {
       this.inFlightMerges.delete(prLockKey);
