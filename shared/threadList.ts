@@ -1,4 +1,4 @@
-import type { Session } from './types';
+import type { Session, SessionTriagePatch } from './types';
 import { sessionOrderKey } from './sessionOrder';
 
 export const THREAD_LIST_SETTLED_INITIAL_COUNT = 10;
@@ -286,6 +286,18 @@ export function resolveSettledThreadTimestamp(s: Session): number {
     return s.settledAt;
   }
   return resolveThreadActivityTimestamp(s);
+}
+
+/** The triage change behind every explicit settle (sidebar button, drag, confirmed PR merge). */
+export function settledTriagePatch(nowMs: number): SessionTriagePatch {
+  return {
+    settledOverride: 'settled',
+    settledAt: nowMs,
+    pinnedAt: null,
+    pinOrderKey: null,
+    snoozedAt: null,
+    snoozedUntil: null,
+  };
 }
 
 export function isAutoSettlementCandidate(

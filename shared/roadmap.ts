@@ -78,6 +78,30 @@ export interface Report {
   quota?: number;
   reviews?: number;
 }
+export type RemainingIssueDispositionKind =
+  | "blocking"
+  | "non_blocking_preexisting"
+  | "non_blocking_out_of_scope";
+export interface RemainingIssueReviewDisposition {
+  /** Exact worker-reported remainingIssues entry text being adjudicated. */
+  issue: string;
+  /** Independent reviewer verdict: only verified non_blocking_* dispositions may pass approval. */
+  disposition: RemainingIssueDispositionKind;
+  /** Explicit rationale explaining what the independent reviewer verified. */
+  rationale: string;
+  /** Concrete target/diff/file/command evidence checked by the reviewer. */
+  verifiedAgainst?: string;
+}
+export interface RemainingIssuesReviewRecord {
+  /** Exact commit SHA these dispositions are bound to. */
+  commit: string;
+  /** Independent reviewer thread/session ID that produced these dispositions. */
+  reviewThreadId: string;
+  /** ISO timestamp when the host verified the dispositions. */
+  reviewedAt: string;
+  /** 1-to-1 verified dispositions covering every worker-reported remainingIssues entry. */
+  dispositions: RemainingIssueReviewDisposition[];
+}
 export interface DesignDecision {
   id: string;
   question: string;
@@ -145,6 +169,8 @@ export interface Workflow {
   category?: string;
   feedback?: string;
   report?: Report;
+  /** Commit-bound independent reviewer dispositions for worker-reported remainingIssues (preserves visibility). */
+  remainingIssuesReview?: RemainingIssuesReviewRecord;
   reviewedCommit?: string;
   approvedCommit?: string;
   integratedCommit?: string;
@@ -189,6 +215,7 @@ export function resetForNewChat(t: Job, note: string) {
   delete t.startApproval;
   delete t.pullRequest;
   delete t.report;
+  delete t.remainingIssuesReview;
   delete t.reviewedCommit;
   delete t.approvedCommit;
   delete t.integratedCommit;
@@ -265,15 +292,205 @@ export function openDecisions(t: Pick<Workflow, "decisions">): DesignDecision[] 
 export function resolvedDecisions(t: Pick<Workflow, "decisions">): DesignDecision[] {
   return (t.decisions ?? []).filter((d) => Boolean(d.answer?.trim()));
 }
-export function evidenceIssue(t: Job, head: string) {
+const COMMIT_SHA_RE = /^[a-f0-9]{40}([a-f0-9]{24})?$/;
+const VALID_REMAINING_ISSUE_DISPOSITIONS = new Set<RemainingIssueDispositionKind>([
+  "blocking",
+  "non_blocking_preexisting",
+  "non_blocking_out_of_scope",
+]);
+const MIN_DISPOSITION_RATIONALE_LENGTH = 10;
+const MIN_VERIFIED_AGAINST_LENGTH = 3;
+
+export type RemainingIssuesValidationResult =
+  | { ok: true; dispositions: RemainingIssueReviewDisposition[] }
+  | { ok: false; reason: string; hasBlocking: boolean; blockingFindings?: string[] };
+
+function formatOutstandingIssuesDetail(issues: readonly string[]): string {
+  const detail = issues.slice(0, 2).join("; ").slice(0, 180);
+  return detail ? "Outstanding issues: " + detail : "Outstanding issues";
+}
+
+/**
+ * Validates independent reviewer dispositions for every worker-reported `remainingIssues` entry.
+ * Fail-closed: never waives strings based on worker wording ("low", "pre-existing", etc.), requires
+ * exact commit binding, 1-to-1 coverage with no missing/duplicate/unknown issues, valid disposition
+ * enum values, substantive rationale, and concrete `verifiedAgainst` evidence for non-blocking verdicts.
+ */
+export function validateRemainingIssueDispositions(
+  remainingIssues: readonly string[],
+  review: unknown,
+  expectedCommit: string,
+  expectedReviewThreadId?: string,
+): RemainingIssuesValidationResult {
+  if (!Array.isArray(remainingIssues)) {
+    return { ok: false, reason: "Invalid remainingIssues list in implementation report", hasBlocking: false };
+  }
+  const expectedSet = new Set<string>();
+  for (const raw of remainingIssues) {
+    if (typeof raw !== "string" || !raw.trim()) {
+      return { ok: false, reason: "Implementation report contains an invalid remainingIssues entry", hasBlocking: false };
+    }
+    expectedSet.add(raw.trim());
+  }
+  if (expectedSet.size === 0) {
+    return { ok: true, dispositions: [] };
+  }
+  if (!COMMIT_SHA_RE.test(expectedCommit)) {
+    return { ok: false, reason: "Invalid expected commit for remaining-issue verification", hasBlocking: false };
+  }
+  if (!review || typeof review !== "object" || Array.isArray(review)) {
+    return {
+      ok: false,
+      reason: "Independent reviewer must explicitly verify and dispose of every reported remainingIssues note",
+      hasBlocking: false,
+    };
+  }
+  const rec = review as Record<string, unknown>;
+  if (typeof rec.commit !== "string" || rec.commit !== expectedCommit) {
+    return {
+      ok: false,
+      reason: "Remaining-issue review dispositions do not match the exact reviewed commit",
+      hasBlocking: false,
+    };
+  }
+  if (
+    expectedReviewThreadId &&
+    (typeof rec.reviewThreadId !== "string" || rec.reviewThreadId !== expectedReviewThreadId)
+  ) {
+    return {
+      ok: false,
+      reason: "Remaining-issue review dispositions do not match the active reviewer session",
+      hasBlocking: false,
+    };
+  }
+  if (!Array.isArray(rec.dispositions) || rec.dispositions.length === 0) {
+    return {
+      ok: false,
+      reason: "Independent review is missing structured remainingIssueDispositions for worker-reported notes",
+      hasBlocking: false,
+    };
+  }
+
+  const seen = new Set<string>();
+  const normalized: RemainingIssueReviewDisposition[] = [];
+  const blockingFindings: string[] = [];
+
+  for (const rawItem of rec.dispositions) {
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+      return { ok: false, reason: "Malformed remainingIssueDispositions entry in review report", hasBlocking: false };
+    }
+    const item = rawItem as Record<string, unknown>;
+    const issue = typeof item.issue === "string" ? item.issue.trim() : "";
+    if (!issue || !expectedSet.has(issue)) {
+      return {
+        ok: false,
+        reason: "Ambiguous remaining-issue disposition references an unknown issue not present in the worker report",
+        hasBlocking: false,
+      };
+    }
+    if (seen.has(issue)) {
+      return {
+        ok: false,
+        reason: `Duplicate remaining-issue disposition for "${issue.slice(0, 100)}"`,
+        hasBlocking: false,
+      };
+    }
+    seen.add(issue);
+
+    const disposition = item.disposition as RemainingIssueDispositionKind;
+    if (typeof item.disposition !== "string" || !VALID_REMAINING_ISSUE_DISPOSITIONS.has(disposition)) {
+      return {
+        ok: false,
+        reason: `Invalid disposition "${String(item.disposition ?? "")}" for outstanding issue; must be blocking, non_blocking_preexisting, or non_blocking_out_of_scope`,
+        hasBlocking: false,
+      };
+    }
+
+    const rationale = typeof item.rationale === "string" ? item.rationale.trim() : "";
+    const verifiedAgainst = typeof item.verifiedAgainst === "string" ? item.verifiedAgainst.trim() : "";
+
+    if (disposition === "blocking") {
+      blockingFindings.push(
+        rationale
+          ? `Blocking outstanding issue (${issue}): ${rationale}`
+          : `Blocking outstanding issue: ${issue}`,
+      );
+      normalized.push({
+        issue,
+        disposition,
+        rationale: rationale || "Marked as blocking by independent reviewer",
+        ...(verifiedAgainst ? { verifiedAgainst } : {}),
+      });
+      continue;
+    }
+
+    if (rationale.length < MIN_DISPOSITION_RATIONALE_LENGTH) {
+      return {
+        ok: false,
+        reason: `Non-blocking disposition for "${issue.slice(0, 100)}" requires an explicit verified rationale`,
+        hasBlocking: false,
+      };
+    }
+    if (verifiedAgainst.length < MIN_VERIFIED_AGAINST_LENGTH) {
+      return {
+        ok: false,
+        reason: `Non-blocking disposition for "${issue.slice(0, 100)}" requires concrete verifiedAgainst evidence`,
+        hasBlocking: false,
+      };
+    }
+
+    normalized.push({
+      issue,
+      disposition,
+      rationale,
+      verifiedAgainst,
+    });
+  }
+
+  const missing = [...expectedSet].filter((issue) => !seen.has(issue));
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      reason: `Unverified outstanding issue(s) missing independent reviewer disposition: ${missing.slice(0, 2).join("; ").slice(0, 180)}`,
+      hasBlocking: false,
+    };
+  }
+
+  if (blockingFindings.length > 0) {
+    return {
+      ok: false,
+      reason: `Independent reviewer marked outstanding issue(s) as blocking: ${blockingFindings.slice(0, 2).join("; ").slice(0, 180)}`,
+      hasBlocking: true,
+      blockingFindings,
+    };
+  }
+
+  return { ok: true, dispositions: normalized };
+}
+
+/**
+ * Pre-review admissibility check for a worker's `t3-report.json`:
+ * - Enforces exact commit SHA, valid `remainingIssues` array of non-empty strings, and all acceptance
+ *   criteria passed with non-empty evidence.
+ * - Keeps strict rejection of any `remainingIssues` when `t.verifier === NO_VERIFIER`.
+ * - When an independent verifier is configured (`t.verifier !== NO_VERIFIER`), allows worker-reported
+ *   `remainingIssues` notes to proceed to independent verification (final approval still fails closed
+ *   unless every note is verified non-blocking with commit-bound rationale).
+ */
+export function preReviewEvidenceIssue(t: Job, head: string): string | null {
   const r = t.report;
-  if (!r || !/^[a-f0-9]{40}([a-f0-9]{24})?$/.test(head) || r.commit !== head)
+  if (!r || !COMMIT_SHA_RE.test(head) || r.commit !== head)
     return "Missing or outdated implementation report";
-  if (!Array.isArray(r.remainingIssues) || r.remainingIssues.length) {
-    const detail = Array.isArray(r.remainingIssues)
-      ? r.remainingIssues.slice(0, 2).join("; ").slice(0, 180)
-      : "";
-    return detail ? "Outstanding issues: " + detail : "Outstanding issues";
+  if (!Array.isArray(r.remainingIssues)) {
+    return "Outstanding issues";
+  }
+  for (const item of r.remainingIssues) {
+    if (typeof item !== "string" || !item.trim()) {
+      return "Invalid remainingIssues entry in implementation report";
+    }
+  }
+  if (t.verifier === NO_VERIFIER && r.remainingIssues.length > 0) {
+    return formatOutstandingIssuesDetail(r.remainingIssues);
   }
   if (
     !t.acceptance.length ||
@@ -290,7 +507,32 @@ export function evidenceIssue(t: Job, head: string) {
     )
   )
     return "Missing acceptance evidence";
+  return null;
+}
+
+/**
+ * Final approval evidence gate:
+ * - Requires pre-review admissibility (`preReviewEvidenceIssue`), independent review of exact `head`
+ *   when `t.verifier !== NO_VERIFIER`, and—whenever `t.report.remainingIssues` is non-empty—exact
+ *   commit-bound verified non-blocking reviewer dispositions covering every reported note.
+ */
+export function evidenceIssue(t: Job, head: string): string | null {
+  const preIssue = preReviewEvidenceIssue(t, head);
+  if (preIssue) return preIssue;
   if (t.verifier !== NO_VERIFIER && t.reviewedCommit !== head) return "Independent review required";
+  const remaining = t.report!.remainingIssues;
+  if (remaining.length > 0) {
+    if (t.verifier === NO_VERIFIER) {
+      return formatOutstandingIssuesDetail(remaining);
+    }
+    const validation = validateRemainingIssueDispositions(
+      remaining,
+      t.remainingIssuesReview,
+      head,
+      t.reviewThreadId,
+    );
+    if (!validation.ok) return validation.reason;
+  }
   return null;
 }
 function clean(p: string) {

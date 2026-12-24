@@ -24,11 +24,14 @@ import {
   evaluatePrMergeEligibility,
   isPullRequestMergeMethod,
   parseGhListedPr,
+  parseGhPrMergeEvidence,
   parseGhPrMergeQueueStatus,
   parseGhRepoCapabilities,
   parseGhRestPrMergeResponse,
+  recommendPrMergeMethod,
   type MergePrRequest,
   type MergePrResult,
+  type MergedTaskChatOutcome,
   type ParsedGhListedPr,
   type ParsedGhRestMergeResponse,
   type PreviewMergePrRequest,
@@ -36,6 +39,7 @@ import {
   type ProjectPullRequestSourceStatus,
   type PullRequestItem,
   type PullRequestMergeBlockKind,
+  type PullRequestMergeEvidence,
   type PullRequestMergeQueueStatus,
   type PullRequestTaskLink,
   type PullRequestWorkerMatch,
@@ -46,8 +50,9 @@ import {
   type ResolvePrConflictsRequest,
   type ResolvePrConflictsResult,
 } from '../shared/pullRequests';
-import { phaseOf, type Job } from '../shared/roadmap';
+import { phaseOf, validateRemainingIssueDispositions, type Job } from '../shared/roadmap';
 import { sessionActivityWithDescendants } from '../shared/roadmapSession';
+import { computeDescendantRunSummary } from '../shared/threadList';
 import type { Project, Session } from '../shared/types';
 import { getProjectDisplayName } from '../shared/projectName';
 
@@ -70,6 +75,9 @@ export const REPO_CAPABILITIES_JSON_FIELDS =
 
 export const PR_MERGE_QUEUE_GRAPHQL_QUERY =
   'query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { isMergeQueueEnabled isInMergeQueue mergeQueue { id } } } }';
+
+export const PR_MERGE_EVIDENCE_GRAPHQL_QUERY =
+  'query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { headRefOid baseRefName additions deletions changedFiles commits(last: 50) { totalCount nodes { commit { oid messageHeadline messageBody additions deletions parents(first: 2) { totalCount } } } } files(first: 100) { nodes { path additions deletions } } } } }';
 
 const REPO_SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
 
@@ -123,6 +131,11 @@ export interface PullRequestsServiceDeps {
     internal?: { origin?: 'human' | 'peer' | 'side_event' | 'brief' | 'auto' }
   ) => Promise<{ ok: boolean; error?: string }>;
   roadmap?: RoadmapConflictCoordinator | null;
+  /**
+   * Settles one idle chat through the same path as the sidebar's Settle action. Returns false when the
+   * chat is busy after all. Only called after GitHub confirmed a merge the owner asked for.
+   */
+  settleSession?: (sessionId: string) => boolean;
   runGit?: (cwd: string, args: string[]) => Promise<CommandOutput>;
   runGh?: (cwd: string, args: string[]) => Promise<CommandOutput>;
   readFile?: (filePath: string) => Promise<string | null>;
@@ -1040,6 +1053,17 @@ export class PullRequestsService {
         if (matchedTask) {
           const t = matchedTask.task;
           const workerHead = workerMatch.workerHeadSha;
+          const remainingIssuesVerified =
+            !t.report?.remainingIssues?.length ||
+            Boolean(
+              t.reviewedCommit &&
+                validateRemainingIssueDispositions(
+                  t.report.remainingIssues,
+                  t.remainingIssuesReview,
+                  t.reviewedCommit,
+                  t.reviewThreadId
+                ).ok
+            );
           const hasFreshReviewedCommitForPr = Boolean(
             pr.state === 'open' &&
               t.reviewedCommit &&
@@ -1048,7 +1072,9 @@ export class PullRequestsService {
               (!workerHead || t.reviewedCommit.toLowerCase() === workerHead.toLowerCase()) &&
               t.localReviewFailedCommit?.toLowerCase() !== t.reviewedCommit.toLowerCase() &&
               t.pullRequest?.conflictRepair?.status !== 'in_progress' &&
-              t.pullRequest?.conflictRepair?.status !== 'reviewing'
+              t.pullRequest?.conflictRepair?.status !== 'reviewing' &&
+              t.pullRequest?.conflictRepair?.status !== 'blocked' &&
+              remainingIssuesVerified
           );
           taskLink = {
             projectId: matchedTask.project.id,
@@ -1063,6 +1089,8 @@ export class PullRequestsService {
             ...(t.localReviewFailedCommit ? { localReviewFailedCommit: t.localReviewFailedCommit } : {}),
             hasFreshReviewedCommitForPr,
             ...(t.pullRequest?.conflictRepair ? { conflictRepair: t.pullRequest.conflictRepair } : {}),
+            ...(t.report?.remainingIssues?.length ? { remainingIssues: [...t.report.remainingIssues] } : {}),
+            ...(t.remainingIssuesReview ? { remainingIssuesReview: t.remainingIssuesReview } : {}),
             reviewHistoryCount: (t.history ?? []).filter((h) => h.phase === 'verifying').length,
           };
         }
@@ -1530,6 +1558,7 @@ export class PullRequestsService {
         livePr: ParsedGhListedPr;
         repoCapabilities: RepoMergeCapabilities | null;
         mergeQueueStatus: PullRequestMergeQueueStatus | null;
+        matchedProjectIds: string[];
         matchedTask: { project: Project; task: Job } | null;
         taskLink?: PullRequestTaskLink;
         workerMatch: PullRequestWorkerMatch;
@@ -1637,6 +1666,17 @@ export class PullRequestsService {
     if (matchedTask) {
       const t = matchedTask.task;
       const workerHead = workerMatch.workerHeadSha;
+      const remainingIssuesVerified =
+        !t.report?.remainingIssues?.length ||
+        Boolean(
+          t.reviewedCommit &&
+            validateRemainingIssueDispositions(
+              t.report.remainingIssues,
+              t.remainingIssuesReview,
+              t.reviewedCommit,
+              t.reviewThreadId
+            ).ok
+        );
       const hasFreshReviewedCommitForPr = Boolean(
         livePr.state === 'open' &&
           t.reviewedCommit &&
@@ -1645,7 +1685,9 @@ export class PullRequestsService {
           (!workerHead || t.reviewedCommit.toLowerCase() === workerHead.toLowerCase()) &&
           t.localReviewFailedCommit?.toLowerCase() !== t.reviewedCommit.toLowerCase() &&
           t.pullRequest?.conflictRepair?.status !== 'in_progress' &&
-          t.pullRequest?.conflictRepair?.status !== 'reviewing'
+          t.pullRequest?.conflictRepair?.status !== 'reviewing' &&
+          t.pullRequest?.conflictRepair?.status !== 'blocked' &&
+          remainingIssuesVerified
       );
       taskLink = {
         projectId: matchedTask.project.id,
@@ -1660,6 +1702,8 @@ export class PullRequestsService {
         ...(t.localReviewFailedCommit ? { localReviewFailedCommit: t.localReviewFailedCommit } : {}),
         hasFreshReviewedCommitForPr,
         ...(t.pullRequest?.conflictRepair ? { conflictRepair: t.pullRequest.conflictRepair } : {}),
+        ...(t.report?.remainingIssues?.length ? { remainingIssues: [...t.report.remainingIssues] } : {}),
+        ...(t.remainingIssuesReview ? { remainingIssuesReview: t.remainingIssuesReview } : {}),
         reviewHistoryCount: (t.history ?? []).filter((h) => h.phase === 'verifying').length,
       };
     }
@@ -1682,6 +1726,7 @@ export class PullRequestsService {
       livePr,
       repoCapabilities,
       mergeQueueStatus,
+      matchedProjectIds,
       matchedTask,
       ...(taskLink ? { taskLink } : {}),
       workerMatch,
@@ -1689,9 +1734,38 @@ export class PullRequestsService {
     };
   }
 
+  private async fetchPrMergeEvidence(
+    repoSlug: string,
+    prNumber: number,
+    cwd: string
+  ): Promise<PullRequestMergeEvidence | null> {
+    if (!Number.isInteger(prNumber) || prNumber <= 0) return null;
+    const slugParts = splitGitHubRepoSlug(repoSlug);
+    if (!slugParts) return null;
+    try {
+      const out = await this.runGh(cwd, [
+        'api',
+        'graphql',
+        '-f',
+        `query=${PR_MERGE_EVIDENCE_GRAPHQL_QUERY}`,
+        '-f',
+        `owner=${slugParts.owner}`,
+        '-f',
+        `repo=${slugParts.repo}`,
+        '-F',
+        `number=${prNumber}`,
+      ]);
+      return parseGhPrMergeEvidence(JSON.parse(out.stdout || '{}'));
+    } catch {
+      // Never block merging or invent certainty when commit/file history cannot be read.
+      return null;
+    }
+  }
+
   /**
    * Read-only pre-flight merge preview shown in the explicit owner confirmation dialog.
-   * Re-fetches fresh GitHub PR status, repository merge settings/permissions, merge-queue policy, and local worker HEAD.
+   * Re-fetches fresh GitHub PR status, repository merge settings/permissions, merge-queue policy,
+   * exact-head commit/file evidence for deterministic merge-method recommendation, and local worker HEAD.
    */
   async previewMergePullRequest(req: PreviewMergePrRequest): Promise<PreviewMergePrResult> {
     const fetchedAt = new Date(this.now()).toISOString();
@@ -1724,7 +1798,7 @@ export class PullRequestsService {
       return failResult(ctx.errorKind, ctx.error);
     }
 
-    const { livePr, repoSlug, repoCapabilities, mergeQueueStatus, matchedTask, taskLink, workerMatch, canUpdatePr } = ctx;
+    const { project, livePr, repoSlug, repoCapabilities, mergeQueueStatus, matchedTask, taskLink, workerMatch, canUpdatePr } = ctx;
     let eligibility = evaluatePrMergeEligibility({
       pr: livePr,
       repoCapabilities,
@@ -1761,6 +1835,38 @@ export class PullRequestsService {
       };
     }
 
+    // Gather fresh read-only commit/file evidence bound to the exact live head SHA when multiple
+    // repository merge methods are allowed (single-method repos are decided directly by repo policy).
+    let mergeEvidence: PullRequestMergeEvidence | null = null;
+    if (livePr.state === 'open' && eligibility.allowedMergeMethods.length >= 2) {
+      const rawEvidence = await this.fetchPrMergeEvidence(repoSlug, livePr.number, project.path);
+      if (
+        rawEvidence &&
+        livePr.headRefOid &&
+        rawEvidence.headRefOid.toLowerCase() === livePr.headRefOid.toLowerCase()
+      ) {
+        const linkedTaskReviewedHead = Boolean(
+          taskLink?.reviewedCommit &&
+            taskLink.reviewedCommit.toLowerCase() === livePr.headRefOid.toLowerCase() &&
+            taskLink.localReviewFailedCommit?.toLowerCase() !== livePr.headRefOid.toLowerCase()
+        );
+        mergeEvidence = {
+          ...rawEvidence,
+          ...(linkedTaskReviewedHead ? { linkedTaskReviewedHead: true } : {}),
+          ...(linkedTaskReviewedHead && taskLink?.taskId ? { linkedTaskId: taskLink.taskId } : {}),
+          ...(linkedTaskReviewedHead && taskLink ? { reviewRoundCount: taskLink.reviewHistoryCount } : {}),
+        };
+      }
+    }
+
+    const mergeRecommendation = recommendPrMergeMethod({
+      allowedMergeMethods: eligibility.allowedMergeMethods,
+      viewerDefaultMergeMethod: repoCapabilities?.viewerDefaultMergeMethod,
+      headRefOid: livePr.headRefOid,
+      baseRefName: livePr.baseRefName,
+      evidence: mergeEvidence,
+    });
+
     return {
       ok: true,
       canMerge: eligibility.canMerge,
@@ -1780,11 +1886,76 @@ export class PullRequestsService {
       ...(livePr.reviewDecision !== undefined ? { reviewDecision: livePr.reviewDecision } : {}),
       checks: livePr.checks,
       allowedMergeMethods: eligibility.allowedMergeMethods,
+      ...(repoCapabilities?.viewerDefaultMergeMethod
+        ? { viewerDefaultMergeMethod: repoCapabilities.viewerDefaultMergeMethod }
+        : {}),
       ...(eligibility.defaultMergeMethod ? { defaultMergeMethod: eligibility.defaultMergeMethod } : {}),
+      ...(mergeRecommendation ? { mergeRecommendation } : {}),
+      ...(mergeEvidence ? { commitCount: mergeEvidence.commitCount } : {}),
       ...(repoCapabilities?.viewerPermission ? { viewerPermission: repoCapabilities.viewerPermission } : {}),
       ...(matchedTask ? { taskId: matchedTask.task.id } : {}),
       fetchedAt: new Date(this.now()).toISOString(),
     };
+  }
+
+  /**
+   * After a confirmed merge: settles the task's original worker chat, and nothing else.
+   * The chat must be the one linked on the task, in this repository, and checked out on the PR's branch
+   * at the exact merged head; titles are never compared. Its state is read again here, because the merge
+   * took a few seconds. Never throws: a merge that happened is reported as merged whatever comes of this.
+   */
+  private settleMergedTaskChat(input: {
+    livePr: ParsedGhListedPr;
+    mergedHeadSha: string;
+    matchedProjectIds: readonly string[];
+    matchedTask: { project: Project; task: Job } | null;
+    workerMatch: PullRequestWorkerMatch;
+  }): MergedTaskChatOutcome {
+    const { livePr, mergedHeadSha, matchedProjectIds, matchedTask, workerMatch } = input;
+    const workerId = matchedTask?.task.linkedThreadId;
+    if (!matchedTask || !workerId) return 'not_linked';
+    try {
+      const taskPrUrl = matchedTask.task.pullRequest?.url?.trim().toLowerCase();
+      if (
+        (taskPrUrl && taskPrUrl !== livePr.url.trim().toLowerCase()) ||
+        workerMatch.workerSessionId !== workerId ||
+        workerMatch.workerBranch !== livePr.headRefName ||
+        workerMatch.workerHeadSha?.toLowerCase() !== mergedHeadSha.toLowerCase()
+      ) {
+        return 'unverified';
+      }
+
+      const sessions = this.deps.getSessions();
+      const worker = sessions.find((s) => s.id === workerId);
+      if (
+        !worker ||
+        worker.archived ||
+        worker.originToolUseId ||
+        worker.parentId ||
+        !matchedProjectIds.includes(worker.projectId) ||
+        (worker.roadmapTask &&
+          (worker.roadmapTask.role === 'reviewer' || worker.roadmapTask.id !== matchedTask.task.id))
+      ) {
+        return 'unverified';
+      }
+      if (worker.settledOverride === 'settled') return 'already_settled';
+
+      const activity = sessionActivityWithDescendants(worker, sessions, (sid) =>
+        this.deps.hasPendingConfirmation(sid)
+      );
+      if (
+        activity === 'active' ||
+        this.deps.isSessionBusy(worker.id) ||
+        // Covers a running reviewer, which the activity above leaves out.
+        computeDescendantRunSummary(sessions).runningAncestors.has(worker.id)
+      ) {
+        return 'busy';
+      }
+      if (activity !== 'completed' && activity !== 'draft') return 'needs_attention';
+      return this.deps.settleSession?.(worker.id) ? 'settled' : 'busy';
+    } catch {
+      return 'unverified';
+    }
   }
 
   /**
@@ -1864,6 +2035,7 @@ export class PullRequestsService {
         livePr,
         repoCapabilities,
         mergeQueueStatus,
+        matchedProjectIds,
         matchedTask,
         taskLink,
         workerMatch,
@@ -2092,6 +2264,14 @@ export class PullRequestsService {
           .catch(() => {});
       }
 
+      const taskChat = this.settleMergedTaskChat({
+        livePr,
+        mergedHeadSha: expectedHeadSha,
+        matchedProjectIds,
+        matchedTask,
+        workerMatch,
+      });
+
       return {
         ok: true,
         merged: true,
@@ -2102,6 +2282,7 @@ export class PullRequestsService {
         mergeMethod: req.mergeMethod,
         ...(mergeCommitSha ? { mergeCommitSha } : {}),
         ...(matchedTask ? { taskId: matchedTask.task.id } : {}),
+        taskChat,
       };
     } finally {
       this.inFlightMerges.delete(prLockKey);

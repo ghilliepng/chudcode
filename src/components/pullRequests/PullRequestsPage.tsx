@@ -26,6 +26,7 @@ import { formatPrStateLabel, type PullRequestDisplayState } from '../../../share
 import {
   PULL_REQUESTS_ALL_PROJECTS,
   countPullRequestStates,
+  describeMergedTaskChat,
   filterPullRequests,
   formatMergeMethodLabel,
   readPullRequestsProjectFilter,
@@ -1034,10 +1035,11 @@ export const PullRequestsPage: React.FC<Props> = ({
           onClose={() => setMergeTarget(null)}
           onMerged={(res) => {
             const target = mergeTarget;
+            const chatNote = describeMergedTaskChat(res.taskChat);
             setMergeTarget(null);
             setDispatchNotice({
               kind: 'success',
-              text: `Merged PR #${target.number} into ${res.baseBranch || target.baseRefName}${res.mergeMethod ? ` (${formatMergeMethodLabel(res.mergeMethod)})` : ''}.`,
+              text: `Merged PR #${target.number} into ${res.baseBranch || target.baseRefName}${res.mergeMethod ? ` (${formatMergeMethodLabel(res.mergeMethod)})` : ''}.${chatNote ? ` ${chatNote}` : ''}`,
             });
             void loadPullRequests(true);
           }}
