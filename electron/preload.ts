@@ -184,6 +184,7 @@ const api: CommandDeckAPI = {
   dotsFocus: () => ipcRenderer.invoke('dots:focus'),
   dotsNavigateHome: () => ipcRenderer.invoke('dots:home'),
   dotsReload: () => ipcRenderer.invoke('dots:reload'),
+  dotsRecover: (confirmed) => ipcRenderer.invoke('dots:recover', confirmed),
   dotsGoBack: () => ipcRenderer.invoke('dots:back'),
   dotsGoForward: () => ipcRenderer.invoke('dots:forward'),
   dotsCallAction: (action) => ipcRenderer.invoke('dots:call-action', action),

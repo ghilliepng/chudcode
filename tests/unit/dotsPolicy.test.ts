@@ -427,7 +427,7 @@ describe('deriveDotsCompactPresentation', () => {
       ),
       {
         mode: 'open-official',
-        subtitle: 'Open view',
+        subtitle: 'No call controls',
         isConnecting: false,
         canStartCall: false,
       }

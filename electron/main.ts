@@ -2603,6 +2603,7 @@ function registerIpcHandlers(): void {
   handle('dots:focus', () => dotsService.focus());
   handle('dots:home', () => dotsService.navigateHome());
   handle('dots:reload', () => dotsService.reload());
+  handle('dots:recover', (_e, confirmed: unknown) => dotsService.recover(confirmed === true));
   handle('dots:back', () => dotsService.goBack());
   handle('dots:forward', () => dotsService.goForward());
   handle('dots:call-action', (_e, action: unknown) => dotsService.dispatchCallAction(action));

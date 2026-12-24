@@ -64,6 +64,10 @@ import {
   reconcileCallStartedAt,
   safeDotsUrlForLog,
   sanitizeDotsBounds,
+  settleWithin,
+  CLICK_EXPIRY_MS,
+  CONNECT_STALL_MS,
+  PAGE_READ_TIMEOUT_MS,
   type DotsBounds,
   type DotsCallRead,
   type DotsCallTrack,
@@ -72,6 +76,7 @@ import type {
   DotsBridgeActionResult,
   DotsCallAction,
   DotsFallbackResult,
+  DotsRecoverResult,
   DotsState,
 } from '../shared/types';
 import { DOTS_VIEW_TITLE } from '../shared/dotsUi';
@@ -90,6 +95,21 @@ const READINESS_WAIT_MS = 8000;
 
 /** Extra once-a-second reads after a background load, for a profile button that mounts after the call controls. */
 const NAME_READ_ATTEMPTS = 30;
+
+const NO_CALL_STATE = {
+  callStatus: 'unknown',
+  callControlsLost: false,
+  muted: false,
+  timerText: '',
+  callStartedAt: undefined,
+  controls: { canStart: false, canMute: false, canEnd: false },
+} satisfies Partial<DotsState>;
+
+/** Reads left unanswered by one page before no more are queued on it. */
+const MAX_UNANSWERED_READS = 3;
+
+/** Failed reads in a row, outside a call, before the last seen controls stop being shown as usable. */
+const MAX_FAILED_READS = 3;
 
 const ALLOWLISTED_SELECTORS: Record<DotsCallAction, string> = {
   start: 'button[aria-label="Start call"], button[aria-label="Call"], button[aria-label="Voice call"]',
@@ -331,6 +351,13 @@ export class DotsService {
   private call: DotsCallTrack = NO_CALL;
   /** Bumped when the page is replaced or a call action succeeds, so a read from before that is dropped. */
   private readGen = 0;
+  /** The loaded page; replaced with the page, so answers from an earlier one are recognised. */
+  private page = { unanswered: 0 };
+  private failedReads = 0;
+  private recovering = false;
+  private connectingSince: number | null = null;
+  /** Whether the last look found a call or a usable Start call; null until one was seen on this page. Diagnostics only. */
+  private hadControl: boolean | null = null;
   private readinessWatchGen = 0;
   private readinessWatchInFlight = false;
   private viewCreatedAt = 0;
@@ -513,8 +540,9 @@ export class DotsService {
       if (!isDotsSafeNavUrl(url)) event.preventDefault();
     });
 
+    // Recovery can replace the view: events of the old one must not touch the new one's state.
     const syncNav = () => {
-      if (!this.view || this.view.webContents.isDestroyed()) return;
+      if (this.view !== view || view.webContents.isDestroyed()) return;
       const curUrl = wc.getURL() || this.state.url;
       const curTitle = wc.getTitle() || DOTS_VIEW_TITLE;
       this.patchState({
@@ -526,7 +554,9 @@ export class DotsService {
       });
     };
 
-    wc.on('did-start-loading', () => this.patchState({ loading: true }));
+    wc.on('did-start-loading', () => {
+      if (this.view === view) this.patchState({ loading: true });
+    });
     wc.on('console-message', (event, _level, message) => {
       const msg =
         typeof message === 'string'
@@ -549,6 +579,7 @@ export class DotsService {
       void this.handleContextMenu(wc, params);
     });
     wc.on('dom-ready', () => {
+      if (this.view !== view) return;
       syncNav();
       const curUrl = wc.getURL();
       if (isDotsPageUrl(curUrl)) {
@@ -561,6 +592,7 @@ export class DotsService {
       }
     });
     wc.on('did-stop-loading', () => {
+      if (this.view !== view) return;
       if (!this.firstLoadStoppedAt) this.firstLoadStoppedAt = Date.now();
       const curUrl = wc.getURL();
       const onDots = isDotsPageUrl(curUrl);
@@ -598,18 +630,20 @@ export class DotsService {
       }
     });
     wc.on('did-navigate', (_e, url, httpResponseCode) => {
+      if (this.view !== view) return;
+      this.deps.log?.(`did-navigate url=${safeDotsUrlForLog(url)} status=${httpResponseCode}`);
+      // A watch on the old page never answers, and would block the one the new page needs.
+      this.cancelReadinessWatch();
       // A new page (unlike did-navigate-in-page) ends any call the old one was running.
       this.pageReplaced();
       if (httpResponseCode >= 200 && httpResponseCode < 400) {
         this.patchState({ embedFailed: false, errorMessage: undefined });
       }
-      if (!isDotsPageUrl(url)) {
-        this.cancelReadinessWatch();
-        this.patchState({ hydrating: false });
-      }
+      if (!isDotsPageUrl(url)) this.patchState({ hydrating: false });
       syncNav();
     });
     wc.on('did-navigate-in-page', (_e, url) => {
+      if (this.view !== view) return;
       this.deps.log?.(`did-navigate-in-page url=${safeDotsUrlForLog(url)}`);
       syncNav();
       if (isDotsPageUrl(wc.getURL())) {
@@ -623,12 +657,13 @@ export class DotsService {
     });
     wc.on('page-title-updated', () => syncNav());
     wc.on('audio-state-changed', (event) => {
+      if (this.view !== view) return;
       this.patchState({ audible: Boolean(event.audible) });
       void this.syncBridgeState();
     });
 
     wc.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL, isMainFrame) => {
-      if (!isMainFrame || errorCode === -3) return;
+      if (this.view !== view || !isMainFrame || errorCode === -3) return;
       this.cancelReadinessWatch();
       this.pageReplaced();
       this.deps.log?.(`main-frame load failed code=${errorCode} desc=${errorDescription} url=${safeDotsUrlForLog(validatedURL)}`);
@@ -641,7 +676,7 @@ export class DotsService {
     });
 
     wc.on('render-process-gone', (_e, details) => {
-      if (details.reason === 'clean-exit') return;
+      if (this.view !== view || details.reason === 'clean-exit') return;
       this.cancelReadinessWatch();
       this.deps.log?.(`render-process-gone reason=${details.reason} exitCode=${details.exitCode}`);
       this.pageReplaced();
@@ -1007,9 +1042,9 @@ export class DotsService {
     this.patchState({ hydrating: true });
 
     try {
-      const res = (await this.view.webContents.executeJavaScript(
-        buildWatchControlsReadyJs(!this.appliedVisible),
-        false
+      const res = (await settleWithin(
+        this.view.webContents.executeJavaScript(buildWatchControlsReadyJs(!this.appliedVisible), false),
+        READINESS_WAIT_MS + PAGE_READ_TIMEOUT_MS
       )) as {
         ready: boolean;
         waitedMs: number;
@@ -1038,6 +1073,7 @@ export class DotsService {
     if (!this.syncTimer) {
       this.syncTimer = setInterval(() => {
         if (!this.view || this.view.webContents.isDestroyed()) return;
+        this.trackStall(Date.now());
         if (this.actionInFlight) return;
         // The previous read never came back (busy page): that is a missed read, not proof the call is still on.
         if (this.syncPromise && isOnCall(this.call)) this.applyCall(null, 'read pending');
@@ -1050,19 +1086,29 @@ export class DotsService {
     }
   }
 
+  private trackStall(now: number): void {
+    const connecting = this.state.loading || Boolean(this.state.hydrating);
+    this.connectingSince = connecting ? (this.connectingSince ?? now) : null;
+    this.patchState({ connectStalled: this.connectingSince !== null && now - this.connectingSince >= CONNECT_STALL_MS });
+  }
+
   /** The page that could be running a call is gone. */
   private pageReplaced(): void {
+    this.forgetPage();
+    this.patchState(NO_CALL_STATE);
+  }
+
+  private forgetPage(): void {
+    this.dropPendingRead();
+    this.page = { unanswered: 0 };
+    this.failedReads = 0;
+    this.hadControl = null;
+    this.call = NO_CALL;
+  }
+
+  private dropPendingRead(): void {
     this.readGen += 1;
     this.syncPromise = null;
-    this.call = NO_CALL;
-    this.patchState({
-      callStatus: 'unknown',
-      callControlsLost: false,
-      muted: false,
-      timerText: '',
-      callStartedAt: undefined,
-      controls: { canStart: false, canMute: false, canEnd: false },
-    });
   }
 
   /**
@@ -1081,7 +1127,7 @@ export class DotsService {
     this.call = next;
 
     const describe = (kind: 'start' | 'mute' | 'end') =>
-      `${kind}=${snap?.[kind].count ?? '-'}${snap?.hidden?.[kind].length ? `[${snap.hidden[kind].join(',')}]` : ''}`;
+      `${kind}=${snap?.[kind].count ?? '-'}${snap?.[kind].disabled ? '(disabled)' : ''}${snap?.hidden?.[kind].length ? `[${snap.hidden[kind].join(',')}]` : ''}`;
     const detail = `${describe('end')} ${describe('mute')} ${describe('start')} viewVisible=${this.appliedVisible} audible=${this.state.audible}`;
     if (next.missingSince !== undefined && prev.missingSince === undefined) {
       this.deps.log?.(`call-controls missing (${why}) ${detail}`);
@@ -1092,6 +1138,13 @@ export class DotsService {
     }
 
     const onCall = isOnCall(next);
+    const canStart = next.status === 'idle' && Boolean(snap?.start.found && !snap.start.disabled);
+    if (isOnCall(prev) && !onCall) this.deps.log?.(`call ended (official Start call visible) ${detail}`);
+    // Outside a call too: a card left with nothing to press must leave a trace of why.
+    const hasControl = onCall || canStart;
+    if (!hasControl && this.hadControl) this.deps.log?.(`start-control missing (${why}) status=${next.status} ${detail}`);
+    if (hasControl && this.hadControl === false) this.deps.log?.(`start-control back status=${next.status}`);
+    if (hasControl || this.hadControl) this.hadControl = hasControl;
     const officialTimer = snap && isCallTimerText(snap.timerText) ? snap.timerText.trim() : '';
     const callStartedAt =
       next.status === 'active'
@@ -1108,7 +1161,7 @@ export class DotsService {
         next.status === 'active' ? officialTimer || formatCallTimer(Math.floor((now - (callStartedAt ?? now)) / 1000)) : '',
       callStartedAt,
       controls: {
-        canStart: next.status === 'idle' && Boolean(snap?.start.found && !snap.start.disabled),
+        canStart,
         canMute: next.status === 'active' && Boolean(snap?.mute.found && !snap.mute.disabled),
         canEnd: next.status === 'active' && Boolean(snap?.end.found && !snap.end.disabled),
       },
@@ -1150,19 +1203,27 @@ export class DotsService {
       return this.getState();
     }
 
+    const page = this.page;
+    if (page.unanswered >= MAX_UNANSWERED_READS) {
+      this.applyCall(null, 'page not responding');
+      return this.getState();
+    }
+
     const gen = this.readGen;
     const run = (async (): Promise<DotsState> => {
       try {
         const tExec0 = Date.now();
-        const snap = (await wc.executeJavaScript(
-          buildReadScopedStateJs(!this.appliedVisible),
-          false
-        )) as ScopedUiRead;
+        page.unanswered += 1;
+        const answer = wc.executeJavaScript(buildReadScopedStateJs(!this.appliedVisible), false).finally(() => {
+          page.unanswered -= 1;
+        });
+        const snap = (await settleWithin(answer, PAGE_READ_TIMEOUT_MS)) as ScopedUiRead;
         const execMs = Date.now() - tExec0;
         if (execMs >= 60) {
           this.deps.log?.(`sync-bridge-slow execMs=${execMs}`);
         }
         if (gen !== this.readGen) return this.getState();
+        this.failedReads = 0;
         const now = Date.now();
         const callState = this.callPatch(snap, 'on /dots', now);
         const callStatus = callState.callStatus;
@@ -1186,8 +1247,13 @@ export class DotsService {
           ...callState,
         });
       } catch {
-        // A failed read (e.g. mid-reload) says nothing about the call
-        if (gen === this.readGen && isOnCall(this.call)) this.applyCall(null, 'read failed');
+        // A failed read (e.g. mid-reload) says nothing about the call. Outside one, a few in a row (or a page that
+        // stopped answering) mean the last seen Start call can no longer be offered.
+        if (gen === this.readGen) {
+          this.failedReads += 1;
+          const why = page.unanswered > 0 ? 'read timed out' : 'read failed';
+          if (isOnCall(this.call) || page.unanswered > 0 || this.failedReads >= MAX_FAILED_READS) this.applyCall(null, why);
+        }
       } finally {
         if (gen === this.readGen) this.syncPromise = null;
       }
@@ -1215,12 +1281,12 @@ export class DotsService {
     }
     const action: DotsCallAction = rawAction;
 
-    if (this.actionInFlight) {
+    if (this.actionInFlight || this.recovering) {
       return {
         ok: false,
         action,
         reason: 'busy',
-        message: 'Another call control action is already pending.',
+        message: this.recovering ? 'Reconnecting to your Dot…' : 'Another call control action is already pending.',
         fallbackToOfficial: false,
         state: this.getState(),
       };
@@ -1242,9 +1308,12 @@ export class DotsService {
     const verifyTimeoutMs = action === 'start' ? 10000 : 4000;
     this.actionInFlight = true;
     const tStart = Date.now();
+    const page = this.page;
     try {
-      const res = (await view.webContents.executeJavaScript(
+      const click = view.webContents.executeJavaScript(
         `new Promise((resolve) => {
+          // A page that was busy runs this late, after the user was told it failed: then it must not click.
+          if (Date.now() > ${tStart + CLICK_EXPIRY_MS}) return resolve({ ok: false, reason: 'expired' });
           ${buildIsVisibleFnJs(!this.appliedVisible)}
           const findVisible = (selector) =>
             Array.from(document.querySelectorAll(selector)).find(isVisible) || null;
@@ -1332,7 +1401,8 @@ export class DotsService {
           }, ${verifyTimeoutMs});
         })`,
         true
-      )) as {
+      );
+      const res = (await settleWithin(click, CLICK_EXPIRY_MS + verifyTimeoutMs + 500)) as {
         ok: boolean;
         reason?: string;
         count?: number;
@@ -1344,9 +1414,8 @@ export class DotsService {
 
       const bridgeTotalMs = Date.now() - tStart;
       // Commit verified state atomically with matching controls (timer starts ONLY after active call is verified!)
-      if (res?.ok) {
-        this.readGen += 1;
-        this.syncPromise = null;
+      if (res?.ok && page === this.page) {
+        this.dropPendingRead();
         const now = Date.now();
         if (action === 'toggle-mute' && typeof res.muted === 'boolean') {
           this.call = { status: 'active', controlsLost: false };
@@ -1399,7 +1468,9 @@ export class DotsService {
               ? 'Could not uniquely verify that control in the official Dots UI. Click Expand to inspect.'
               : res?.reason === 'disabled'
                 ? 'That control is currently disabled in the official Dots UI.'
-                : 'Did not observe the expected state change in the official Dots UI. Click Expand to inspect.',
+                : res?.reason === 'expired'
+                  ? 'The official Dots page was busy, so nothing was pressed. Try again.'
+                  : 'Did not observe the expected state change in the official Dots UI. Click Expand to inspect.',
           fallbackToOfficial: false,
           clickToDomMs: res?.clickToDomMs,
           bridgeTotalMs,
@@ -1418,6 +1489,7 @@ export class DotsService {
       };
     } catch {
       const freshState = await this.syncBridgeState();
+      this.deps.log?.(`call-action ${action} ok=false reason=bridge-error totalMs=${Date.now() - tStart}`);
       return {
         ok: false,
         action,
@@ -1522,6 +1594,10 @@ export class DotsService {
   }
 
   navigateHome(): DotsState {
+    if (this.pageHung()) {
+      this.rebuildView();
+      return this.getState();
+    }
     const view = this.ensureView();
     if (!view) return this.getState();
     this.cancelReadinessWatch();
@@ -1534,6 +1610,10 @@ export class DotsService {
     if (!this.view || this.view.webContents.isDestroyed()) {
       return this.navigateHome();
     }
+    if (this.pageHung()) {
+      this.rebuildView();
+      return this.getState();
+    }
     this.cancelReadinessWatch();
     this.patchState({ embedFailed: false, errorMessage: undefined, loading: true, hydrating: true });
     if (!this.view.webContents.getURL() || this.view.webContents.getURL() === 'about:blank') {
@@ -1542,6 +1622,58 @@ export class DotsService {
       this.view.webContents.reload();
     }
     return this.getState();
+  }
+
+  /**
+   * User-pressed Reconnect. Looks at the page again first and touches nothing if usable controls are there. Otherwise
+   * only the isolated Dot view is rebuilt (a reload does nothing on a hung page), in the same signed-in partition.
+   * Never starts, ends or unmutes a call, but rebuilding ends one that is still running: unless the page itself shows
+   * Start call and is silent, that needs `confirmed`.
+   */
+  async recover(confirmed: boolean): Promise<DotsRecoverResult> {
+    if (this.recovering || this.actionInFlight) return { outcome: 'busy', state: this.getState() };
+    this.recovering = true;
+    try {
+      this.dropPendingRead();
+      const { controls } = await this.syncBridgeState();
+      if (controls.canStart || controls.canMute || controls.canEnd) {
+        this.deps.log?.('recover: controls found, nothing reloaded');
+        return { outcome: 'controls-back', state: this.getState() };
+      }
+      const callEnded = this.call.status === 'idle' && !this.state.audible;
+      if (!confirmed && !callEnded && !this.state.embedFailed && this.view) {
+        this.deps.log?.('recover: asking first, a call may still be on');
+        return { outcome: 'confirm', state: this.getState() };
+      }
+      this.deps.log?.(`recover: rebuilding the Dot view confirmed=${confirmed} status=${this.call.status}`);
+      return { outcome: this.rebuildView() ? 'reset' : 'failed', state: this.getState() };
+    } finally {
+      this.recovering = false;
+    }
+  }
+
+  /** Reads of this page went unanswered: loading a URL in it would do nothing either. */
+  private pageHung(): boolean {
+    return this.page.unanswered > (this.syncPromise ? 1 : 0);
+  }
+
+  private rebuildView(): boolean {
+    const visible = this.appliedVisible;
+    const bounds = this.appliedBounds;
+    this.closeView();
+    this.patchState({ embedFailed: false, errorMessage: undefined, connectStalled: false });
+    const view = this.ensureView();
+    if (!view) return false;
+    if (bounds) {
+      view.setBounds(bounds);
+      this.appliedBounds = bounds;
+    }
+    if (visible) {
+      view.setVisible(true);
+      this.appliedVisible = true;
+    }
+    this.deps.onStateChange(this.getState());
+    return true;
   }
 
   goBack(): void {
@@ -1579,49 +1711,40 @@ export class DotsService {
 
   /** Tears down the embedded view cleanly when mainWindow closes or app quits. */
   dispose(): void {
-    this.cancelReadinessWatch();
     this.stopSyncTimer();
     this.imageCache.clear();
     this.copyInFlight = false;
     this.widgetActive = false;
-    this.appliedVisible = false;
-    this.appliedBounds = null;
-    if (this.view) {
+    this.closeView();
+    this.state = { ...this.state, mounted: false, visible: false, loading: false, hydrating: false, audible: false, onDotsPage: false };
+  }
+
+  /** Closes the view and with it any call in it. The partition, and so the sign-in, stays. */
+  private closeView(): void {
+    const view = this.view;
+    this.view = null;
+    if (view) {
       try {
         if (this.attachedWindow && !this.attachedWindow.isDestroyed()) {
-          this.attachedWindow.contentView.removeChildView(this.view);
+          this.attachedWindow.contentView.removeChildView(view);
         }
       } catch {
         // ignore
       }
       try {
-        if (!this.view.webContents.isDestroyed()) {
-          this.view.webContents.close();
-        }
+        if (!view.webContents.isDestroyed()) view.webContents.close();
       } catch {
         // ignore
       }
     }
-    this.view = null;
     this.attachedWindow = null;
-    this.readGen += 1;
-    this.syncPromise = null;
-    this.call = NO_CALL;
-    this.state = {
-      ...this.state,
-      mounted: false,
-      visible: false,
-      loading: false,
-      hydrating: false,
-      audible: false,
-      onDotsPage: false,
-      callStatus: 'unknown',
-      callControlsLost: false,
-      muted: false,
-      timerText: '',
-      callStartedAt: undefined,
-      controls: { canStart: false, canMute: false, canEnd: false },
-    };
+    this.appliedVisible = false;
+    this.appliedBounds = null;
+    this.connectingSince = null;
+    this.cancelReadinessWatch();
+    this.forgetPage();
+    // Not announced: this also runs while the app window is going away.
+    this.state = { ...this.state, ...NO_CALL_STATE };
   }
 
   private patchState(patch: Partial<DotsState>): void {
@@ -1648,6 +1771,7 @@ export class DotsService {
       next.canGoBack !== this.state.canGoBack ||
       next.canGoForward !== this.state.canGoForward ||
       next.embedFailed !== this.state.embedFailed ||
+      Boolean(next.connectStalled) !== Boolean(this.state.connectStalled) ||
       next.errorMessage !== this.state.errorMessage;
     this.state = next;
     if (changed) {

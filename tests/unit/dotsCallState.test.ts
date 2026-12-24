@@ -7,7 +7,10 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import {
   CALL_CONTROLS_GRACE_MS,
   CALL_IDLE_CONFIRM_MS,
+  CLICK_EXPIRY_MS,
+  CONNECT_STALL_MS,
   NO_CALL,
+  PAGE_READ_TIMEOUT_MS,
   nextCallTrack,
   type DotsCallRead,
   type DotsCallTrack,
@@ -108,30 +111,48 @@ function harness(t: { mock: { method: typeof import('node:test').mock.method } }
   t.mock.method(Date, 'now', () => now);
   const logs: string[] = [];
   const service = new DotsService({ getMainWindow: () => null, onStateChange: () => {}, log: (m) => logs.push(m) });
-  const page = { url: 'https://chatgpt.com/dots/abc', buttons: OFF_CALL, reads: 0, clicks: 0, action: null as unknown, fail: false };
-  const webContents = {
-    isDestroyed: () => false,
-    getURL: () => page.url,
-    isCurrentlyAudible: () => false,
-    executeJavaScript: async (js: string) => {
-      if (js.includes('btn.click()')) {
-        page.clicks++;
-        return page.action;
-      }
-      page.reads++;
-      if (page.fail) throw new Error('gone');
-      return readFakePage(js, page.buttons);
-    },
+  const page = {
+    url: 'https://chatgpt.com/dots/abc', buttons: OFF_CALL, reads: 0, clicks: 0, action: null as unknown, fail: false,
+    hang: false, audible: false, closed: 0, built: 0, reloads: 0, answerLate: [] as (() => void)[], clickJs: '',
   };
+  const newView = () => ({
+    webContents: {
+      isDestroyed: () => false,
+      getURL: () => page.url,
+      isCurrentlyAudible: () => page.audible,
+      close: () => void page.closed++,
+      reload: () => void page.reloads++,
+      executeJavaScript: async (js: string) => {
+        if (js.includes('btn.click()')) {
+          page.clicks++;
+          page.clickJs = js;
+          return page.hang ? new Promise(() => {}) : page.action;
+        }
+        page.reads++;
+        if (page.fail) throw new Error('gone');
+        const answer = readFakePage(js, page.buttons);
+        return page.hang ? new Promise((r) => page.answerLate.push(() => r(answer))) : answer;
+      },
+    },
+  });
   const inner = service as unknown as {
     view: unknown;
     attachedWindow: unknown;
     ensureView: () => unknown;
     pageReplaced: () => void;
+    trackStall: (now: number) => void;
     state: DotsState;
   };
-  inner.view = { webContents };
-  inner.ensureView = () => inner.view;
+  inner.view = newView();
+  inner.ensureView = () => {
+    if (!inner.view) {
+      page.built++;
+      page.hang = false;
+      page.url = 'https://chatgpt.com/dots';
+      inner.view = newView();
+    }
+    return inner.view;
+  };
   inner.state = { ...service.getState(), mounted: true };
   const tick = async (seconds = 1) => {
     let s = service.getState();
@@ -142,7 +163,8 @@ function harness(t: { mock: { method: typeof import('node:test').mock.method } }
     return s;
   };
   const card = (s: DotsState) => deriveDotsCompactPresentation(s, null, s.timerText).mode;
-  return { service, page, tick, card, logs, replacePage: () => inner.pageReplaced() };
+  const wait = (ms: number) => void (now += ms);
+  return { service, page, tick, card, logs, inner, wait, replacePage: () => inner.pageReplaced() };
 }
 
 describe('DotsService during a call', () => {
@@ -281,12 +303,201 @@ describe('DotsService during a call', () => {
     assert.match(lines[0], /^call-controls missing \(on \/dots\) end=0\[aria-hidden\] mute=0\[aria-hidden\] start=0 /);
     assert.match(lines[1], /^call-controls lost .*status=unknown/);
     assert.match(lines[2], /^call-controls back status=active/);
-    assert.doesNotMatch(logs.join('\n'), /Private|abc/);
+    // The call ending, and a page left with nothing to press, are logged too
+    page.buttons = [...OFF_CALL, ...OFF_CALL];
+    await tick(3);
+    const text = logs.join('\n');
+    assert.match(text, /call ended \(official Start call visible\) end=0 mute=0 start=2/);
+    assert.equal(logs.filter((l) => /^start-control missing .*status=idle .*start=2/.test(l)).length, 1);
+    assert.doesNotMatch(text, /Private|abc/);
   });
 
   test('the page script stays limited to the allowlisted labels', () => {
     const js = buildReadScopedStateJs(true);
     assert.doesNotMatch(js, /cookie|localStorage|sessionStorage|innerHTML|\.click\(|fetch\(/);
+  });
+});
+
+/** Lets every already settled promise run its follow-ups. */
+const flush = () => new Promise((r) => setImmediate(r));
+
+describe('getting out of a stranded card', () => {
+  const READY = { canStart: true, canMute: false, canEnd: false };
+
+  test('muted and silent for an hour is still a call with working controls', async (t) => {
+    const { service, page, tick, card } = harness(t);
+    page.buttons = [{ label: 'Unmute microphone' }, { label: 'Hang up' }];
+    const startedAt = (await tick()).callStartedAt;
+    const s = await tick(3600);
+    assert.equal(card(s), 'active-call');
+    assert.equal(s.muted, true);
+    assert.equal(s.callStartedAt, startedAt);
+    assert.deepEqual(s.controls, { canStart: false, canMute: true, canEnd: true });
+    const res = await service.recover(true);
+    assert.equal(res.outcome, 'controls-back', 'a working call is never reloaded, even with a yes');
+    assert.equal(page.closed + page.clicks, 0);
+  });
+
+  test('the reported case: call ends after a long mute and no single Start call is left', async (t) => {
+    for (const left of [[...OFF_CALL, { label: 'Call' }], [{ label: 'Start call', disabled: true }]]) {
+      const { service, page, tick, card } = harness(t);
+      page.buttons = [{ label: 'Unmute microphone' }, { label: 'Hang up' }];
+      await tick(13 * 60);
+      page.buttons = left;
+      const s = await tick(3);
+      assert.equal(card(s), 'open-official');
+      assert.deepEqual(s.controls, { canStart: false, canMute: false, canEnd: false });
+      // The page itself shows the call is over: no question needed
+      const res = await service.recover(false);
+      assert.equal(res.outcome, 'reset');
+      assert.deepEqual([page.closed, page.built, page.clicks], [1, 1, 0]);
+      page.buttons = OFF_CALL;
+      assert.equal(card(await tick()), 'ready');
+      assert.equal(page.clicks, 0, 'no call is started for the user');
+      t.mock.restoreAll();
+    }
+  });
+
+  test('controls gone mid-call: asks before anything that could end it, then rebuilds only on a yes', async (t) => {
+    const { service, page, tick, card } = harness(t);
+    page.buttons = IN_CALL;
+    const startedAt = (await tick()).callStartedAt;
+    page.buttons = [];
+    assert.equal(card(await tick(10)), 'call-controls-lost');
+    const ask = await service.recover(false);
+    assert.equal(ask.outcome, 'confirm');
+    assert.equal(page.closed, 0);
+    assert.equal(ask.state.callControlsLost, true);
+    assert.equal(ask.state.callStartedAt, startedAt);
+
+    // Controls that return while the question is open win over the yes
+    page.buttons = IN_CALL;
+    const back = await service.recover(true);
+    assert.equal(back.outcome, 'controls-back');
+    assert.equal(back.state.callStartedAt, startedAt);
+    assert.equal(page.closed, 0);
+
+    page.buttons = [];
+    await tick(10);
+    assert.equal((await service.recover(true)).outcome, 'reset');
+    assert.equal(page.closed, 1);
+    assert.equal(service.getState().callStatus, 'unknown');
+    assert.equal(service.getState().callStartedAt, undefined);
+    assert.equal(page.clicks, 0);
+  });
+
+  test('an unconfirmed page asks too: nothing found, off /dots, or Start call shown while sound plays', async (t) => {
+    const { service, page, tick } = harness(t);
+    page.buttons = [];
+    await tick();
+    assert.equal((await service.recover(false)).outcome, 'confirm');
+    const reads = page.reads;
+    page.url = 'https://chatgpt.com/';
+    assert.equal((await service.recover(false)).outcome, 'confirm');
+    assert.equal(page.reads, reads, 'pages outside /dots are never read');
+    page.url = 'https://chatgpt.com/dots';
+    page.buttons = [...OFF_CALL, ...OFF_CALL];
+    page.audible = true;
+    assert.equal((await service.recover(false)).outcome, 'confirm');
+    assert.equal(page.closed, 0);
+  });
+
+  test('a read that never answers is given up on, and its late answer is ignored', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { service, page, tick, card } = harness(t);
+    await tick();
+    page.hang = true;
+    page.buttons = IN_CALL;
+    for (let i = 0; i < 5; i++) {
+      const pending = service.syncBridgeState();
+      await flush();
+      t.mock.timers.tick(PAGE_READ_TIMEOUT_MS);
+      const s = await pending;
+      assert.equal(card(s), 'open-official', 'the last seen Start call is no longer offered');
+    }
+    assert.equal(page.reads, 1 + 3, 'a hung page is not flooded with reads');
+    for (const answer of page.answerLate) answer();
+    await flush();
+    assert.equal(service.getState().callStatus, 'unknown', 'a stale answer never makes a call look active');
+    page.hang = false;
+    assert.equal(card(await service.syncBridgeState()), 'active-call', 'checks resume once the page answers');
+  });
+
+  test('a hung page mid-call keeps the call flagged, and Reconnect rebuilds instead of reloading', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { service, page, tick, wait } = harness(t);
+    page.buttons = IN_CALL;
+    await tick();
+    page.hang = true;
+    const drive = async <T,>(p: Promise<T>) => {
+      await flush();
+      wait(PAGE_READ_TIMEOUT_MS);
+      t.mock.timers.tick(PAGE_READ_TIMEOUT_MS);
+      return p;
+    };
+    assert.equal((await drive(service.syncBridgeState())).callStatus, 'active');
+    const lost = await drive(drive(service.syncBridgeState()).then(() => service.syncBridgeState()));
+    assert.equal(lost.callControlsLost, true);
+    assert.equal((await drive(service.recover(false))).outcome, 'confirm');
+    assert.equal((await drive(service.recover(true))).outcome, 'reset');
+    assert.deepEqual([page.closed, page.reloads], [1, 0]);
+  });
+
+  test('failed reads: one keeps Ready, several in a row stop offering it, and it comes back', async (t) => {
+    const { page, tick, card } = harness(t);
+    await tick();
+    page.fail = true;
+    assert.equal(card(await tick()), 'ready');
+    assert.equal(card(await tick(2)), 'open-official');
+    page.fail = false;
+    assert.equal(card(await tick()), 'ready');
+  });
+
+  test('a click the page never answers fails, frees the controls, and can not press anything later', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { service, page, tick } = harness(t);
+    await tick();
+    page.hang = true;
+    const click = service.dispatchCallAction('start');
+    await flush();
+    assert.equal((await service.dispatchCallAction('start')).reason, 'busy', 'no second click meanwhile');
+    assert.equal((await service.recover(true)).outcome, 'busy');
+    // The page is reloaded underneath it: Electron never settles the click
+    page.hang = false;
+    page.buttons = OFF_CALL;
+    t.mock.timers.tick(60_000);
+    const res = await click;
+    assert.equal(res.ok, false);
+    assert.equal(res.state.callStatus, 'idle');
+    assert.equal(page.clicks, 1);
+
+    // The abandoned script, run late: it must decide before looking for a button
+    const deadline = Number(/Date\.now\(\) > (\d+)/.exec(page.clickJs)?.[1]);
+    const runAt = (at: number) => {
+      let looked = false;
+      const doc = { querySelectorAll: () => ((looked = true), []) };
+      const result = new Function('document', 'Date', `return ${page.clickJs}`)(doc, { now: () => at });
+      return (result as Promise<{ reason: string }>).then((r) => ({ looked, reason: r.reason }));
+    };
+    assert.deepEqual(await runAt(deadline + 1), { looked: false, reason: 'expired' });
+    assert.deepEqual(await runAt(deadline), { looked: true, reason: 'not-found' });
+    assert.equal(deadline, Date.now() + CLICK_EXPIRY_MS);
+
+    page.action = { ok: true };
+    page.buttons = IN_CALL;
+    assert.equal((await service.dispatchCallAction('start')).ok, true, 'controls work again without a restart');
+  });
+
+  test('endless connecting turns into a way out', (t) => {
+    const { service, card, inner } = harness(t);
+    inner.state = { ...service.getState(), loading: true, callStatus: 'unknown' };
+    inner.trackStall(0);
+    assert.equal(card(service.getState()), 'connecting');
+    inner.trackStall(CONNECT_STALL_MS);
+    assert.equal(card(service.getState()), 'stalled');
+    inner.state = { ...service.getState(), loading: false, callStatus: 'idle', controls: READY };
+    inner.trackStall(CONNECT_STALL_MS + 1000);
+    assert.equal(service.getState().connectStalled, false);
   });
 });
 
@@ -314,9 +525,19 @@ describe('call card', () => {
     for (const over of [{}, { onDotsPage: false }, { hydrating: true }, { loading: true }]) {
       const out = html({ callStatus: 'unknown', callControlsLost: true, timerText: '', ...over });
       assert.match(out, /Call may be on/);
-      assert.match(out, /Open Call Controls/);
-      assert.doesNotMatch(out, /Sign in|Open Official View|Connecting|Hang up|title="Call Nova"/);
+      assert.match(out, /Open Controls/);
+      assert.match(out, /aria-label="Reconnect"/);
+      assert.doesNotMatch(out, /Sign in|Open View|Connecting|Hang up|title="Call Nova"/);
     }
-    assert.match(html({ callControlsLost: true }), /01:03[\s\S]*Open Call Controls/);
+    assert.match(html({ callControlsLost: true }), /01:03[\s\S]*Open Controls/);
+  });
+
+  test('every state without a working control offers Reconnect, the others do not', () => {
+    const settled = { callStatus: 'unknown' as const, timerText: '' };
+    for (const over of [settled, { ...settled, onDotsPage: false }, { ...settled, loading: true, connectStalled: true }, { callStatus: 'idle' as const }]) {
+      assert.match(html(over), /aria-label="Reconnect"/, JSON.stringify(over));
+    }
+    const ready = { callStatus: 'idle' as const, controls: { canStart: true, canMute: false, canEnd: false } };
+    for (const over of [{}, ready, { ...settled, loading: true }]) assert.doesNotMatch(html(over), /Reconnect"/);
   });
 });

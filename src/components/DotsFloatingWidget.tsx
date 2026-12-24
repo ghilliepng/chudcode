@@ -15,7 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type { DotsCallAction, DotsState } from '../../shared/types';
-import { deriveDotsCompactPresentation, dotDisplayName } from '../../shared/dotsUi';
+import { deriveDotsCompactPresentation, dotDisplayName, reloadMayEndCall, RECONNECT_MODES } from '../../shared/dotsUi';
 import { DotAvatar } from './DotIcon';
 
 interface Props {
@@ -33,6 +33,8 @@ const SIZE_STORAGE_KEY = 'chudcode.dotsFloatingExpandedSize';
 
 const COMPACT_WIDTH = 258;
 const COMPACT_APPROX_HEIGHT = 136;
+/** Extra height of the compact card while it asks before reloading. */
+const CONFIRM_EXTRA_HEIGHT = 48;
 const DEFAULT_EXPANDED_SIZE = { width: 460, height: 640 };
 const MIN_EXPANDED_W = 360;
 const MAX_EXPANDED_W = 760;
@@ -144,6 +146,9 @@ export const DotsFloatingWidget: React.FC<Props> = ({
   const [resizing, setResizing] = useState(false);
   const [pendingAction, setPendingAction] = useState<DotsCallAction | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
+  /** The reload waiting for the user's yes because it could end a call. */
+  const [confirmReload, setConfirmReload] = useState<'reconnect' | 'reload' | 'home' | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Reset temporary maximize when collapsing back to the compact call card
@@ -331,6 +336,36 @@ export const DotsFloatingWidget: React.FC<Props> = ({
       .catch(() => {});
   }, [onStateChange]);
 
+  const reconnect = useCallback(
+    async (confirmed: boolean) => {
+      if (reconnecting) return;
+      setReconnecting(true);
+      setConfirmReload(null);
+      try {
+        const res = await window.commandDeck.dotsRecover(confirmed);
+        onStateChange(res.state);
+        if (res.outcome === 'confirm') setConfirmReload('reconnect');
+        else if (res.outcome === 'controls-back') flashNotice('Call controls are back.');
+        else if (res.outcome === 'busy') flashNotice('Still waiting for the last action. Try again in a few seconds.');
+        else if (res.outcome === 'failed') flashNotice('Could not reopen your Dot. Try again.');
+      } catch {
+        flashNotice('Could not reopen your Dot. Try again.');
+      } finally {
+        setReconnecting(false);
+      }
+    },
+    [reconnecting, onStateChange, flashNotice]
+  );
+
+  const reloadPage = useCallback(
+    (kind: 'reload' | 'home') => {
+      setConfirmReload(null);
+      const api = window.commandDeck;
+      void (kind === 'home' ? api.dotsNavigateHome() : api.dotsReload()).then(onStateChange).catch(() => {});
+    },
+    [onStateChange]
+  );
+
   const onDragPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button')) return;
     if (expanded && maximized) return;
@@ -403,13 +438,35 @@ export const DotsFloatingWidget: React.FC<Props> = ({
   const compact = deriveDotsCompactPresentation(dotsState, pendingAction, verifiedTimerDisplay);
   const subtitleText = compact.subtitle;
 
+  // An open question goes away with its reason: the controls came back, or the call ended.
+  const canReconnect = RECONNECT_MODES.has(compact.mode);
+  const mayEndCall = reloadMayEndCall(dotsState);
+  useEffect(() => {
+    if (confirmReload && !(confirmReload === 'reconnect' ? canReconnect : mayEndCall)) setConfirmReload(null);
+  }, [confirmReload, canReconnect, mayEndCall]);
+  useEffect(() => setConfirmReload(null), [expanded]);
+
+  const signInMode = compact.mode === 'sign-in';
+  const reconnectButton = (
+    <button
+      type="button"
+      disabled={reconnecting}
+      onClick={() => void reconnect(false)}
+      aria-label="Reconnect"
+      className="floating-theme-pill-btn shrink-0 h-[42px] px-3.5 rounded-full text-[13px] font-medium transition-colors disabled:opacity-60"
+      title="Look for the call controls again, and reopen just your Dot if they stay gone. Asks first if a call could still be on."
+    >
+      {reconnecting ? <Loader2 className="w-4 h-4 animate-spin" /> : signInMode ? <RotateCw className="w-3.5 h-3.5" /> : 'Reconnect'}
+    </button>
+  );
+
   if (!expanded) {
     // Compact floating call card matching the active theme surface of the floating status card
     return (
       <div
         style={{
           left: `${pos.x}px`,
-          top: `${pos.y}px`,
+          top: `${confirmReload ? clampPos(pos, COMPACT_WIDTH, COMPACT_APPROX_HEIGHT + CONFIRM_EXTRA_HEIGHT).y : pos.y}px`,
           width: `${COMPACT_WIDTH}px`,
         }}
         className="floating-theme-card fixed z-40 flex flex-col rounded-[20px] border overflow-hidden select-none"
@@ -489,16 +546,44 @@ export const DotsFloatingWidget: React.FC<Props> = ({
                 Retry
               </button>
             </div>
-          ) : compact.mode === 'call-controls-lost' ? (
-            <button
-              type="button"
-              onClick={() => onSetExpanded(true)}
-              className="floating-theme-pill-btn w-full h-[42px] rounded-full flex items-center justify-center gap-2 text-[13px] font-medium transition-colors"
-              title="Mute and hang-up can't be used from here right now. Your call may still be running: open the official view to mute or end it."
-            >
-              <Phone className="w-4 h-4" />
-              <span>Open Call Controls</span>
-            </button>
+          ) : confirmReload ? (
+            <div role="alertdialog" aria-label="Reload your Dot?">
+              <p className="mb-2.5 text-[12px] leading-snug text-amber-200">
+                This reloads your Dot. If a call is still on, it will end.
+              </p>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setConfirmReload(null)}
+                  className="floating-theme-pill-btn flex-1 h-[42px] rounded-full text-[13px] font-medium transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void reconnect(true)}
+                  className="flex-1 h-[42px] rounded-full bg-[#d9442e] hover:bg-[#e5503a] text-white text-[13px] font-medium transition-colors"
+                >
+                  Reload Dot
+                </button>
+              </div>
+            </div>
+          ) : canReconnect ? (
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => onSetExpanded(true)}
+                className="floating-theme-pill-btn flex-1 h-[42px] rounded-full text-[13px] font-medium transition-colors"
+                title={
+                  compact.mode === 'call-controls-lost'
+                    ? "Mute and hang-up can't be used from here right now. Your call may still be running: open the official view to mute or end it."
+                    : 'Open the official ChatGPT Dots interface for sign-in, permissions, or controls'
+                }
+              >
+                {compact.mode === 'call-controls-lost' ? 'Open Controls' : signInMode ? 'Sign in to ChatGPT Dots' : 'Open View'}
+              </button>
+              {reconnectButton}
+            </div>
           ) : isCallActive ? (
             <div className="flex items-center gap-2.5">
               <button
@@ -559,7 +644,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
                 </>
               )}
             </button>
-          ) : compact.mode === 'connecting' ? (
+          ) : (
             <button
               type="button"
               disabled
@@ -568,15 +653,6 @@ export const DotsFloatingWidget: React.FC<Props> = ({
             >
               <Loader2 className="w-4 h-4 animate-spin text-slate-400" />
               <span>Connecting…</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => onSetExpanded(true)}
-              className="floating-theme-pill-btn w-full h-[42px] rounded-full flex items-center justify-center gap-2 text-[13px] font-medium transition-colors"
-              title="Open the official ChatGPT Dots interface for sign-in, permissions, or controls"
-            >
-              <span>{compact.mode === 'sign-in' ? 'Sign in to ChatGPT Dots' : 'Open Official View'}</span>
             </button>
           )}
         </div>
@@ -640,7 +716,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
           )}
           <button
             type="button"
-            onClick={() => void window.commandDeck.dotsReload().then(onStateChange)}
+            onClick={() => (mayEndCall ? setConfirmReload('reload') : reloadPage('reload'))}
             className="p-1.5 rounded-md hover:bg-white/[0.08] text-slate-400 hover:text-white transition-colors"
             title="Reload official Dots view"
           >
@@ -648,7 +724,7 @@ export const DotsFloatingWidget: React.FC<Props> = ({
           </button>
           <button
             type="button"
-            onClick={() => void window.commandDeck.dotsNavigateHome().then(onStateChange)}
+            onClick={() => (mayEndCall ? setConfirmReload('home') : reloadPage('home'))}
             className="p-1.5 rounded-md hover:bg-white/[0.08] text-slate-400 hover:text-white transition-colors"
             title="Go to chatgpt.com/dots"
           >
@@ -697,6 +773,32 @@ export const DotsFloatingWidget: React.FC<Props> = ({
       {notice && (
         <div className="px-3.5 py-1.5 bg-amber-500/12 border-b border-amber-400/20 text-[11px] text-amber-200 leading-snug">
           {notice}
+        </div>
+      )}
+
+      {(confirmReload === 'reload' || confirmReload === 'home') && (
+        <div
+          role="alertdialog"
+          aria-label="Reload your Dot?"
+          className="px-3 py-1.5 flex items-center justify-between gap-2 bg-amber-500/12 border-b border-amber-400/20 text-[12px] text-amber-200"
+        >
+          <span>This reloads your Dot. If a call is still on, it will end.</span>
+          <span className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setConfirmReload(null)}
+              className="floating-theme-pill-btn px-2.5 py-1 rounded-full font-medium transition-colors"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => reloadPage(confirmReload)}
+              className="px-2.5 py-1 rounded-full bg-[#d9442e] hover:bg-[#e5503a] text-white font-medium transition-colors"
+            >
+              Reload Dot
+            </button>
+          </span>
         </div>
       )}
 

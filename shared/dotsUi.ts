@@ -48,8 +48,17 @@ export type DotsCompactMode =
   | 'call-controls-lost'
   | 'ready'
   | 'connecting'
+  | 'stalled'
   | 'sign-in'
   | 'open-official';
+
+/** States with no working call control, where the card offers Reconnect. */
+export const RECONNECT_MODES: ReadonlySet<DotsCompactMode> = new Set(['call-controls-lost', 'stalled', 'sign-in', 'open-official']);
+
+/** Reloading the Dot page now would, or might, end a call. */
+export function reloadMayEndCall(s: Pick<DotsState, 'callStatus' | 'callControlsLost'>): boolean {
+  return s.callStatus === 'active' || Boolean(s.callControlsLost);
+}
 
 export interface DotsCompactPresentation {
   mode: DotsCompactMode;
@@ -108,6 +117,9 @@ export function deriveDotsCompactPresentation(
   }
 
   if (!dotsState.mounted || dotsState.loading || Boolean(dotsState.hydrating)) {
+    if (dotsState.connectStalled) {
+      return { mode: 'stalled', subtitle: 'Not responding', isConnecting: false, canStartCall: false };
+    }
     return {
       mode: 'connecting',
       subtitle: 'Connecting…',
@@ -127,7 +139,7 @@ export function deriveDotsCompactPresentation(
 
   return {
     mode: 'open-official',
-    subtitle: 'Open view',
+    subtitle: 'No call controls',
     isConnecting: false,
     canStartCall: false,
   };
