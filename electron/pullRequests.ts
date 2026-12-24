@@ -46,7 +46,7 @@ import {
   type ResolvePrConflictsRequest,
   type ResolvePrConflictsResult,
 } from '../shared/pullRequests';
-import { phaseOf, type Job } from '../shared/roadmap';
+import { phaseOf, validateRemainingIssueDispositions, type Job } from '../shared/roadmap';
 import { sessionActivityWithDescendants } from '../shared/roadmapSession';
 import type { Project, Session } from '../shared/types';
 import { getProjectDisplayName } from '../shared/projectName';
@@ -1040,6 +1040,17 @@ export class PullRequestsService {
         if (matchedTask) {
           const t = matchedTask.task;
           const workerHead = workerMatch.workerHeadSha;
+          const remainingIssuesVerified =
+            !t.report?.remainingIssues?.length ||
+            Boolean(
+              t.reviewedCommit &&
+                validateRemainingIssueDispositions(
+                  t.report.remainingIssues,
+                  t.remainingIssuesReview,
+                  t.reviewedCommit,
+                  t.reviewThreadId
+                ).ok
+            );
           const hasFreshReviewedCommitForPr = Boolean(
             pr.state === 'open' &&
               t.reviewedCommit &&
@@ -1048,7 +1059,9 @@ export class PullRequestsService {
               (!workerHead || t.reviewedCommit.toLowerCase() === workerHead.toLowerCase()) &&
               t.localReviewFailedCommit?.toLowerCase() !== t.reviewedCommit.toLowerCase() &&
               t.pullRequest?.conflictRepair?.status !== 'in_progress' &&
-              t.pullRequest?.conflictRepair?.status !== 'reviewing'
+              t.pullRequest?.conflictRepair?.status !== 'reviewing' &&
+              t.pullRequest?.conflictRepair?.status !== 'blocked' &&
+              remainingIssuesVerified
           );
           taskLink = {
             projectId: matchedTask.project.id,
@@ -1063,6 +1076,8 @@ export class PullRequestsService {
             ...(t.localReviewFailedCommit ? { localReviewFailedCommit: t.localReviewFailedCommit } : {}),
             hasFreshReviewedCommitForPr,
             ...(t.pullRequest?.conflictRepair ? { conflictRepair: t.pullRequest.conflictRepair } : {}),
+            ...(t.report?.remainingIssues?.length ? { remainingIssues: [...t.report.remainingIssues] } : {}),
+            ...(t.remainingIssuesReview ? { remainingIssuesReview: t.remainingIssuesReview } : {}),
             reviewHistoryCount: (t.history ?? []).filter((h) => h.phase === 'verifying').length,
           };
         }
@@ -1637,6 +1652,17 @@ export class PullRequestsService {
     if (matchedTask) {
       const t = matchedTask.task;
       const workerHead = workerMatch.workerHeadSha;
+      const remainingIssuesVerified =
+        !t.report?.remainingIssues?.length ||
+        Boolean(
+          t.reviewedCommit &&
+            validateRemainingIssueDispositions(
+              t.report.remainingIssues,
+              t.remainingIssuesReview,
+              t.reviewedCommit,
+              t.reviewThreadId
+            ).ok
+        );
       const hasFreshReviewedCommitForPr = Boolean(
         livePr.state === 'open' &&
           t.reviewedCommit &&
@@ -1645,7 +1671,9 @@ export class PullRequestsService {
           (!workerHead || t.reviewedCommit.toLowerCase() === workerHead.toLowerCase()) &&
           t.localReviewFailedCommit?.toLowerCase() !== t.reviewedCommit.toLowerCase() &&
           t.pullRequest?.conflictRepair?.status !== 'in_progress' &&
-          t.pullRequest?.conflictRepair?.status !== 'reviewing'
+          t.pullRequest?.conflictRepair?.status !== 'reviewing' &&
+          t.pullRequest?.conflictRepair?.status !== 'blocked' &&
+          remainingIssuesVerified
       );
       taskLink = {
         projectId: matchedTask.project.id,
@@ -1660,6 +1688,8 @@ export class PullRequestsService {
         ...(t.localReviewFailedCommit ? { localReviewFailedCommit: t.localReviewFailedCommit } : {}),
         hasFreshReviewedCommitForPr,
         ...(t.pullRequest?.conflictRepair ? { conflictRepair: t.pullRequest.conflictRepair } : {}),
+        ...(t.report?.remainingIssues?.length ? { remainingIssues: [...t.report.remainingIssues] } : {}),
+        ...(t.remainingIssuesReview ? { remainingIssuesReview: t.remainingIssuesReview } : {}),
         reviewHistoryCount: (t.history ?? []).filter((h) => h.phase === 'verifying').length,
       };
     }

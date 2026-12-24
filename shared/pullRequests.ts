@@ -8,7 +8,7 @@ import {
   type PullRequestDisplayState,
   type ProjectGitWorkflowMode,
 } from './gitActions';
-import type { Phase, RoadmapPrConflictRepair } from './roadmap';
+import type { Phase, RemainingIssuesReviewRecord, RoadmapPrConflictRepair } from './roadmap';
 
 export type PullRequestMergeability =
   | 'mergeable'
@@ -88,6 +88,10 @@ export interface PullRequestTaskLink {
   /** True only when a fresh independent review has passed for a local commit different from the remote PR headOid. */
   hasFreshReviewedCommitForPr: boolean;
   conflictRepair?: RoadmapPrConflictRepair;
+  /** Worker-reported remainingIssues notes preserved for visibility. */
+  remainingIssues?: readonly string[];
+  /** Commit-bound independent reviewer dispositions for remainingIssues notes. */
+  remainingIssuesReview?: RemainingIssuesReviewRecord;
   reviewHistoryCount: number;
 }
 

@@ -918,6 +918,7 @@ export class RoadmapService {
       delete t.approvedCommit;
       delete t.localReviewFailedCommit;
       delete t.report;
+      delete t.remainingIssuesReview;
       delete t.queueReason;
 
       t.pullRequest = {

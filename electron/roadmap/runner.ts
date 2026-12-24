@@ -20,10 +20,12 @@ import {
   mergeBranchEntries,
   openDecisions,
   phaseOf,
+  preReviewEvidenceIssue,
   queueDispatchScore,
   resolvedDecisions,
   roadmapRoute,
   transition,
+  validateRemainingIssueDispositions,
   type Job,
   type Report,
 } from '../../shared/roadmap';
@@ -102,6 +104,10 @@ type Document = {
 };
 
 const active = (s: WorkerShell | null) => !!s && s.activity === 'active';
+
+function isOutstandingIssuesBlockNote(text?: string): boolean {
+  return typeof text === 'string' && /^(?:Error:\s*)?Outstanding issues(?::|$)/i.test(text.trim());
+}
 
 async function reportFile(dir: string, name: string) {
   const file = await git(dir, "rev-parse", "--path-format=absolute", "--git-path", name);
@@ -620,6 +626,7 @@ export async function tick(
             delete t.approvedCommit;
             delete t.localReviewFailedCommit;
             delete t.report;
+            delete t.remainingIssuesReview;
             if (t.pullRequest?.conflictRepair?.status === "blocked") {
               t.pullRequest.conflictRepair = {
                 ...t.pullRequest.conflictRepair,
@@ -674,8 +681,9 @@ export async function tick(
           try {
             const head = await git(worker.worktreePath, "rev-parse", "HEAD");
             const data: Report = await reportFile(worker.worktreePath, "t3-report.json");
-            if (!evidenceIssue({ ...t, report: data, reviewedCommit: head }, head) && t.reviewBase !== head) {
+            if (!preReviewEvidenceIssue({ ...t, report: data }, head) && t.reviewBase !== head) {
               t.report = data;
+              delete t.remainingIssuesReview;
               transition(t, "running", "Fresh implementation evidence ready for review");
             }
           } catch { /* A subsequent pass can pick up the report when it is written. */ }
@@ -701,7 +709,7 @@ export async function tick(
           const reviewerId = t.reviewThreadId;
           if (isConflictRepair && conflictRepair) {
             if (worker.branch && worker.branch !== conflictRepair.headBranch) continue;
-            if (evidenceIssue({ ...t, reviewedCommit: commit }, commit)) continue;
+            if (preReviewEvidenceIssue(t, commit)) continue;
           }
           let tree: string;
           let findings: string[];
@@ -714,7 +722,25 @@ export async function tick(
               const liveWorkerBranch = await git(worker.worktreePath, "branch", "--show-current");
               if (liveWorkerBranch !== conflictRepair.headBranch) continue;
             }
-            findings = normalizeReviewFindings(result.findings);
+            const baseFindings = normalizeReviewFindings(result.findings);
+            let blockingNotes: string[] = [];
+            if (t.report.remainingIssues?.length) {
+              const dispCheck = validateRemainingIssueDispositions(
+                t.report.remainingIssues,
+                {
+                  commit: result.commit,
+                  reviewThreadId: reviewerId,
+                  reviewedAt: now,
+                  dispositions: result.remainingIssueDispositions,
+                },
+                commit,
+                reviewerId,
+              );
+              if (!dispCheck.ok && dispCheck.blockingFindings?.length) {
+                blockingNotes = dispCheck.blockingFindings;
+              }
+            }
+            findings = [...baseFindings, ...blockingNotes.filter((n) => !baseFindings.includes(n))];
             if (!findings.length) {
               t.queueReason = "Review report contains no readable findings";
               continue;
@@ -754,6 +780,7 @@ export async function tick(
               const repairNow = new Date().toISOString();
               delete t.queueReason;
               delete t.report;
+              delete t.remainingIssuesReview;
               if (t.reviewThreadId) t.previousReviewThreadId = t.reviewThreadId;
               delete t.reviewThreadId;
               delete t.reviewedCommit;
@@ -899,9 +926,34 @@ export async function tick(
         if (state !== "queued" && worker?.worktreePath) {
           try {
             const dir = worker.worktreePath;
-            const head = await git(dir, "rev-parse", "HEAD");
             const cr = t.pullRequest?.conflictRepair;
-            if (cr && (cr.status === "in_progress" || cr.status === "reviewing")) {
+            let recoveringBlockedOutstandingIssues = false;
+            if (cr && cr.status === "blocked") {
+              // Only recover the specific blocked conflict-repair evidence state where an owner-approved
+              // worker produced a fresh report with explicit remainingIssues notes before verification.
+              // Never silently resurrect dispatch failures, no-new-commit blocks, or unverified reviews.
+              const canRecoverBlockedEvidence =
+                state === "blocked" &&
+                !t.reviewThreadId &&
+                !t.report &&
+                t.verifier !== NO_VERIFIER &&
+                conflictRepairAllowed &&
+                (isOutstandingIssuesBlockNote(t.note) || isOutstandingIssuesBlockNote(cr.reason)) &&
+                worker.roadmapTask?.id === t.id &&
+                worker.roadmapTask.role === "worker" &&
+                worker.provider === roadmapRoute(t.model)?.instanceId &&
+                !openDecisions(t).length;
+              if (!canRecoverBlockedEvidence) {
+                continue;
+              }
+              const liveBranch = await git(dir, "branch", "--show-current");
+              if (liveBranch !== cr.headBranch) {
+                continue;
+              }
+              recoveringBlockedOutstandingIssues = true;
+            }
+            const head = await git(dir, "rev-parse", "HEAD");
+            if (cr && (cr.status === "in_progress" || cr.status === "reviewing" || recoveringBlockedOutstandingIssues)) {
               // Fresh commit guard: conflict repair must produce a brand-new commit, never reusing
               // the old conflicting commit or stale pre-conflict approval.
               if (
@@ -923,6 +975,7 @@ export async function tick(
               ) {
                 delete t.reviewedCommit;
                 delete t.approvedCommit;
+                delete t.remainingIssuesReview;
               }
             }
             const priorRepairs = repairClaimsForTask(ledger, root, t);
@@ -939,18 +992,33 @@ export async function tick(
               delete t.reviewThreadId;
               delete t.localReviewFailedCommit;
               delete t.report;
+              delete t.remainingIssuesReview;
               // The current commit may already have its own report on disk. Fall through and
               // verify it instead of stranding a completed worker in changes requested.
               transition(t, "running", "Commit changed; checking fresh evidence");
             }
             if (!t.report) {
               const data: Report = await reportFile(dir, "t3-report.json");
-              const issue = evidenceIssue({ ...t, report: data, reviewedCommit: head }, head);
+              const issue = preReviewEvidenceIssue({ ...t, report: data }, head);
               if (issue) throw Error(issue);
               t.report = data;
-              if (cr && cr.status === "in_progress") {
+              delete t.remainingIssuesReview;
+              if (cr && (cr.status === "in_progress" || recoveringBlockedOutstandingIssues)) {
+                cr.status = "in_progress";
                 cr.resolvedCommit = head;
                 cr.updatedAt = now;
+                delete cr.reason;
+              }
+              if (recoveringBlockedOutstandingIssues) {
+                delete t.reviewedCommit;
+                delete t.approvedCommit;
+                delete t.localReviewFailedCommit;
+                transition(
+                  t,
+                  "running",
+                  "Recovered fresh implementation report with outstanding notes for independent verification",
+                  now,
+                );
               }
             }
             if (!t.reviewThreadId && state !== "integrated" && !cr) {
@@ -984,12 +1052,36 @@ export async function tick(
                 )
                   throw Error("Configured verifier provider in a separate worktree required");
                 const result = await reportFile(review.worktreePath, "t3-review.json");
+                const reviewHead = await git(review.worktreePath, "rev-parse", "HEAD");
                 if (
                   result.commit !== head ||
                   result.passed !== true ||
-                  (await git(review.worktreePath, "rev-parse", "HEAD")) !== head
+                  reviewHead !== head
                 ) {
-                  const findingsMsg = normalizeReviewFindings(result.findings).join("\n\n") || "Review failed";
+                  const baseFindings = normalizeReviewFindings(result.findings);
+                  let blockingNotes: string[] = [];
+                  if (t.report?.remainingIssues?.length) {
+                    const dispCheck = validateRemainingIssueDispositions(
+                      t.report.remainingIssues,
+                      {
+                        commit: result.commit,
+                        reviewThreadId: t.reviewThreadId,
+                        reviewedAt: now,
+                        dispositions: result.remainingIssueDispositions,
+                      },
+                      head,
+                      t.reviewThreadId,
+                    );
+                    if (!dispCheck.ok && dispCheck.blockingFindings?.length) {
+                      blockingNotes = dispCheck.blockingFindings;
+                    }
+                  }
+                  const combinedFindings = [
+                    ...baseFindings,
+                    ...blockingNotes.filter((n) => !baseFindings.includes(n)),
+                  ];
+                  const findingsMsg = combinedFindings.join("\n\n") || "Review failed";
+                  delete t.remainingIssuesReview;
                   t.localReviewFailedCommit = head;
                   if (cr) {
                     cr.status = "blocked";
@@ -999,6 +1091,36 @@ export async function tick(
                   }
                   transition(t, "changes requested", findingsMsg);
                   continue;
+                }
+                if (t.report?.remainingIssues?.length) {
+                  const reviewRecord = {
+                    commit: result.commit,
+                    reviewThreadId: t.reviewThreadId!,
+                    reviewedAt: now,
+                    dispositions: result.remainingIssueDispositions,
+                  };
+                  const dispCheck = validateRemainingIssueDispositions(
+                    t.report.remainingIssues,
+                    reviewRecord,
+                    head,
+                    t.reviewThreadId,
+                  );
+                  if (!dispCheck.ok) {
+                    delete t.remainingIssuesReview;
+                    delete t.reviewedCommit;
+                    delete t.approvedCommit;
+                    throw Error(
+                      `Independent review cannot approve commit with unverified outstanding issues: ${dispCheck.reason}`,
+                    );
+                  }
+                  t.remainingIssuesReview = {
+                    commit: head,
+                    reviewThreadId: t.reviewThreadId!,
+                    reviewedAt: now,
+                    dispositions: dispCheck.dispositions,
+                  };
+                } else {
+                  delete t.remainingIssuesReview;
                 }
               }
               t.reviewedCommit = head;
@@ -1013,7 +1135,12 @@ export async function tick(
                 cr.updatedAt = now;
                 delete cr.reason;
                 const prLabel = t.pullRequest.number ? ` #${t.pullRequest.number}` : "";
-                const readyNote = `Conflict resolution passed independent review — ready to Update PR${prLabel}`;
+                const verifiedNoteCount = t.remainingIssuesReview?.dispositions.length ?? 0;
+                const verifiedSuffix =
+                  verifiedNoteCount > 0
+                    ? ` (${verifiedNoteCount} non-blocking ${verifiedNoteCount === 1 ? "note" : "notes"} verified)`
+                    : "";
+                const readyNote = `Conflict resolution passed independent review${verifiedSuffix} — ready to Update PR${prLabel}`;
                 if (state !== "ready to merge" || t.note !== readyNote) {
                   transition(t, "ready to merge", readyNote, now);
                 }
@@ -1275,6 +1402,7 @@ export async function tick(
               t.reviewBase = base;
               delete t.queueOrder;
               delete t.report;
+              delete t.remainingIssuesReview;
               delete t.reviewThreadId;
               delete t.reviewedCommit;
               delete t.approvedCommit;
@@ -1283,6 +1411,20 @@ export async function tick(
             transition(t, verify ? "verifying" : "running", "Reserved worker");
             await save();
             const decisions = resolvedDecisions(t);
+            const conflictBaseBranch = t.pullRequest?.conflictRepair?.baseBranch;
+            const hasReportedRemainingIssues = Boolean(t.report?.remainingIssues?.length);
+            const reviewerRemainingIssuesGuidance = hasReportedRemainingIssues
+              ? " The worker explicitly reported remainingIssues notes in t3-report.json. " +
+                "You MUST independently inspect EVERY remainingIssues note against this exact checkout" +
+                (conflictBaseBranch
+                  ? ` and the current target branch "${conflictBaseBranch}" (e.g. origin/${conflictBaseBranch} / ${conflictBaseBranch}, verifying whether any noted migration number, schema, policy, or file overlap is an actual collision on the current target or genuinely pre-existing/untouched)`
+                  : "") +
+                ". Never waive any note solely based on worker wording such as 'low', 'minor', or 'pre-existing'. " +
+                'In t3-review.json, include "remainingIssueDispositions" with one entry per exact remainingIssues string: ' +
+                '[{ "issue": "<exact remainingIssues string>", "disposition": "blocking" | "non_blocking_preexisting" | "non_blocking_out_of_scope", "rationale": "<explicit verified rationale>", "verifiedAgainst": "<exact target/diff/file/command checked>" }]. ' +
+                'If ANY note is a genuine blocker, unresolved conflict, regression, or actual collision against the current target branch, set passed: false, mark its disposition "blocking", and include actionable details in findings. ' +
+                "Only set passed: true if all acceptance criteria pass AND every remainingIssues note is independently verified as non_blocking_preexisting or non_blocking_out_of_scope."
+              : "";
             const text =
               (t.prompt ? t.prompt + "\n\n" : "") +
               (decisions.length > 0
@@ -1305,7 +1447,12 @@ export async function tick(
                   t.reviewBase +
                   ". Test all acceptance criteria and inspect evidence " +
                   JSON.stringify(t.report) +
-                  ". Leave source unchanged. Write JSON {commit,passed,findings} to the file returned by git rev-parse --git-path t3-review.json."
+                  ". Leave source unchanged. Write JSON " +
+                  (hasReportedRemainingIssues
+                    ? "{commit,passed,findings,remainingIssueDispositions}"
+                    : "{commit,passed,findings}") +
+                  " to the file returned by git rev-parse --git-path t3-review.json." +
+                  reviewerRemainingIssuesGuidance
                 : WORKER_CHAT_RULES +
                   " " +
                   (t.verifier === NO_VERIFIER
