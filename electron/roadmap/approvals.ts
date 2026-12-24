@@ -12,6 +12,12 @@ import type { RoadmapStartsSettings } from '../../shared/roadmapIpc';
 import { git, type Config } from './host';
 import { originKey, type Delivery } from './pullRequest';
 
+export interface ReviewRepairClaim {
+  reviewThreadId: string;
+  commit: string;
+  tree: string;
+}
+
 interface Ticket {
   root: string;
   id: string;
@@ -23,7 +29,7 @@ interface Ticket {
   origin?: string;
   delivery?: Delivery;
   /** Durable claims prevent resending the same failed review or cycling an unchanged tree. */
-  repairs?: Array<{ reviewThreadId: string; commit: string; tree: string }>;
+  repairs?: ReviewRepairClaim[];
 }
 
 export interface ConflictRepairAuthorization {
@@ -36,6 +42,10 @@ export interface ConflictRepairAuthorization {
   baseBranch: string;
   conflictHeadOid: string;
   expiresAt: string;
+  /** Digest of startScope(task) captured when conflict repair was authorized (or pinned on first recovery claim). */
+  scope?: string;
+  /** Durable claims prevent resending the same failed review or cycling an unchanged tree. */
+  repairs?: ReviewRepairClaim[];
 }
 
 export interface Ledger {
@@ -92,19 +102,108 @@ export function ticketMatches(ledger: Ledger | null, root: string, t: Job): bool
 
 const conflictRepairKey = (root: string, taskId: string) => `${root}::${taskId}`;
 
+function conflictRepairScopeMatches(
+  ledger: Ledger,
+  auth: ConflictRepairAuthorization,
+  root: string,
+  t: Job
+): boolean {
+  const currentScope = digest(t);
+  if (auth.scope) {
+    return auth.scope === currentScope;
+  }
+  // Legacy conflict-repair authorization created before `auth.scope` was persisted:
+  // if an original start ticket exists in the ledger (even if expired), enforce its exact worker and scope.
+  const byToken = t.startApproval?.token ? ledger.tickets[t.startApproval.token] : undefined;
+  if (byToken && byToken.root === root && byToken.id === t.id) {
+    if (byToken.worker && byToken.worker !== t.linkedThreadId) return false;
+    return byToken.scope === currentScope;
+  }
+  const byWorker = t.linkedThreadId
+    ? Object.values(ledger.tickets).find(
+        (r) => r.root === root && r.id === t.id && r.worker === t.linkedThreadId
+      )
+    : undefined;
+  if (byWorker) {
+    return byWorker.scope === currentScope;
+  }
+  // No original start ticket exists (e.g. manual kickoff + legacy conflict repair):
+  // require non-empty acceptance (runner also checks report criteria against t.acceptance).
+  return t.acceptance.length > 0;
+}
+
 export function conflictRepairApprovalMatches(ledger: Ledger | null, root: string, t: Job): boolean {
-  const cr = t.pullRequest?.conflictRepair;
-  if (!cr || !ledger?.conflictRepairs || !t.linkedThreadId) return false;
+  const pr = t.pullRequest;
+  const cr = pr?.conflictRepair;
+  if (!pr || !cr || !ledger?.conflictRepairs || !t.linkedThreadId) return false;
+  if (pr.state === 'closed' || pr.state === 'merged') return false;
   const auth = ledger.conflictRepairs[conflictRepairKey(root, t.id)];
   return (
     !!auth &&
     auth.root === root &&
     auth.taskId === t.id &&
     auth.workerId === t.linkedThreadId &&
+    cr.workerId === t.linkedThreadId &&
+    auth.prNumber > 0 &&
     auth.prNumber === cr.prNumber &&
+    (pr.number === undefined || pr.number === auth.prNumber) &&
+    !!auth.prUrl &&
+    auth.prUrl === cr.prUrl &&
+    pr.url === auth.prUrl &&
+    !!auth.headBranch &&
+    auth.headBranch === cr.headBranch &&
+    (!pr.headBranch || pr.headBranch === auth.headBranch) &&
+    !!auth.baseBranch &&
+    auth.baseBranch === cr.baseBranch &&
+    pr.baseBranch === auth.baseBranch &&
+    !!auth.conflictHeadOid &&
     auth.conflictHeadOid === cr.conflictHeadOid &&
-    Date.parse(auth.expiresAt) > Date.now()
+    (!pr.headOid || pr.headOid.toLowerCase() === auth.conflictHeadOid.toLowerCase()) &&
+    Date.parse(auth.expiresAt) > Date.now() &&
+    conflictRepairScopeMatches(ledger, auth, root, t)
   );
+}
+
+/**
+ * Matches only owner-confirmed PR conflict repairs whose local independent review failed on a new
+ * post-conflict commit (never remote PR reviews, never closed/merged PRs, never unapproved scope).
+ */
+export function conflictRepairReviewApprovalMatches(ledger: Ledger | null, root: string, t: Job): boolean {
+  const cr = t.pullRequest?.conflictRepair;
+  if (!cr || !conflictRepairApprovalMatches(ledger, root, t)) return false;
+  if (cr.status !== 'blocked' && cr.status !== 'reviewing') return false;
+  const commit = t.report?.commit;
+  if (!commit || !t.reviewThreadId || t.localReviewFailedCommit !== commit) return false;
+  if (
+    commit.toLowerCase() === cr.conflictHeadOid.toLowerCase() ||
+    (cr.previousCommit && commit.toLowerCase() === cr.previousCommit.toLowerCase())
+  ) {
+    return false;
+  }
+  if (cr.resolvedCommit && cr.resolvedCommit.toLowerCase() !== commit.toLowerCase()) {
+    return false;
+  }
+  return true;
+}
+
+/** Durable repair claims for either a normal start ticket or an owner-confirmed PR conflict repair. */
+export function repairClaimsForTask(ledger: Ledger | null, root: string, t: Job): readonly ReviewRepairClaim[] {
+  if (!ledger) return [];
+  if (t.pullRequest?.conflictRepair) {
+    const auth = ledger.conflictRepairs?.[conflictRepairKey(root, t.id)];
+    if (
+      auth &&
+      auth.root === root &&
+      auth.taskId === t.id &&
+      auth.prNumber === t.pullRequest.conflictRepair.prNumber &&
+      auth.conflictHeadOid === t.pullRequest.conflictRepair.conflictHeadOid
+    ) {
+      return auth.repairs ?? [];
+    }
+    return [];
+  }
+  const r = t.startApproval ? ledger.tickets[t.startApproval.token] : undefined;
+  return r?.repairs ?? [];
 }
 
 /**
@@ -124,9 +223,11 @@ export async function registerConflictRepairApproval(
     conflictHeadOid: string;
     targetBranch?: string;
     quota?: Record<string, number>;
+    task?: Job;
   }
 ): Promise<void> {
   const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
+  const scope = input.task ? digest(input.task) : undefined;
   const target =
     input.targetBranch ||
     (await git(root, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD').then(
@@ -146,6 +247,7 @@ export async function registerConflictRepairApproval(
       baseBranch: input.baseBranch,
       conflictHeadOid: input.conflictHeadOid,
       expiresAt,
+      ...(scope ? { scope } : {}),
     };
     const projects = { ...(prev?.config.projects ?? {}) };
     const existingProj = projects[root];
@@ -206,20 +308,43 @@ export async function clearConflictRepairApproval(path: string, root: string, ta
 }
 
 export function repairApprovalMatches(ledger: Ledger | null, root: string, t: Job): boolean {
+  if (t.pullRequest) {
+    return conflictRepairReviewApprovalMatches(ledger, root, t);
+  }
   const a = t.startApproval;
   const r = a && ledger?.tickets[a.token];
   return !!r && !!a && !!t.linkedThreadId && r.worker === t.linkedThreadId &&
     r.root === root && r.id === t.id && r.scope === digest(t) && r.expiresAt === a.expiresAt &&
-    Date.parse(r.expiresAt) > Date.now() && !r.delivery?.publishing && !r.delivery?.url && !t.pullRequest;
+    Date.parse(r.expiresAt) > Date.now() && !r.delivery?.publishing && !r.delivery?.url;
 }
 
 /** Claim before dispatch; any uncertain send must not be duplicated automatically. */
 export async function claimReviewRepair(path: string, root: string, t: Job, commit: string, tree: string): Promise<void> {
-  await update(path, ledger => {
-    if (!ledger || !repairApprovalMatches(ledger, root, t) || !t.reviewThreadId) throw Error('Review repair approval changed');
+  await update(path, (ledger) => {
+    if (!ledger || !repairApprovalMatches(ledger, root, t) || !t.reviewThreadId) {
+      throw Error('Review repair approval changed');
+    }
+    if (t.pullRequest) {
+      const auth = ledger.conflictRepairs?.[conflictRepairKey(root, t.id)];
+      if (!auth || !conflictRepairReviewApprovalMatches(ledger, root, t)) {
+        throw Error('Conflict repair approval changed');
+      }
+      if (t.report?.commit !== commit || t.localReviewFailedCommit !== commit) {
+        throw Error('Conflict repair commit changed');
+      }
+      if (auth.repairs?.some((x) => x.reviewThreadId === t.reviewThreadId || x.commit === commit || x.tree === tree)) {
+        throw Error('Review repair already attempted for this version');
+      }
+      if (!auth.scope) {
+        auth.scope = digest(t);
+      }
+      (auth.repairs ??= []).push({ reviewThreadId: t.reviewThreadId, commit, tree });
+      return ledger;
+    }
     const r = ledger.tickets[t.startApproval!.token]!;
-    if (r.repairs?.some(x => x.reviewThreadId === t.reviewThreadId || x.commit === commit || x.tree === tree))
+    if (r.repairs?.some((x) => x.reviewThreadId === t.reviewThreadId || x.commit === commit || x.tree === tree)) {
       throw Error('Review repair already attempted for this version');
+    }
     (r.repairs ??= []).push({ reviewThreadId: t.reviewThreadId, commit, tree });
     return ledger;
   });
@@ -280,13 +405,21 @@ export async function registerStarts(
       };
     }
     const projects = prev?.config.projects ?? {};
+    const conflictTaskIds = Object.values(prev?.conflictRepairs ?? {})
+      .filter((c) => c.root === root && Date.parse(c.expiresAt) > Date.now())
+      .map((c) => c.taskId);
     projects[root] = {
       priority: 1,
       mode: 'manual',
       target: local,
-      allowedTasks: Object.values(tickets)
-        .filter((r) => r.root === root)
-        .map((r) => r.id),
+      allowedTasks: Array.from(
+        new Set([
+          ...Object.values(tickets)
+            .filter((r) => r.root === root)
+            .map((r) => r.id),
+          ...conflictTaskIds,
+        ])
+      ),
     };
     if (!projects[root].allowedTasks.length) delete projects[root];
     const paused = settings.paused !== undefined ? settings.paused : prev?.config.paused;

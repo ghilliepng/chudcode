@@ -966,6 +966,7 @@ export class RoadmapService {
           baseBranch: input.baseBranch,
           conflictHeadOid: input.conflictHeadOid,
           targetBranch: input.baseBranch,
+          task: t,
         });
       } catch (err) {
         // Non-fatal if ledger cannot be written, though review loop relies on it when no policyPath is set.
