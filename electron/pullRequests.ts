@@ -24,9 +24,11 @@ import {
   evaluatePrMergeEligibility,
   isPullRequestMergeMethod,
   parseGhListedPr,
+  parseGhPrMergeEvidence,
   parseGhPrMergeQueueStatus,
   parseGhRepoCapabilities,
   parseGhRestPrMergeResponse,
+  recommendPrMergeMethod,
   type MergePrRequest,
   type MergePrResult,
   type ParsedGhListedPr,
@@ -36,6 +38,7 @@ import {
   type ProjectPullRequestSourceStatus,
   type PullRequestItem,
   type PullRequestMergeBlockKind,
+  type PullRequestMergeEvidence,
   type PullRequestMergeQueueStatus,
   type PullRequestTaskLink,
   type PullRequestWorkerMatch,
@@ -70,6 +73,9 @@ export const REPO_CAPABILITIES_JSON_FIELDS =
 
 export const PR_MERGE_QUEUE_GRAPHQL_QUERY =
   'query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { isMergeQueueEnabled isInMergeQueue mergeQueue { id } } } }';
+
+export const PR_MERGE_EVIDENCE_GRAPHQL_QUERY =
+  'query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { headRefOid baseRefName additions deletions changedFiles commits(last: 50) { totalCount nodes { commit { oid messageHeadline messageBody additions deletions parents(first: 2) { totalCount } } } } files(first: 100) { nodes { path additions deletions } } } } }';
 
 const REPO_SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
 
@@ -1719,9 +1725,38 @@ export class PullRequestsService {
     };
   }
 
+  private async fetchPrMergeEvidence(
+    repoSlug: string,
+    prNumber: number,
+    cwd: string
+  ): Promise<PullRequestMergeEvidence | null> {
+    if (!Number.isInteger(prNumber) || prNumber <= 0) return null;
+    const slugParts = splitGitHubRepoSlug(repoSlug);
+    if (!slugParts) return null;
+    try {
+      const out = await this.runGh(cwd, [
+        'api',
+        'graphql',
+        '-f',
+        `query=${PR_MERGE_EVIDENCE_GRAPHQL_QUERY}`,
+        '-f',
+        `owner=${slugParts.owner}`,
+        '-f',
+        `repo=${slugParts.repo}`,
+        '-F',
+        `number=${prNumber}`,
+      ]);
+      return parseGhPrMergeEvidence(JSON.parse(out.stdout || '{}'));
+    } catch {
+      // Never block merging or invent certainty when commit/file history cannot be read.
+      return null;
+    }
+  }
+
   /**
    * Read-only pre-flight merge preview shown in the explicit owner confirmation dialog.
-   * Re-fetches fresh GitHub PR status, repository merge settings/permissions, merge-queue policy, and local worker HEAD.
+   * Re-fetches fresh GitHub PR status, repository merge settings/permissions, merge-queue policy,
+   * exact-head commit/file evidence for deterministic merge-method recommendation, and local worker HEAD.
    */
   async previewMergePullRequest(req: PreviewMergePrRequest): Promise<PreviewMergePrResult> {
     const fetchedAt = new Date(this.now()).toISOString();
@@ -1754,7 +1789,7 @@ export class PullRequestsService {
       return failResult(ctx.errorKind, ctx.error);
     }
 
-    const { livePr, repoSlug, repoCapabilities, mergeQueueStatus, matchedTask, taskLink, workerMatch, canUpdatePr } = ctx;
+    const { project, livePr, repoSlug, repoCapabilities, mergeQueueStatus, matchedTask, taskLink, workerMatch, canUpdatePr } = ctx;
     let eligibility = evaluatePrMergeEligibility({
       pr: livePr,
       repoCapabilities,
@@ -1791,6 +1826,38 @@ export class PullRequestsService {
       };
     }
 
+    // Gather fresh read-only commit/file evidence bound to the exact live head SHA when multiple
+    // repository merge methods are allowed (single-method repos are decided directly by repo policy).
+    let mergeEvidence: PullRequestMergeEvidence | null = null;
+    if (livePr.state === 'open' && eligibility.allowedMergeMethods.length >= 2) {
+      const rawEvidence = await this.fetchPrMergeEvidence(repoSlug, livePr.number, project.path);
+      if (
+        rawEvidence &&
+        livePr.headRefOid &&
+        rawEvidence.headRefOid.toLowerCase() === livePr.headRefOid.toLowerCase()
+      ) {
+        const linkedTaskReviewedHead = Boolean(
+          taskLink?.reviewedCommit &&
+            taskLink.reviewedCommit.toLowerCase() === livePr.headRefOid.toLowerCase() &&
+            taskLink.localReviewFailedCommit?.toLowerCase() !== livePr.headRefOid.toLowerCase()
+        );
+        mergeEvidence = {
+          ...rawEvidence,
+          ...(linkedTaskReviewedHead ? { linkedTaskReviewedHead: true } : {}),
+          ...(linkedTaskReviewedHead && taskLink?.taskId ? { linkedTaskId: taskLink.taskId } : {}),
+          ...(linkedTaskReviewedHead && taskLink ? { reviewRoundCount: taskLink.reviewHistoryCount } : {}),
+        };
+      }
+    }
+
+    const mergeRecommendation = recommendPrMergeMethod({
+      allowedMergeMethods: eligibility.allowedMergeMethods,
+      viewerDefaultMergeMethod: repoCapabilities?.viewerDefaultMergeMethod,
+      headRefOid: livePr.headRefOid,
+      baseRefName: livePr.baseRefName,
+      evidence: mergeEvidence,
+    });
+
     return {
       ok: true,
       canMerge: eligibility.canMerge,
@@ -1810,7 +1877,12 @@ export class PullRequestsService {
       ...(livePr.reviewDecision !== undefined ? { reviewDecision: livePr.reviewDecision } : {}),
       checks: livePr.checks,
       allowedMergeMethods: eligibility.allowedMergeMethods,
+      ...(repoCapabilities?.viewerDefaultMergeMethod
+        ? { viewerDefaultMergeMethod: repoCapabilities.viewerDefaultMergeMethod }
+        : {}),
       ...(eligibility.defaultMergeMethod ? { defaultMergeMethod: eligibility.defaultMergeMethod } : {}),
+      ...(mergeRecommendation ? { mergeRecommendation } : {}),
+      ...(mergeEvidence ? { commitCount: mergeEvidence.commitCount } : {}),
       ...(repoCapabilities?.viewerPermission ? { viewerPermission: repoCapabilities.viewerPermission } : {}),
       ...(matchedTask ? { taskId: matchedTask.task.id } : {}),
       fetchedAt: new Date(this.now()).toISOString(),

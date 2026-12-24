@@ -10,10 +10,14 @@ import {
   Loader2,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   X,
 } from 'lucide-react';
 import {
   formatMergeMethodLabel,
+  resolveMergeModalStateOnPreview,
+  type MergeModalSelectionState,
+  type MergeMethodRecommendationSource,
   type MergePrResult,
   type PreviewMergePrResult,
   type PullRequestItem,
@@ -26,59 +30,52 @@ interface Props {
   onMerged: (result: MergePrResult) => void;
 }
 
-export const MergePrConfirmModal: React.FC<Props> = ({ pr, onClose, onMerged }) => {
-  const [loading, setLoading] = useState(true);
-  const [preview, setPreview] = useState<PreviewMergePrResult | null>(null);
-  const [mergeMethod, setMergeMethod] = useState<PullRequestMergeMethod | null>(
-    pr.mergeEligibility?.defaultMergeMethod ?? pr.mergeEligibility?.allowedMergeMethods[0] ?? null
+function recommendationSourceBadgeClass(source: MergeMethodRecommendationSource): string {
+  switch (source) {
+    case 'repo_policy':
+      return 'border-sky-500/35 bg-sky-500/12 text-sky-300';
+    case 'heuristic':
+      return 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300';
+    case 'viewer_default':
+    case 'fallback':
+      return 'border-white/15 bg-white/[0.06] text-slate-300';
+  }
+}
+
+export interface MergePrConfirmModalContentProps {
+  pr: PullRequestItem;
+  loading: boolean;
+  preview: PreviewMergePrResult | null;
+  selection: MergeModalSelectionState;
+  submitting: boolean;
+  error: string | null;
+  onSelectMethod: (method: PullRequestMergeMethod) => void;
+  onToggleFreshHeadAck: (acknowledged: boolean) => void;
+  onRecheck: () => void;
+  onClose: () => void;
+  onConfirmMerge: () => void;
+}
+
+export const MergePrConfirmModalContent: React.FC<MergePrConfirmModalContentProps> = ({
+  pr,
+  loading,
+  preview,
+  selection,
+  submitting,
+  error,
+  onSelectMethod,
+  onToggleFreshHeadAck,
+  onRecheck,
+  onClose,
+  onConfirmMerge,
+}) => {
+  const mergeMethod = selection.selectedMethod;
+  const needsFreshHeadAck = Boolean(
+    preview?.ok &&
+      preview.canMerge &&
+      selection.refreshedHeadChange &&
+      !selection.freshHeadAcknowledged
   );
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const loadPreview = useCallback(
-    async (acceptFreshHead = false) => {
-      setLoading(true);
-      setError(null);
-      try {
-        const res = await window.commandDeck.pullRequestsPreviewMerge({
-          projectId: pr.taskLink?.projectId ?? pr.projectId,
-          prNumber: pr.number,
-          prUrl: pr.url,
-          repoSlug: pr.repoSlug,
-          ...(!acceptFreshHead && pr.headRefOid ? { expectedHeadSha: pr.headRefOid } : {}),
-          ...(!acceptFreshHead && pr.headRefName ? { expectedHeadBranch: pr.headRefName } : {}),
-          ...(!acceptFreshHead && pr.baseRefName ? { expectedBaseBranch: pr.baseRefName } : {}),
-          ...(pr.taskLink?.taskId ? { taskId: pr.taskLink.taskId } : {}),
-        });
-        setPreview(res);
-        setMergeMethod((prev) => {
-          if (prev && res.allowedMergeMethods.includes(prev)) return prev;
-          return res.defaultMergeMethod ?? res.allowedMergeMethods[0] ?? null;
-        });
-        if (!res.ok && res.error) {
-          setError(res.error);
-        }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setLoading(false);
-      }
-    },
-    [pr]
-  );
-
-  useEffect(() => {
-    void loadPreview(false);
-  }, [loadPreview]);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting) onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, submitting]);
-
   const canConfirm = Boolean(
     !loading &&
       !submitting &&
@@ -86,41 +83,14 @@ export const MergePrConfirmModal: React.FC<Props> = ({ pr, onClose, onMerged }) 
       preview.canMerge &&
       preview.headRefOid &&
       mergeMethod &&
-      preview.allowedMergeMethods.includes(mergeMethod)
+      preview.allowedMergeMethods.includes(mergeMethod) &&
+      !needsFreshHeadAck
   );
-
-  const handleConfirmMerge = async () => {
-    if (!canConfirm || !preview || !mergeMethod) return;
-    setSubmitting(true);
-    setError(null);
-    try {
-      const res = await window.commandDeck.pullRequestsMerge({
-        projectId: pr.taskLink?.projectId ?? pr.projectId,
-        prNumber: preview.prNumber,
-        prUrl: preview.prUrl,
-        repoSlug: preview.repoSlug,
-        expectedHeadBranch: preview.headRefName,
-        expectedHeadSha: preview.headRefOid,
-        expectedBaseBranch: preview.baseRefName,
-        mergeMethod,
-        ...(preview.taskId ?? pr.taskLink?.taskId ? { taskId: preview.taskId ?? pr.taskLink?.taskId } : {}),
-        confirmed: true,
-      });
-      if (!res.ok || !res.merged) {
-        setError(res.error || 'Pull request merge failed on GitHub.');
-        return;
-      }
-      onMerged(res);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSubmitting(false);
-    }
-  };
 
   const targetBranch = preview?.baseRefName || pr.baseRefName;
   const headBranch = preview?.headRefName || pr.headRefName;
   const headSha = preview?.headRefOid || pr.headRefOid || '';
+  const recommendation = preview?.mergeRecommendation;
 
   return (
     <div
@@ -198,7 +168,10 @@ export const MergePrConfirmModal: React.FC<Props> = ({ pr, onClose, onMerged }) 
                 {preview?.ok && (
                   <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/[0.06]">
                     <span className="text-slate-400 shrink-0">Server verification</span>
-                    <span className="text-[11.5px] text-slate-200">
+                    <span className="text-[11.5px] text-slate-200 text-right">
+                      {typeof preview.commitCount === 'number' && preview.commitCount > 0
+                        ? `${preview.commitCount} ${preview.commitCount === 1 ? 'commit' : 'commits'} · `
+                        : ''}
                       {preview.mergeableRaw || 'UNKNOWN'} · {preview.mergeStateStatus || 'UNKNOWN'}
                       {preview.reviewDecision === 'APPROVED' ? ' · Approved' : ''}
                       {preview.checks.state === 'passing'
@@ -211,31 +184,96 @@ export const MergePrConfirmModal: React.FC<Props> = ({ pr, onClose, onMerged }) 
                 )}
               </div>
 
-              {/* Allowed Merge Methods from GitHub Repo Settings */}
+              {/* Allowed Merge Methods from GitHub Repo Settings with deterministic Recommendation */}
               {preview?.ok && preview.allowedMergeMethods.length > 0 && (
-                <div className="space-y-1.5">
-                  <div className="text-[11.5px] font-medium text-slate-300">Merge method (repository settings)</div>
-                  <div className="grid gap-1.5">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11.5px] font-medium text-slate-300">
+                      Merge method (repository settings)
+                    </span>
+                    {recommendation && (
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium ${recommendationSourceBadgeClass(recommendation.source)}`}
+                      >
+                        {recommendation.sourceLabel}
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid gap-1.5" role="radiogroup" aria-label="Merge method">
                     {preview.allowedMergeMethods.map((method) => {
                       const selected = mergeMethod === method;
+                      const isRecommended = recommendation?.method === method;
                       return (
                         <button
                           key={method}
                           type="button"
+                          role="radio"
+                          aria-checked={selected}
                           disabled={submitting || !preview.canMerge}
-                          onClick={() => setMergeMethod(method)}
-                          className={`flex items-center justify-between rounded-lg border px-3 py-2 text-left text-[12px] transition-colors ${
+                          onClick={() => onSelectMethod(method)}
+                          className={`flex flex-col gap-1 rounded-lg border px-3 py-2 text-left text-[12px] transition-colors ${
                             selected
                               ? 'border-emerald-500/50 bg-emerald-500/12 text-white'
                               : 'border-white/10 bg-black/20 text-slate-300 hover:bg-white/[0.05]'
                           } disabled:opacity-50`}
                         >
-                          <span className="font-medium">{formatMergeMethodLabel(method)}</span>
-                          <span className="font-mono text-[11px] text-slate-400">{method}</span>
+                          <div className="flex items-center justify-between gap-2 w-full">
+                            <span className="inline-flex items-center gap-1.5 font-medium min-w-0">
+                              <span>{formatMergeMethodLabel(method)}</span>
+                              {isRecommended && (
+                                <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-emerald-300 shrink-0">
+                                  <Sparkles className="w-2.5 h-2.5 shrink-0" />
+                                  <span>Recommended</span>
+                                </span>
+                              )}
+                            </span>
+                            <span className="font-mono text-[11px] text-slate-400 shrink-0">{method}</span>
+                          </div>
+                          {isRecommended && recommendation?.reason && (
+                            <p className="text-[11.5px] leading-snug text-slate-300/90">
+                              {recommendation.reason}
+                            </p>
+                          )}
                         </button>
                       );
                     })}
                   </div>
+                </div>
+              )}
+
+              {/* Conscious confirmation notice when PR head SHA changed on refresh */}
+              {preview?.ok && preview.canMerge && selection.refreshedHeadChange && (
+                <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 space-y-2 text-[11.5px] text-amber-100">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="font-medium text-[12px] text-amber-200">
+                        PR head updated ({selection.refreshedHeadChange.fromSha.slice(0, 7)} →{' '}
+                        {selection.refreshedHeadChange.toSha.slice(0, 7)})
+                      </div>
+                      <p className="text-amber-200/90 leading-snug">
+                        Live status and the recommended merge method were recomputed for commit{' '}
+                        <code className="font-mono text-amber-100">
+                          {selection.refreshedHeadChange.toSha.slice(0, 7)}
+                        </code>
+                        . Confirm the updated head and merge method before merging.
+                      </p>
+                    </div>
+                  </div>
+                  <label className="flex items-center gap-2 cursor-pointer select-none pt-0.5 text-[12px] text-amber-100">
+                    <input
+                      type="checkbox"
+                      checked={selection.freshHeadAcknowledged}
+                      disabled={submitting}
+                      onChange={(e) => onToggleFreshHeadAck(e.target.checked)}
+                      className="rounded border-amber-400/50 bg-black/30 accent-emerald-500"
+                    />
+                    <span>
+                      I have reviewed updated commit{' '}
+                      <code className="font-mono">{selection.refreshedHeadChange.toSha.slice(0, 7)}</code> and
+                      selected merge method
+                    </span>
+                  </label>
                 </div>
               )}
 
@@ -281,9 +319,9 @@ export const MergePrConfirmModal: React.FC<Props> = ({ pr, onClose, onMerged }) 
           <button
             type="button"
             disabled={loading || submitting}
-            onClick={() => void loadPreview(true)}
+            onClick={onRecheck}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] text-slate-300 hover:bg-white/[0.08] transition-colors disabled:opacity-50"
-            title="Re-fetch fresh PR status from GitHub"
+            title="Re-fetch fresh PR status and merge recommendation from GitHub"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             <span>Re-check</span>
@@ -301,7 +339,7 @@ export const MergePrConfirmModal: React.FC<Props> = ({ pr, onClose, onMerged }) 
             <button
               type="button"
               disabled={!canConfirm}
-              onClick={() => void handleConfirmMerge()}
+              onClick={onConfirmMerge}
               style={canConfirm ? { backgroundColor: 'var(--accent)' } : undefined}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[12.5px] font-medium bg-emerald-600 text-primary-foreground hover:opacity-90 transition-opacity disabled:opacity-45"
             >
@@ -321,5 +359,136 @@ export const MergePrConfirmModal: React.FC<Props> = ({ pr, onClose, onMerged }) 
         </div>
       </div>
     </div>
+  );
+};
+
+export const MergePrConfirmModal: React.FC<Props> = ({ pr, onClose, onMerged }) => {
+  const [loading, setLoading] = useState(true);
+  const [preview, setPreview] = useState<PreviewMergePrResult | null>(null);
+  const [selection, setSelection] = useState<MergeModalSelectionState>(() => ({
+    selectedMethod:
+      pr.mergeEligibility?.defaultMergeMethod ?? pr.mergeEligibility?.allowedMergeMethods[0] ?? null,
+    manualSelection: false,
+    lastHeadSha: null,
+    refreshedHeadChange: null,
+    freshHeadAcknowledged: false,
+  }));
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadPreview = useCallback(
+    async (acceptFreshHead = false) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await window.commandDeck.pullRequestsPreviewMerge({
+          projectId: pr.taskLink?.projectId ?? pr.projectId,
+          prNumber: pr.number,
+          prUrl: pr.url,
+          repoSlug: pr.repoSlug,
+          ...(!acceptFreshHead && pr.headRefOid ? { expectedHeadSha: pr.headRefOid } : {}),
+          ...(!acceptFreshHead && pr.headRefName ? { expectedHeadBranch: pr.headRefName } : {}),
+          ...(!acceptFreshHead && pr.baseRefName ? { expectedBaseBranch: pr.baseRefName } : {}),
+          ...(pr.taskLink?.taskId ? { taskId: pr.taskLink.taskId } : {}),
+        });
+        setPreview(res);
+        setSelection((prev) => resolveMergeModalStateOnPreview(prev, res, pr.headRefOid));
+        if (!res.ok && res.error) {
+          setError(res.error);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [pr]
+  );
+
+  useEffect(() => {
+    void loadPreview(false);
+  }, [loadPreview]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, submitting]);
+
+  const handleSelectMethod = useCallback((method: PullRequestMergeMethod) => {
+    setSelection((prev) => ({
+      ...prev,
+      selectedMethod: method,
+      manualSelection: true,
+    }));
+  }, []);
+
+  const handleToggleFreshHeadAck = useCallback((acknowledged: boolean) => {
+    setSelection((prev) => ({
+      ...prev,
+      freshHeadAcknowledged: acknowledged,
+    }));
+  }, []);
+
+  const handleConfirmMerge = async () => {
+    const mergeMethod = selection.selectedMethod;
+    const needsFreshHeadAck = Boolean(
+      selection.refreshedHeadChange && !selection.freshHeadAcknowledged
+    );
+    if (
+      loading ||
+      submitting ||
+      !preview?.ok ||
+      !preview.canMerge ||
+      !preview.headRefOid ||
+      !mergeMethod ||
+      !preview.allowedMergeMethods.includes(mergeMethod) ||
+      needsFreshHeadAck
+    ) {
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      const res = await window.commandDeck.pullRequestsMerge({
+        projectId: pr.taskLink?.projectId ?? pr.projectId,
+        prNumber: preview.prNumber,
+        prUrl: preview.prUrl,
+        repoSlug: preview.repoSlug,
+        expectedHeadBranch: preview.headRefName,
+        expectedHeadSha: preview.headRefOid,
+        expectedBaseBranch: preview.baseRefName,
+        mergeMethod,
+        ...(preview.taskId ?? pr.taskLink?.taskId ? { taskId: preview.taskId ?? pr.taskLink?.taskId } : {}),
+        confirmed: true,
+      });
+      if (!res.ok || !res.merged) {
+        setError(res.error || 'Pull request merge failed on GitHub.');
+        return;
+      }
+      onMerged(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <MergePrConfirmModalContent
+      pr={pr}
+      loading={loading}
+      preview={preview}
+      selection={selection}
+      submitting={submitting}
+      error={error}
+      onSelectMethod={handleSelectMethod}
+      onToggleFreshHeadAck={handleToggleFreshHeadAck}
+      onRecheck={() => void loadPreview(true)}
+      onClose={onClose}
+      onConfirmMerge={() => void handleConfirmMerge()}
+    />
   );
 };

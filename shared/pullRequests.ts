@@ -141,7 +141,69 @@ export interface RepoMergeCapabilities {
   viewerCanMerge: boolean;
   isArchived: boolean;
   allowedMergeMethods: PullRequestMergeMethod[];
+  /** Explicit GitHub viewer/repo default preference when returned by GitHub and allowed. */
+  viewerDefaultMergeMethod?: PullRequestMergeMethod;
   defaultMergeMethod?: PullRequestMergeMethod;
+}
+
+export interface PullRequestCommitEvidence {
+  oid: string;
+  messageHeadline: string;
+  messageBody?: string;
+  parentCount: number;
+  additions?: number;
+  deletions?: number;
+}
+
+export interface PullRequestFileEvidence {
+  path: string;
+  additions?: number;
+  deletions?: number;
+}
+
+export interface PullRequestMergeEvidence {
+  /** Exact PR head SHA these commits/files were read for. */
+  headRefOid: string;
+  baseRefName?: string;
+  commitCount: number;
+  commits: PullRequestCommitEvidence[];
+  additions?: number;
+  deletions?: number;
+  changedFiles?: number;
+  files?: PullRequestFileEvidence[];
+  /** True only when the linked Chud Code task passed independent review for this exact PR head commit. */
+  linkedTaskReviewedHead?: boolean;
+  linkedTaskId?: string;
+  reviewRoundCount?: number;
+}
+
+export type MergeMethodRecommendationSource =
+  | 'repo_policy'
+  | 'heuristic'
+  | 'viewer_default'
+  | 'fallback';
+
+export interface MergeMethodRecommendation {
+  /** Always one of the repository-allowed merge methods. */
+  method: PullRequestMergeMethod;
+  /** Distinguishes real repo policy / viewer preference vs deterministic commit-history heuristics vs neutral fallback. */
+  source: MergeMethodRecommendationSource;
+  /** Short UI label naming the basis (Repository policy, Commit history, Repo default, Available default). */
+  sourceLabel: string;
+  /** Short, concrete, honest explanation grounded in observed policy or exact-head evidence. */
+  reason: string;
+  /** Exact head SHA this recommendation was computed for. */
+  headRefOid?: string;
+  /** Set when commit-history heuristics favored a method disabled by repository policy. */
+  preferredMethodDisallowed?: PullRequestMergeMethod;
+}
+
+export interface MergeModalSelectionState {
+  selectedMethod: PullRequestMergeMethod | null;
+  manualSelection: boolean;
+  lastHeadSha: string | null;
+  refreshedHeadChange: { fromSha: string; toSha: string } | null;
+  freshHeadAcknowledged: boolean;
 }
 
 export interface PullRequestMergeEligibility {
@@ -269,7 +331,10 @@ export interface PreviewMergePrResult {
   reviewDecision?: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | '' | null;
   checks: PullRequestChecksSummary;
   allowedMergeMethods: PullRequestMergeMethod[];
+  viewerDefaultMergeMethod?: PullRequestMergeMethod;
   defaultMergeMethod?: PullRequestMergeMethod;
+  mergeRecommendation?: MergeMethodRecommendation;
+  commitCount?: number;
   viewerPermission?: string;
   taskId?: string;
   fetchedAt: string;
@@ -769,11 +834,11 @@ export function parseGhRepoCapabilities(raw: unknown): RepoMergeCapabilities | n
 
   const rawDefault =
     typeof rec.viewerDefaultMergeMethod === 'string' ? rec.viewerDefaultMergeMethod.trim().toUpperCase() : '';
-  let defaultMergeMethod: PullRequestMergeMethod | undefined;
-  if (rawDefault === 'MERGE' && allowedMergeMethods.includes('merge')) defaultMergeMethod = 'merge';
-  else if (rawDefault === 'SQUASH' && allowedMergeMethods.includes('squash')) defaultMergeMethod = 'squash';
-  else if (rawDefault === 'REBASE' && allowedMergeMethods.includes('rebase')) defaultMergeMethod = 'rebase';
-  else defaultMergeMethod = allowedMergeMethods[0];
+  let viewerDefaultMergeMethod: PullRequestMergeMethod | undefined;
+  if (rawDefault === 'MERGE' && allowedMergeMethods.includes('merge')) viewerDefaultMergeMethod = 'merge';
+  else if (rawDefault === 'SQUASH' && allowedMergeMethods.includes('squash')) viewerDefaultMergeMethod = 'squash';
+  else if (rawDefault === 'REBASE' && allowedMergeMethods.includes('rebase')) viewerDefaultMergeMethod = 'rebase';
+  const defaultMergeMethod: PullRequestMergeMethod | undefined = viewerDefaultMergeMethod ?? allowedMergeMethods[0];
 
   const viewerCanMerge = !isArchived && AUTHORIZED_MERGE_PERMISSIONS.has(viewerPermission);
 
@@ -782,7 +847,442 @@ export function parseGhRepoCapabilities(raw: unknown): RepoMergeCapabilities | n
     viewerCanMerge,
     isArchived,
     allowedMergeMethods,
+    ...(viewerDefaultMergeMethod ? { viewerDefaultMergeMethod } : {}),
     ...(defaultMergeMethod ? { defaultMergeMethod } : {}),
+  };
+}
+
+/**
+ * Parses read-only GitHub GraphQL PR commit/file evidence bound to the exact PR head SHA.
+ * Returns null whenever required head/commit fields are absent or malformed so callers degrade
+ * honestly to neutral repo default rather than inventing certainty.
+ */
+export function parseGhPrMergeEvidence(raw: unknown): PullRequestMergeEvidence | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const root = raw as Record<string, unknown>;
+  if (Array.isArray(root.errors) && root.errors.length > 0) return null;
+
+  let prNode: Record<string, unknown> | null = null;
+  if (root.data && typeof root.data === 'object' && !Array.isArray(root.data)) {
+    const repo = (root.data as Record<string, unknown>).repository;
+    if (!repo || typeof repo !== 'object' || Array.isArray(repo)) return null;
+    const pr = (repo as Record<string, unknown>).pullRequest;
+    if (!pr || typeof pr !== 'object' || Array.isArray(pr)) return null;
+    prNode = pr as Record<string, unknown>;
+  } else if ('headRefOid' in root && 'commits' in root) {
+    prNode = root;
+  }
+  if (!prNode) return null;
+
+  const headRefOid = typeof prNode.headRefOid === 'string' ? prNode.headRefOid.trim() : '';
+  if (!SHA_RE.test(headRefOid)) return null;
+
+  const commitsConn = prNode.commits;
+  if (!commitsConn || typeof commitsConn !== 'object' || Array.isArray(commitsConn)) return null;
+  const commitsRec = commitsConn as Record<string, unknown>;
+  const totalCount = typeof commitsRec.totalCount === 'number' ? commitsRec.totalCount : Number(commitsRec.totalCount);
+  if (!Number.isInteger(totalCount) || totalCount <= 0) return null;
+  if (!Array.isArray(commitsRec.nodes) || commitsRec.nodes.length === 0) return null;
+
+  const commits: PullRequestCommitEvidence[] = [];
+  for (const node of commitsRec.nodes) {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) continue;
+    const nodeRec = node as Record<string, unknown>;
+    const commitObj =
+      nodeRec.commit && typeof nodeRec.commit === 'object' && !Array.isArray(nodeRec.commit)
+        ? (nodeRec.commit as Record<string, unknown>)
+        : nodeRec;
+    const oid = typeof commitObj.oid === 'string' ? commitObj.oid.trim() : '';
+    if (!SHA_RE.test(oid)) continue;
+    const messageHeadline =
+      typeof commitObj.messageHeadline === 'string' ? commitObj.messageHeadline.trim() : '';
+    const messageBody =
+      typeof commitObj.messageBody === 'string' && commitObj.messageBody.trim()
+        ? commitObj.messageBody.trim()
+        : undefined;
+    const parentsRec =
+      commitObj.parents && typeof commitObj.parents === 'object' && !Array.isArray(commitObj.parents)
+        ? (commitObj.parents as Record<string, unknown>)
+        : null;
+    const rawParentCount =
+      typeof parentsRec?.totalCount === 'number'
+        ? parentsRec.totalCount
+        : typeof commitObj.parentCount === 'number'
+          ? commitObj.parentCount
+          : 1;
+    const parentCount = Number.isInteger(rawParentCount) && rawParentCount >= 0 ? rawParentCount : 1;
+    const additions =
+      typeof commitObj.additions === 'number' && Number.isFinite(commitObj.additions) && commitObj.additions >= 0
+        ? commitObj.additions
+        : undefined;
+    const deletions =
+      typeof commitObj.deletions === 'number' && Number.isFinite(commitObj.deletions) && commitObj.deletions >= 0
+        ? commitObj.deletions
+        : undefined;
+    commits.push({
+      oid,
+      messageHeadline,
+      ...(messageBody ? { messageBody } : {}),
+      parentCount,
+      ...(additions !== undefined ? { additions } : {}),
+      ...(deletions !== undefined ? { deletions } : {}),
+    });
+  }
+  if (commits.length === 0) return null;
+
+  let files: PullRequestFileEvidence[] | undefined;
+  const filesConn = prNode.files;
+  if (filesConn && typeof filesConn === 'object' && !Array.isArray(filesConn)) {
+    const fileNodes = (filesConn as Record<string, unknown>).nodes;
+    if (Array.isArray(fileNodes)) {
+      const parsedFiles: PullRequestFileEvidence[] = [];
+      for (const f of fileNodes) {
+        if (!f || typeof f !== 'object' || Array.isArray(f)) continue;
+        const fr = f as Record<string, unknown>;
+        const filePath = typeof fr.path === 'string' ? fr.path.trim() : '';
+        if (!filePath) continue;
+        const additions =
+          typeof fr.additions === 'number' && Number.isFinite(fr.additions) && fr.additions >= 0
+            ? fr.additions
+            : undefined;
+        const deletions =
+          typeof fr.deletions === 'number' && Number.isFinite(fr.deletions) && fr.deletions >= 0
+            ? fr.deletions
+            : undefined;
+        parsedFiles.push({
+          path: filePath,
+          ...(additions !== undefined ? { additions } : {}),
+          ...(deletions !== undefined ? { deletions } : {}),
+        });
+      }
+      if (parsedFiles.length > 0) files = parsedFiles;
+    }
+  }
+
+  const baseRefName =
+    typeof prNode.baseRefName === 'string' && prNode.baseRefName.trim() ? prNode.baseRefName.trim() : undefined;
+  const additions =
+    typeof prNode.additions === 'number' && Number.isFinite(prNode.additions) && prNode.additions >= 0
+      ? prNode.additions
+      : undefined;
+  const deletions =
+    typeof prNode.deletions === 'number' && Number.isFinite(prNode.deletions) && prNode.deletions >= 0
+      ? prNode.deletions
+      : undefined;
+  const changedFiles =
+    typeof prNode.changedFiles === 'number' && Number.isFinite(prNode.changedFiles) && prNode.changedFiles >= 0
+      ? prNode.changedFiles
+      : undefined;
+
+  return {
+    headRefOid,
+    ...(baseRefName ? { baseRefName } : {}),
+    commitCount: totalCount,
+    commits,
+    ...(additions !== undefined ? { additions } : {}),
+    ...(deletions !== undefined ? { deletions } : {}),
+    ...(changedFiles !== undefined ? { changedFiles } : {}),
+    ...(files ? { files } : {}),
+  };
+}
+
+const MIGRATION_FILE_RE =
+  /(?:^|\/)(?:migrations?|prisma\/migrations|supabase\/migrations|alembic\/versions|db\/migrate|flyway|liquibase)\/|\.sql$/i;
+const EXPLICIT_ITERATIVE_COMMIT_RE = /^(?:fixup!|squash!|amend!|wip\b|\[wip\]|tmp\b|temp\b)/i;
+const SUBSTANTIVE_CHURN_THRESHOLD = 15;
+const TINY_CHURN_THRESHOLD = 10;
+
+export interface RecommendPrMergeMethodInput {
+  allowedMergeMethods: readonly PullRequestMergeMethod[];
+  viewerDefaultMergeMethod?: PullRequestMergeMethod;
+  headRefOid?: string;
+  baseRefName?: string;
+  evidence?: PullRequestMergeEvidence | null;
+}
+
+/**
+ * Deterministically recommends a repository-allowed GitHub merge method using:
+ * 1. Repository-enforced single-method policy first (distinct from viewer preference and heuristics).
+ * 2. Read-only commit/file/task evidence bound to the exact fresh PR head SHA (no title-guessing).
+ * 3. Honest neutral fallback to GitHub's viewer/repo default (or first allowed method) when evidence is missing or neutral.
+ */
+export function recommendPrMergeMethod(
+  input: RecommendPrMergeMethodInput
+): MergeMethodRecommendation | undefined {
+  const allowedList = input.allowedMergeMethods.filter(isPullRequestMergeMethod);
+  if (allowedList.length === 0) return undefined;
+  const allowed = new Set<PullRequestMergeMethod>(allowedList);
+  const headRefOid = input.headRefOid?.trim() || undefined;
+  const baseLabel = input.baseRefName?.trim() || 'target branch';
+  const viewerDefault =
+    input.viewerDefaultMergeMethod && allowed.has(input.viewerDefaultMergeMethod)
+      ? input.viewerDefaultMergeMethod
+      : undefined;
+
+  // 1. Repository-enforced single allowed method always wins and is labeled honestly as policy.
+  if (allowedList.length === 1) {
+    return {
+      method: allowedList[0]!,
+      source: 'repo_policy',
+      sourceLabel: 'Repository policy',
+      reason: 'Only merge method enabled by repository settings.',
+      ...(headRefOid ? { headRefOid } : {}),
+    };
+  }
+
+  const neutralFallback = (context?: string): MergeMethodRecommendation => {
+    if (viewerDefault) {
+      return {
+        method: viewerDefault,
+        source: 'viewer_default',
+        sourceLabel: 'Repo default',
+        reason: context
+          ? `${context}; using repository default preference.`
+          : 'Using repository default merge preference.',
+        ...(headRefOid ? { headRefOid } : {}),
+      };
+    }
+    return {
+      method: allowedList[0]!,
+      source: 'fallback',
+      sourceLabel: 'Available default',
+      reason: context
+        ? `${context}; using the first repository-allowed method.`
+        : 'Using the first repository-allowed merge method.',
+      ...(headRefOid ? { headRefOid } : {}),
+    };
+  };
+
+  // 2. Verify exact-head binding before applying any commit-history heuristic.
+  const ev = input.evidence;
+  if (!ev || ev.commitCount <= 0 || ev.commits.length === 0) {
+    return neutralFallback('Commit history details were not available');
+  }
+  const tipCommit = ev.commits[ev.commits.length - 1];
+  if (
+    headRefOid &&
+    (ev.headRefOid.toLowerCase() !== headRefOid.toLowerCase() ||
+      !tipCommit ||
+      tipCommit.oid.toLowerCase() !== headRefOid.toLowerCase())
+  ) {
+    return neutralFallback('Commit history did not match the current head SHA');
+  }
+
+  const commitCount = ev.commitCount;
+  const commits = ev.commits;
+  const hasMergeCommits = commits.some((c) => c.parentCount > 1);
+  const hasExplicitIterative = commits.some((c) => EXPLICIT_ITERATIVE_COMMIT_RE.test(c.messageHeadline.trim()));
+  const hasCommitDiffStats = commits.every(
+    (c) => typeof c.additions === 'number' && typeof c.deletions === 'number'
+  );
+  const commitChurns = hasCommitDiffStats
+    ? commits.map((c) => (c.additions ?? 0) + (c.deletions ?? 0))
+    : [];
+  const substantiveCount = hasCommitDiffStats
+    ? commitChurns.filter((n) => n >= SUBSTANTIVE_CHURN_THRESHOLD).length
+    : 0;
+  const tinyCount = hasCommitDiffStats
+    ? commitChurns.filter((n) => n < TINY_CHURN_THRESHOLD).length
+    : 0;
+  const hasMigrationFiles = Boolean(ev.files?.some((f) => MIGRATION_FILE_RE.test(f.path)));
+  const linkedReviewed = ev.linkedTaskReviewedHead === true;
+  const taskTag = linkedReviewed && ev.linkedTaskId ? ev.linkedTaskId : undefined;
+
+  // Rule A: Shared history / merge commits inside PR branch -> preserve ancestry with merge commit if allowed.
+  if (hasMergeCommits) {
+    if (allowed.has('merge')) {
+      return {
+        method: 'merge',
+        source: 'heuristic',
+        sourceLabel: 'Commit history',
+        reason: `${commitCount} ${commitCount === 1 ? 'commit includes' : 'commits include'} merge history; a merge commit preserves shared branch ancestry.`,
+        ...(headRefOid ? { headRefOid } : {}),
+      };
+    }
+    if (allowed.has('squash')) {
+      return {
+        method: 'squash',
+        source: 'heuristic',
+        sourceLabel: 'Commit history',
+        reason: `${commitCount} commits include merge history and merge commits are disabled by repo policy; squash avoids replaying merge commits.`,
+        preferredMethodDisallowed: 'merge',
+        ...(headRefOid ? { headRefOid } : {}),
+      };
+    }
+    return neutralFallback('Merge commits are disabled by repository settings');
+  }
+
+  // Rule B: Single linear commit -> squash if allowed, else rebase if allowed (avoids unnecessary merge bubble).
+  if (commitCount === 1) {
+    if (allowed.has('squash')) {
+      return {
+        method: 'squash',
+        source: 'heuristic',
+        sourceLabel: 'Commit history',
+        reason: `Single commit on this PR; squash lands it as one clean commit on ${baseLabel}.`,
+        ...(headRefOid ? { headRefOid } : {}),
+      };
+    }
+    if (allowed.has('rebase')) {
+      return {
+        method: 'rebase',
+        source: 'heuristic',
+        sourceLabel: 'Commit history',
+        reason: `Single linear commit and squash is disabled; rebase lands it cleanly on ${baseLabel}.`,
+        preferredMethodDisallowed: 'squash',
+        ...(headRefOid ? { headRefOid } : {}),
+      };
+    }
+    return neutralFallback('Single commit on this PR');
+  }
+
+  // Rule C: Clearly iterative multi-commit PR (explicit WIP/fixup markers, 1 main + tiny <10-line tweaks, or many small commits).
+  const oneMainPlusTinyFollowups =
+    hasCommitDiffStats &&
+    !(linkedReviewed && hasMigrationFiles) &&
+    substantiveCount === 1 &&
+    tinyCount === commits.length - 1;
+  const manySmallIterative =
+    hasCommitDiffStats && commitCount >= 5 && tinyCount >= Math.ceil(commits.length * 0.6);
+
+  if (hasExplicitIterative || oneMainPlusTinyFollowups || manySmallIterative) {
+    if (allowed.has('squash')) {
+      const reason = hasExplicitIterative
+        ? `${commitCount} commits include WIP/fixup commits; squash combines them into one clean commit.`
+        : oneMainPlusTinyFollowups
+          ? `${commitCount} commits (1 main change + ${tinyCount} small follow-up ${tinyCount === 1 ? 'commit' : 'commits'}); squash keeps ${baseLabel} history clean.`
+          : `${commitCount} small iterative commits; squash combines them into one clean commit.`;
+      return {
+        method: 'squash',
+        source: 'heuristic',
+        sourceLabel: 'Commit history',
+        reason,
+        ...(headRefOid ? { headRefOid } : {}),
+      };
+    }
+    if (allowed.has('merge')) {
+      return {
+        method: 'merge',
+        source: 'heuristic',
+        sourceLabel: 'Commit history',
+        reason: `${commitCount} iterative commits and squash is disabled by repo policy; a merge commit keeps the PR grouped cleanly.`,
+        preferredMethodDisallowed: 'squash',
+        ...(headRefOid ? { headRefOid } : {}),
+      };
+    }
+    return neutralFallback(`${commitCount} iterative commits and squash is disabled`);
+  }
+
+  // Rule D: Multiple substantive distinct commits / linked reviewed task / migration changes -> preserve ancestry.
+  const hasDistinctSubstantiveCommits =
+    (hasCommitDiffStats && substantiveCount >= 2) ||
+    (linkedReviewed && commitCount <= 4 && (!hasCommitDiffStats || substantiveCount >= 2 || hasMigrationFiles));
+
+  if (hasDistinctSubstantiveCommits) {
+    const countPart =
+      hasCommitDiffStats && substantiveCount >= 2
+        ? substantiveCount === commitCount
+          ? `${commitCount} substantive commits`
+          : `${commitCount} commits (${substantiveCount} substantive)`
+        : `${commitCount} commits`;
+    const contextPart =
+      taskTag && hasMigrationFiles
+        ? ` on reviewed task ${taskTag} touching migration files`
+        : taskTag
+          ? ` on reviewed task ${taskTag}`
+          : hasMigrationFiles
+            ? ' touching migration files'
+            : '';
+    const fact = `${countPart}${contextPart}`;
+
+    if (allowed.has('merge')) {
+      return {
+        method: 'merge',
+        source: 'heuristic',
+        sourceLabel: 'Commit history',
+        reason: `${fact}; a merge commit preserves distinct commit ancestry.`,
+        ...(headRefOid ? { headRefOid } : {}),
+      };
+    }
+    if (allowed.has('rebase') && commitCount <= 6) {
+      return {
+        method: 'rebase',
+        source: 'heuristic',
+        sourceLabel: 'Commit history',
+        reason: `${fact} and merge commits are disabled; rebase preserves each linear commit.`,
+        preferredMethodDisallowed: 'merge',
+        ...(headRefOid ? { headRefOid } : {}),
+      };
+    }
+    return neutralFallback(`${fact} and ancestry-preserving merge is disabled`);
+  }
+
+  // Rule E: Ambiguous or insufficient diff evidence -> never guess from commit titles; fall back honestly.
+  return neutralFallback(`${commitCount} commits with no strong history signal`);
+}
+
+/**
+ * Computes the next Merge PR modal selection & head-refresh confirmation state when a fresh preview arrives:
+ * - Preselects the recommended method on initial preview and whenever the PR head SHA changes.
+ * - Preserves a manual method choice on an unchanged head SHA (as long as the method remains allowed).
+ * - Requires conscious acknowledgment whenever the PR head SHA changes compared to the previously viewed/opened commit.
+ */
+export function resolveMergeModalStateOnPreview(
+  prev: MergeModalSelectionState,
+  preview: PreviewMergePrResult,
+  initialPrHeadSha?: string
+): MergeModalSelectionState {
+  const recommended: PullRequestMergeMethod | null =
+    (preview.mergeRecommendation?.method &&
+    preview.allowedMergeMethods.includes(preview.mergeRecommendation.method)
+      ? preview.mergeRecommendation.method
+      : null) ??
+    (preview.defaultMergeMethod && preview.allowedMergeMethods.includes(preview.defaultMergeMethod)
+      ? preview.defaultMergeMethod
+      : null) ??
+    preview.allowedMergeMethods[0] ??
+    null;
+
+  const nextHead = preview.headRefOid?.trim() || null;
+  const initialHead = initialPrHeadSha?.trim() || null;
+
+  // First preview load in this modal lifecycle
+  if (!prev.lastHeadSha) {
+    const driftedFromRow = Boolean(
+      initialHead && nextHead && initialHead.toLowerCase() !== nextHead.toLowerCase()
+    );
+    return {
+      selectedMethod: recommended,
+      manualSelection: false,
+      lastHeadSha: nextHead,
+      refreshedHeadChange: driftedFromRow ? { fromSha: initialHead!, toSha: nextHead! } : null,
+      freshHeadAcknowledged: false,
+    };
+  }
+
+  const headChanged = Boolean(nextHead && prev.lastHeadSha.toLowerCase() !== nextHead.toLowerCase());
+  if (headChanged) {
+    return {
+      selectedMethod: recommended,
+      manualSelection: false,
+      lastHeadSha: nextHead,
+      refreshedHeadChange: { fromSha: prev.lastHeadSha, toSha: nextHead! },
+      freshHeadAcknowledged: false,
+    };
+  }
+
+  // Unchanged head SHA: never override the user's explicit manual method choice if still allowed.
+  const keepManual = Boolean(
+    prev.manualSelection &&
+      prev.selectedMethod &&
+      preview.allowedMergeMethods.includes(prev.selectedMethod)
+  );
+  return {
+    selectedMethod: keepManual ? prev.selectedMethod : recommended,
+    manualSelection: keepManual,
+    lastHeadSha: nextHead ?? prev.lastHeadSha,
+    refreshedHeadChange: prev.refreshedHeadChange,
+    freshHeadAcknowledged: prev.freshHeadAcknowledged,
   };
 }
 
