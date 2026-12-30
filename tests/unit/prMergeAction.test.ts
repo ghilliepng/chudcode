@@ -78,7 +78,7 @@ function makeGraphQlQueueResponse(opts: {
 function makeRawPr(overrides: Record<string, unknown> = {}) {
   return {
     number: 25,
-    url: 'https://github.com/team/spindle/pull/25',
+    url: 'https://github.com/team/acme/pull/25',
     title: 'SPD-025: Shader cache eviction',
     state: 'OPEN',
     isDraft: false,
@@ -96,10 +96,10 @@ function makeRawPr(overrides: Record<string, unknown> = {}) {
 
 function makeProject(overrides: Partial<Project> = {}): Project {
   return {
-    id: 'proj-spindle',
-    name: 'spindle',
-    displayName: 'Spindle',
-    path: 'C:/mock/spindle',
+    id: 'proj-acme',
+    name: 'acme',
+    displayName: 'Acme',
+    path: 'C:/mock/acme',
     gitWorkflowMode: 'collaborative-pr',
     collapsed: false,
     addedAt: 1,
@@ -110,7 +110,7 @@ function makeProject(overrides: Partial<Project> = {}): Project {
 function makeSession(overrides: Partial<Session> = {}): Session {
   return {
     id: 'worker-spd-025',
-    projectId: 'proj-spindle',
+    projectId: 'proj-acme',
     title: 'SPD-025: Shader cache eviction',
     provider: 'claude',
     model: 'claude-sonnet-5-6',
@@ -123,12 +123,12 @@ function makeSession(overrides: Partial<Session> = {}): Session {
     totalCostUsd: 0,
     totalInputTokens: 0,
     totalOutputTokens: 0,
-    cwd: 'C:/mock/spindle/.claude/worktrees/spd-025',
+    cwd: 'C:/mock/acme/.claude/worktrees/spd-025',
     worktree: {
-      path: 'C:/mock/spindle/.claude/worktrees/spd-025',
+      path: 'C:/mock/acme/.claude/worktrees/spd-025',
       branch: 'feat/spd-025-shader-cache',
       baseRef: 'master',
-      repoRoot: 'C:/mock/spindle',
+      repoRoot: 'C:/mock/acme',
     },
     roadmapTask: { id: 'SPD-025', role: 'worker' },
     ...overrides,
@@ -386,7 +386,7 @@ describe('strict fail-closed PR merge eligibility & response parsers', () => {
           updatedAt: '2026-12-23T22:00:00Z',
           workerId: 'worker-spd-025',
           prNumber: 25,
-          prUrl: 'https://github.com/team/spindle/pull/25',
+          prUrl: 'https://github.com/team/acme/pull/25',
           headBranch: 'feat/spd-025-shader-cache',
           baseBranch: 'master',
           conflictHeadOid: HEAD_SHA,
@@ -423,19 +423,19 @@ describe('host-only direct PR merge preview, execution, revalidation, and roadma
       readFile: async () => null,
       runGit: async (_cwd, args) => {
         if (args[0] === 'rev-parse') return { stdout: '.git\n', stderr: '' };
-        return { stdout: 'https://github.com/team/spindle.git\n', stderr: '' };
+        return { stdout: 'https://github.com/team/acme.git\n', stderr: '' };
       },
       runGh: async (_cwd, args) => {
         if (args[0] === 'pr' && args[1] === 'list') {
           return {
             stdout: JSON.stringify([
-              makeRawPr({ number: 26, url: 'https://github.com/team/spindle/pull/26', mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' }),
-              makeRawPr({ number: 27, url: 'https://github.com/team/spindle/pull/27', mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' }),
-              makeRawPr({ number: 28, url: 'https://github.com/team/spindle/pull/28', baseRefName: 'main' }),
-              makeRawPr({ number: 29, url: 'https://github.com/team/spindle/pull/29', baseRefName: 'release' }),
+              makeRawPr({ number: 26, url: 'https://github.com/team/acme/pull/26', mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' }),
+              makeRawPr({ number: 27, url: 'https://github.com/team/acme/pull/27', mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' }),
+              makeRawPr({ number: 28, url: 'https://github.com/team/acme/pull/28', baseRefName: 'main' }),
+              makeRawPr({ number: 29, url: 'https://github.com/team/acme/pull/29', baseRefName: 'release' }),
               makeRawPr({
                 number: 30,
-                url: 'https://github.com/team/spindle/pull/30',
+                url: 'https://github.com/team/acme/pull/30',
                 statusCheckRollup: [{ status: 'IN_PROGRESS', conclusion: '' }],
               }),
             ]),
@@ -445,7 +445,7 @@ describe('host-only direct PR merge preview, execution, revalidation, and roadma
         if (args[0] === 'pr' && args[1] === 'view' && args[2] === '26') {
           return {
             stdout: JSON.stringify(
-              makeRawPr({ number: 26, url: 'https://github.com/team/spindle/pull/26', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN' })
+              makeRawPr({ number: 26, url: 'https://github.com/team/acme/pull/26', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN' })
             ),
             stderr: '',
           };
@@ -453,7 +453,7 @@ describe('host-only direct PR merge preview, execution, revalidation, and roadma
         if (args[0] === 'pr' && args[1] === 'view' && args[2] === '27') {
           return {
             stdout: JSON.stringify(
-              makeRawPr({ number: 27, url: 'https://github.com/team/spindle/pull/27', mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' })
+              makeRawPr({ number: 27, url: 'https://github.com/team/acme/pull/27', mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' })
             ),
             stderr: '',
           };
@@ -509,13 +509,13 @@ describe('host-only direct PR merge preview, execution, revalidation, and roadma
 
   it('executes confirmed direct-only REST PUT merge with exact sha and merge_method, never calls gh pr merge, and marks linked roadmap task merged/done only after confirmed merged:true', async () => {
     const dir = tempDir('pr-merge-happy');
-    const root = path.join(dir, 'spindle');
+    const root = path.join(dir, 'acme');
     const workerDir = path.join(root, '.claude', 'worktrees', 'spd-025');
     const stateDir = path.join(dir, 'state');
     fs.mkdirSync(stateDir, { recursive: true });
 
     await runGit(dir, 'init', '-b', 'master', root);
-    await runGit(root, 'remote', 'add', 'origin', 'https://github.com/team/spindle.git');
+    await runGit(root, 'remote', 'add', 'origin', 'https://github.com/team/acme.git');
     fs.writeFileSync(path.join(root, 'cache.ts'), 'export const a = 1;\n');
     await runGit(root, 'add', 'cache.ts');
     await runGit(root, ...AUTHOR, 'commit', '-m', 'seed');
@@ -544,7 +544,7 @@ describe('host-only direct PR merge preview, execution, revalidation, and roadma
       linkedThreadId: 'worker-spd-025',
       reviewedCommit: exactSha,
       pullRequest: {
-        url: 'https://github.com/team/spindle/pull/25',
+        url: 'https://github.com/team/acme/pull/25',
         number: 25,
         title: 'SPD-025: Shader cache eviction',
         commit: exactSha,
@@ -656,8 +656,8 @@ describe('host-only direct PR merge preview, execution, revalidation, and roadma
     const preview = await service.previewMergePullRequest({
       projectId: project.id,
       prNumber: 25,
-      prUrl: 'https://github.com/team/spindle/pull/25',
-      repoSlug: 'team/spindle',
+      prUrl: 'https://github.com/team/acme/pull/25',
+      repoSlug: 'team/acme',
       expectedHeadSha: exactSha,
       expectedHeadBranch: 'feat/spd-025-shader-cache',
       expectedBaseBranch: 'master',
@@ -675,8 +675,8 @@ describe('host-only direct PR merge preview, execution, revalidation, and roadma
     const badMethod = await service.mergePullRequest({
       projectId: project.id,
       prNumber: 25,
-      prUrl: 'https://github.com/team/spindle/pull/25',
-      repoSlug: 'team/spindle',
+      prUrl: 'https://github.com/team/acme/pull/25',
+      repoSlug: 'team/acme',
       expectedHeadBranch: 'feat/spd-025-shader-cache',
       expectedHeadSha: exactSha,
       expectedBaseBranch: 'master',
@@ -692,8 +692,8 @@ describe('host-only direct PR merge preview, execution, revalidation, and roadma
     const res = await service.mergePullRequest({
       projectId: project.id,
       prNumber: 25,
-      prUrl: 'https://github.com/team/spindle/pull/25',
-      repoSlug: 'team/spindle',
+      prUrl: 'https://github.com/team/acme/pull/25',
+      repoSlug: 'team/acme',
       expectedHeadBranch: 'feat/spd-025-shader-cache',
       expectedHeadSha: exactSha,
       expectedBaseBranch: 'master',
@@ -715,7 +715,7 @@ describe('host-only direct PR merge preview, execution, revalidation, and roadma
       'Accept: application/vnd.github+json',
       '-H',
       'X-GitHub-Api-Version: 2022-11-28',
-      'repos/team/spindle/pulls/25/merge',
+      'repos/team/acme/pulls/25/merge',
       '-f',
       `sha=${exactSha}`,
       '-f',
@@ -738,8 +738,8 @@ describe('host-only direct PR merge preview, execution, revalidation, and roadma
     const secondAttempt = await service.mergePullRequest({
       projectId: project.id,
       prNumber: 25,
-      prUrl: 'https://github.com/team/spindle/pull/25',
-      repoSlug: 'team/spindle',
+      prUrl: 'https://github.com/team/acme/pull/25',
+      repoSlug: 'team/acme',
       expectedHeadBranch: 'feat/spd-025-shader-cache',
       expectedHeadSha: exactSha,
       expectedBaseBranch: 'master',
@@ -823,7 +823,7 @@ describe('host-only direct PR merge preview, execution, revalidation, and roadma
                 status: 'in-progress',
                 phase: 'awaiting remote review',
                 pullRequest: {
-                  url: 'https://github.com/team/spindle/pull/25',
+                  url: 'https://github.com/team/acme/pull/25',
                   number: 25,
                   commit: HEAD_SHA,
                   headOid: HEAD_SHA,
@@ -856,7 +856,7 @@ describe('host-only direct PR merge preview, execution, revalidation, and roadma
         },
         runGit: async (_cwd, args) => {
           if (args[0] === 'rev-parse') return { stdout: '.git\n', stderr: '' };
-          return { stdout: 'https://github.com/team/spindle.git\n', stderr: '' };
+          return { stdout: 'https://github.com/team/acme.git\n', stderr: '' };
         },
         runGh: async (_cwd, args) => {
           if (args[0] === 'repo' && args[1] === 'view') {
@@ -894,8 +894,8 @@ describe('host-only direct PR merge preview, execution, revalidation, and roadma
       const res = await service.mergePullRequest({
         projectId: project.id,
         prNumber: 25,
-        prUrl: 'https://github.com/team/spindle/pull/25',
-        repoSlug: 'team/spindle',
+        prUrl: 'https://github.com/team/acme/pull/25',
+        repoSlug: 'team/acme',
         expectedHeadBranch: 'feat/spd-025-shader-cache',
         expectedHeadSha: HEAD_SHA,
         expectedBaseBranch: 'master',
@@ -940,7 +940,7 @@ describe('host-only direct PR merge preview, execution, revalidation, and roadma
       readFile: async () => null,
       runGit: async (_cwd, args) => {
         if (args[0] === 'rev-parse') return { stdout: '.git\n', stderr: '' };
-        return { stdout: 'https://github.com/team/spindle.git\n', stderr: '' };
+        return { stdout: 'https://github.com/team/acme.git\n', stderr: '' };
       },
       runGh: async (_cwd, args) => {
         if (args[0] === 'repo' && args[1] === 'view') {
@@ -978,8 +978,8 @@ describe('host-only direct PR merge preview, execution, revalidation, and roadma
     const baseReq = {
       projectId: project.id,
       prNumber: 25,
-      prUrl: 'https://github.com/team/spindle/pull/25',
-      repoSlug: 'team/spindle',
+      prUrl: 'https://github.com/team/acme/pull/25',
+      repoSlug: 'team/acme',
       expectedHeadBranch: 'feat/spd-025-shader-cache',
       expectedHeadSha: HEAD_SHA,
       expectedBaseBranch: 'master',
@@ -1092,7 +1092,7 @@ describe('host-only direct PR merge preview, execution, revalidation, and roadma
       readFile: async () => null,
       runGit: async (_cwd, args) => {
         if (args[0] === 'rev-parse') return { stdout: '.git\n', stderr: '' };
-        return { stdout: 'https://github.com/team/spindle.git\n', stderr: '' };
+        return { stdout: 'https://github.com/team/acme.git\n', stderr: '' };
       },
       runGh: async (_cwd, args) => {
         if (args[0] === 'repo' && args[1] === 'view') {

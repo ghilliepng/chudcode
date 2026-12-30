@@ -101,7 +101,7 @@ async function setupBlockedConflictTask(opts: {
   quota?: Record<string, number>;
 } = {}): Promise<MockConflictTaskEnv> {
   const temp = await mkdtemp(joinSafe(tmpdir(), 'chud-cr-repair-'));
-  const root = path.join(temp, 'spindle');
+  const root = path.join(temp, 'acme');
   const taskId = opts.taskId ?? 'SPD-024';
   const prNumber = opts.prNumber ?? 11;
   const headBranch = opts.headBranch ?? `feat/${taskId.toLowerCase()}-branch`;
@@ -115,7 +115,7 @@ async function setupBlockedConflictTask(opts: {
   const approvalsFile = path.join(temp, 'roadmap-approvals.json');
 
   await git(temp, 'init', '-b', 'master', root);
-  await git(root, 'remote', 'add', 'origin', 'https://github.com/team/spindle.git');
+  await git(root, 'remote', 'add', 'origin', 'https://github.com/team/acme.git');
   await writeFile(path.join(root, fileName), 'export const v = 0;\n');
   await git(root, 'add', fileName);
   await git(root, ...AUTHOR, 'commit', '-m', 'seed');
@@ -167,7 +167,7 @@ async function setupBlockedConflictTask(opts: {
   const token = randomUUID();
   const yesterday = new Date(Date.now() - 86_400_000).toISOString();
   const tomorrow = new Date(Date.now() + 86_400_000).toISOString();
-  const prUrl = `https://github.com/team/spindle/pull/${prNumber}`;
+  const prUrl = `https://github.com/team/acme/pull/${prNumber}`;
 
   const task: Job = {
     id: taskId,
@@ -276,7 +276,7 @@ async function setupBlockedConflictTask(opts: {
     [
       workerId,
       {
-        projectId: 'proj-spindle',
+        projectId: 'proj-acme',
         provider: 'claude',
         activity: 'completed',
         worktreePath: workerDir,
@@ -287,7 +287,7 @@ async function setupBlockedConflictTask(opts: {
     [
       reviewerId,
       {
-        projectId: 'proj-spindle',
+        projectId: 'proj-acme',
         provider: 'claude',
         activity: 'completed',
         worktreePath: reviewDir,
@@ -326,12 +326,12 @@ describe('PR conflict-resolution auto-review-repair recovery & full loop', () =>
   it('recovers BOTH SPD-024 (PR #11) and SPD-033 (PR #8) blocked states on restart without manual ROADMAP/ledger edits, re-reviews fresh commits, and surfaces Update PR without auto-push/merge', async () => {
     const temp = await mkdtemp(path.join(tmpdir(), 'chud-spd-dual-recover-'));
     try {
-      const root = path.join(temp, 'spindle');
+      const root = path.join(temp, 'acme');
       const roadmapFile = path.join(root, 'ROADMAP.json');
       const approvalsFile = path.join(temp, 'roadmap-approvals.json');
 
       await git(temp, 'init', '-b', 'master', root);
-      await git(root, 'remote', 'add', 'origin', 'https://github.com/team/spindle.git');
+      await git(root, 'remote', 'add', 'origin', 'https://github.com/team/acme.git');
       await writeFile(path.join(root, 'a.ts'), 'export const a = 0;\n');
       await writeFile(path.join(root, 'b.ts'), 'export const b = 0;\n');
       await git(root, 'add', 'a.ts', 'b.ts');
@@ -407,7 +407,7 @@ describe('PR conflict-resolution auto-review-repair recovery & full loop', () =>
       const task24: Job = {
         id: 'SPD-024',
         title: 'SPD-024 render fix',
-        summary: 'Render fix for Spindle',
+        summary: 'Render fix for Acme',
         acceptance: acc24,
         ownedPaths: ['a.ts'],
         resourceProfile: 'light',
@@ -425,7 +425,7 @@ describe('PR conflict-resolution auto-review-repair recovery & full loop', () =>
         report: rep24,
         startApproval: { token: tok24, expiresAt: yesterday },
         pullRequest: {
-          url: 'https://github.com/team/spindle/pull/11',
+          url: 'https://github.com/team/acme/pull/11',
           number: 11,
           title: 'SPD-024: Render fix',
           commit: oldHead24,
@@ -440,7 +440,7 @@ describe('PR conflict-resolution auto-review-repair recovery & full loop', () =>
             updatedAt: '2026-12-23T20:00:00.000Z',
             workerId: 'worker-spd-024',
             prNumber: 11,
-            prUrl: 'https://github.com/team/spindle/pull/11',
+            prUrl: 'https://github.com/team/acme/pull/11',
             headBranch: 'feat/spd-024-render',
             baseBranch: 'master',
             conflictHeadOid: oldHead24,
@@ -454,7 +454,7 @@ describe('PR conflict-resolution auto-review-repair recovery & full loop', () =>
       const task33: Job = {
         id: 'SPD-033',
         title: 'SPD-033 cache fix',
-        summary: 'Cache fix for Spindle',
+        summary: 'Cache fix for Acme',
         acceptance: acc33,
         ownedPaths: ['b.ts'],
         resourceProfile: 'light',
@@ -472,7 +472,7 @@ describe('PR conflict-resolution auto-review-repair recovery & full loop', () =>
         report: rep33,
         startApproval: { token: tok33, expiresAt: yesterday },
         pullRequest: {
-          url: 'https://github.com/team/spindle/pull/8',
+          url: 'https://github.com/team/acme/pull/8',
           number: 8,
           title: 'SPD-033: Cache fix',
           commit: oldHead33,
@@ -487,7 +487,7 @@ describe('PR conflict-resolution auto-review-repair recovery & full loop', () =>
             updatedAt: '2026-12-23T20:05:00.000Z',
             workerId: 'worker-spd-033',
             prNumber: 8,
-            prUrl: 'https://github.com/team/spindle/pull/8',
+            prUrl: 'https://github.com/team/acme/pull/8',
             headBranch: 'feat/spd-033-cache',
             baseBranch: 'master',
             conflictHeadOid: oldHead33,
@@ -515,7 +515,7 @@ describe('PR conflict-resolution auto-review-repair recovery & full loop', () =>
             taskId: 'SPD-024',
             workerId: 'worker-spd-024',
             prNumber: 11,
-            prUrl: 'https://github.com/team/spindle/pull/11',
+            prUrl: 'https://github.com/team/acme/pull/11',
             headBranch: 'feat/spd-024-render',
             baseBranch: 'master',
             conflictHeadOid: oldHead24,
@@ -526,7 +526,7 @@ describe('PR conflict-resolution auto-review-repair recovery & full loop', () =>
             taskId: 'SPD-033',
             workerId: 'worker-spd-033',
             prNumber: 8,
-            prUrl: 'https://github.com/team/spindle/pull/8',
+            prUrl: 'https://github.com/team/acme/pull/8',
             headBranch: 'feat/spd-033-cache',
             baseBranch: 'master',
             conflictHeadOid: oldHead33,
@@ -546,10 +546,10 @@ describe('PR conflict-resolution auto-review-repair recovery & full loop', () =>
       await writeFile(approvalsFile, JSON.stringify(legacyLedger, null, 2));
 
       const shells = new Map<string, WorkerShell>([
-        ['worker-spd-024', { projectId: 'proj-spindle', provider: 'claude', activity: 'completed', worktreePath: wt24, branch: 'feat/spd-024-render', roadmapTask: { id: 'SPD-024', role: 'worker' } }],
-        ['review-spd-024-1', { projectId: 'proj-spindle', provider: 'claude', activity: 'completed', worktreePath: rev24Dir, parentId: 'worker-spd-024', roadmapTask: { id: 'SPD-024', role: 'reviewer' } }],
-        ['worker-spd-033', { projectId: 'proj-spindle', provider: 'claude', activity: 'completed', worktreePath: wt33, branch: 'feat/spd-033-cache', roadmapTask: { id: 'SPD-033', role: 'worker' } }],
-        ['review-spd-033-1', { projectId: 'proj-spindle', provider: 'claude', activity: 'completed', worktreePath: rev33Dir, parentId: 'worker-spd-033', roadmapTask: { id: 'SPD-033', role: 'reviewer' } }],
+        ['worker-spd-024', { projectId: 'proj-acme', provider: 'claude', activity: 'completed', worktreePath: wt24, branch: 'feat/spd-024-render', roadmapTask: { id: 'SPD-024', role: 'worker' } }],
+        ['review-spd-024-1', { projectId: 'proj-acme', provider: 'claude', activity: 'completed', worktreePath: rev24Dir, parentId: 'worker-spd-024', roadmapTask: { id: 'SPD-024', role: 'reviewer' } }],
+        ['worker-spd-033', { projectId: 'proj-acme', provider: 'claude', activity: 'completed', worktreePath: wt33, branch: 'feat/spd-033-cache', roadmapTask: { id: 'SPD-033', role: 'worker' } }],
+        ['review-spd-033-1', { projectId: 'proj-acme', provider: 'claude', activity: 'completed', worktreePath: rev33Dir, parentId: 'worker-spd-033', roadmapTask: { id: 'SPD-033', role: 'reviewer' } }],
       ]);
 
       const launches: LaunchInput[] = [];
@@ -563,7 +563,7 @@ describe('PR conflict-resolution auto-review-repair recovery & full loop', () =>
       const runTick = async () => {
         await tick(
           undefined,
-          [{ id: 'proj-spindle', workspaceRoot: root, collaborativePr: true }],
+          [{ id: 'proj-acme', workspaceRoot: root, collaborativePr: true }],
           async (id) => shells.get(id) ?? null,
           async (input) => {
             launches.push(input);
@@ -667,7 +667,7 @@ describe('PR conflict-resolution auto-review-repair recovery & full loop', () =>
       await git(root, 'worktree', 'add', '--detach', rev33PassDir, fixedSha33);
       await putGitReport(rev33PassDir, 't3-review.json', { commit: fixedSha33, passed: true, findings: [] });
       shells.set(rev33Id2, {
-        projectId: 'proj-spindle',
+        projectId: 'proj-acme',
         provider: 'claude',
         activity: 'completed',
         worktreePath: rev33PassDir,
@@ -710,7 +710,7 @@ describe('PR conflict-resolution auto-review-repair recovery & full loop', () =>
       await git(root, 'worktree', 'add', '--detach', rev24PassDir, fixedSha24);
       await putGitReport(rev24PassDir, 't3-review.json', { commit: fixedSha24, passed: true, findings: [] });
       shells.set(rev24Id2, {
-        projectId: 'proj-spindle',
+        projectId: 'proj-acme',
         provider: 'claude',
         activity: 'completed',
         worktreePath: rev24PassDir,
@@ -726,9 +726,9 @@ describe('PR conflict-resolution auto-review-repair recovery & full loop', () =>
 
       // Verify PullRequestsService surfaces Update PR (canUpdatePr: true) for BOTH PR #11 and PR #8 for explicit owner confirmation
       const project: Project = {
-        id: 'proj-spindle',
-        name: 'spindle',
-        displayName: 'Spindle',
+        id: 'proj-acme',
+        name: 'acme',
+        displayName: 'Acme',
         path: root,
         gitWorkflowMode: 'collaborative-pr',
         collapsed: false,
@@ -768,7 +768,7 @@ describe('PR conflict-resolution auto-review-repair recovery & full loop', () =>
               stdout: JSON.stringify([
                 {
                   number: 11,
-                  url: 'https://github.com/team/spindle/pull/11',
+                  url: 'https://github.com/team/acme/pull/11',
                   title: 'SPD-024: Render fix',
                   state: 'OPEN',
                   isDraft: false,
@@ -780,7 +780,7 @@ describe('PR conflict-resolution auto-review-repair recovery & full loop', () =>
                 },
                 {
                   number: 8,
-                  url: 'https://github.com/team/spindle/pull/8',
+                  url: 'https://github.com/team/acme/pull/8',
                   title: 'SPD-033: Cache fix',
                   state: 'OPEN',
                   isDraft: false,
@@ -831,7 +831,7 @@ describe('PR conflict-resolution auto-review-repair negative & safety guards', (
         assert.equal(conflictRepairReviewApprovalMatches(ledger, env.root, env.task), false);
         await tick(
           undefined,
-          [{ id: 'proj-spindle', workspaceRoot: env.root, collaborativePr: true }],
+          [{ id: 'proj-acme', workspaceRoot: env.root, collaborativePr: true }],
           async (id) => env.shells.get(id) ?? null,
           async () => {
             throw new Error('Unexpected launch');
@@ -889,7 +889,7 @@ describe('PR conflict-resolution auto-review-repair negative & safety guards', (
       for (const env of [envRemote, envRemoteWithCr, envClosed]) {
         await tick(
           undefined,
-          [{ id: 'proj-spindle', workspaceRoot: env.root, collaborativePr: true }],
+          [{ id: 'proj-acme', workspaceRoot: env.root, collaborativePr: true }],
           async (id) => env.shells.get(id) ?? null,
           async () => {
             throw new Error('Unexpected launch');
@@ -984,7 +984,7 @@ describe('PR conflict-resolution auto-review-repair negative & safety guards', (
       let resumedNoTicket = 0;
       await tick(
         undefined,
-        [{ id: 'proj-spindle', workspaceRoot: env.root, collaborativePr: true }],
+        [{ id: 'proj-acme', workspaceRoot: env.root, collaborativePr: true }],
         async (id) => env.shells.get(id) ?? null,
         async () => {
           throw new Error('Unexpected launch');
@@ -1012,7 +1012,7 @@ describe('PR conflict-resolution auto-review-repair negative & safety guards', (
       const runWithShells = async (shells: Map<string, WorkerShell>) => {
         await tick(
           undefined,
-          [{ id: 'proj-spindle', workspaceRoot: env.root, collaborativePr: true }],
+          [{ id: 'proj-acme', workspaceRoot: env.root, collaborativePr: true }],
           async (id) => shells.get(id) ?? null,
           async () => {
             throw new Error('Unexpected launch');
@@ -1059,7 +1059,7 @@ describe('PR conflict-resolution auto-review-repair negative & safety guards', (
       // Simulate uncertain/failing sendMessage AFTER claimReviewRepair succeeds
       await tick(
         undefined,
-        [{ id: 'proj-spindle', workspaceRoot: env.root, collaborativePr: true }],
+        [{ id: 'proj-acme', workspaceRoot: env.root, collaborativePr: true }],
         async (id) => env.shells.get(id) ?? null,
         async () => {
           throw new Error('Unexpected launch');
@@ -1099,7 +1099,7 @@ describe('PR conflict-resolution auto-review-repair negative & safety guards', (
       );
       await tick(
         undefined,
-        [{ id: 'proj-spindle', workspaceRoot: env.root, collaborativePr: true }],
+        [{ id: 'proj-acme', workspaceRoot: env.root, collaborativePr: true }],
         async (id) => env.shells.get(id) ?? null,
         async () => {
           throw new Error('Unexpected launch');
@@ -1132,7 +1132,7 @@ describe('PR conflict-resolution auto-review-repair negative & safety guards', (
       ) => {
         await tick(
           undefined,
-          [{ id: 'proj-spindle', workspaceRoot: env.root, collaborativePr: true }],
+          [{ id: 'proj-acme', workspaceRoot: env.root, collaborativePr: true }],
           async (id) => env.shells.get(id) ?? null,
           async () => {
             throw new Error('Unexpected launch');
@@ -1195,7 +1195,7 @@ describe('PR conflict-resolution auto-review-repair negative & safety guards', (
         taskId: env.task.id,
         workerId: env.task.linkedThreadId!,
         prNumber: 11,
-        prUrl: 'https://github.com/team/spindle/pull/11',
+        prUrl: 'https://github.com/team/acme/pull/11',
         headBranch: env.headBranch,
         baseBranch: 'master',
         conflictHeadOid: env.oldPrHead,

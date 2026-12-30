@@ -1,6 +1,6 @@
 // @timeout 180
 // Focused unit tests for the dedicated Pull Requests view:
-// - Persisted project filter (All Projects vs specific project e.g. Spindle, restart & hydration safety)
+// - Persisted project filter (All Projects vs specific project e.g. Acme, restart & hydration safety)
 // - Review Inbox classification & non-destructive Reopen (preserving original PR/review/worker links)
 // - Remote PR status mapping, checks rollup, conflicting vs UNKNOWN/checking, duplicate repo mappings, errors/backoff
 // - Exact original worker matching & conflict-resolution dispatch + duplicate/in-flight prevention
@@ -87,10 +87,10 @@ function makeJob(overrides: Partial<Job> = {}): Job {
 
 function makeProject(overrides: Partial<Project> = {}): Project {
   return {
-    id: 'proj-spindle',
-    name: 'spindle',
-    displayName: 'Spindle',
-    path: 'C:/mock/spindle',
+    id: 'proj-acme',
+    name: 'acme',
+    displayName: 'Acme',
+    path: 'C:/mock/acme',
     gitWorkflowMode: 'collaborative-pr',
     collapsed: false,
     addedAt: 1,
@@ -101,7 +101,7 @@ function makeProject(overrides: Partial<Project> = {}): Project {
 function makeSession(overrides: Partial<Session> = {}): Session {
   return {
     id: 'worker-spd-025',
-    projectId: 'proj-spindle',
+    projectId: 'proj-acme',
     title: 'SPD-025: Shader cache eviction',
     provider: 'claude',
     model: 'claude-sonnet-5-6',
@@ -114,12 +114,12 @@ function makeSession(overrides: Partial<Session> = {}): Session {
     totalCostUsd: 0,
     totalInputTokens: 0,
     totalOutputTokens: 0,
-    cwd: 'C:/mock/spindle/.claude/worktrees/spd-025',
+    cwd: 'C:/mock/acme/.claude/worktrees/spd-025',
     worktree: {
-      path: 'C:/mock/spindle/.claude/worktrees/spd-025',
+      path: 'C:/mock/acme/.claude/worktrees/spd-025',
       branch: 'feat/spd-025-shader-cache',
       baseRef: 'master',
-      repoRoot: 'C:/mock/spindle',
+      repoRoot: 'C:/mock/acme',
     },
     roadmapTask: { id: 'SPD-025', role: 'worker' },
     ...overrides,
@@ -131,22 +131,22 @@ describe('Pull Requests persisted project & state filter', () => {
     const storage = makeMemoryStorage();
     assert.equal(readPullRequestsProjectFilter(storage), PULL_REQUESTS_ALL_PROJECTS);
 
-    // User selects Spindle
-    savePullRequestsProjectFilter('proj-spindle', storage);
-    assert.equal(readPullRequestsProjectFilter(storage), 'proj-spindle');
+    // User selects Acme
+    savePullRequestsProjectFilter('proj-acme', storage);
+    assert.equal(readPullRequestsProjectFilter(storage), 'proj-acme');
 
     // Restart: projects not hydrated yet -> must NOT reset to All
     const saved = readPullRequestsProjectFilter(storage);
-    assert.equal(resolvePullRequestsProjectFilter(saved, [], false), 'proj-spindle');
-    assert.equal(resolvePullRequestsProjectFilter(saved, [], true), 'proj-spindle');
+    assert.equal(resolvePullRequestsProjectFilter(saved, [], false), 'proj-acme');
+    assert.equal(resolvePullRequestsProjectFilter(saved, [], true), 'proj-acme');
 
-    // Projects hydrate with Spindle present -> stays Spindle
-    const hydratedProjects = [{ id: 'proj-chud' }, { id: 'proj-spindle' }];
-    assert.equal(resolvePullRequestsProjectFilter(saved, hydratedProjects, true), 'proj-spindle');
+    // Projects hydrate with Acme present -> stays Acme
+    const hydratedProjects = [{ id: 'proj-chud' }, { id: 'proj-acme' }];
+    assert.equal(resolvePullRequestsProjectFilter(saved, hydratedProjects, true), 'proj-acme');
 
-    // If Spindle is later removed from configured projects -> display falls back to All, storage untouched
+    // If Acme is later removed from configured projects -> display falls back to All, storage untouched
     assert.equal(resolvePullRequestsProjectFilter(saved, [{ id: 'proj-chud' }], true), PULL_REQUESTS_ALL_PROJECTS);
-    assert.equal(readPullRequestsProjectFilter(storage), 'proj-spindle');
+    assert.equal(readPullRequestsProjectFilter(storage), 'proj-acme');
 
     // Explicit state filter persistence
     assert.equal(readPullRequestsStateFilter(storage), 'open');
@@ -159,14 +159,14 @@ describe('Review Inbox classification & non-destructive Reopen', () => {
   it('excludes normal open/draft/approved/checking/unknown awaiting remote review PRs from Review Inbox while keeping actionable items', () => {
     const project: EnvironmentProject = {
       environmentId: 'local',
-      id: 'proj-spindle',
-      title: 'Spindle',
-      workspaceRoot: 'C:/mock/spindle',
+      id: 'proj-acme',
+      title: 'Acme',
+      workspaceRoot: 'C:/mock/acme',
       gitWorkflowMode: 'collaborative-pr',
     };
     const doc = {
       version: 1,
-      projectName: 'Spindle',
+      projectName: 'Acme',
       vision: '',
       updatedAt: '2026-12-23T22:00:00Z',
       milestones: [
@@ -178,17 +178,17 @@ describe('Review Inbox classification & non-destructive Reopen', () => {
             makeJob({
               id: 'SPD-001',
               phase: 'awaiting remote review',
-              pullRequest: { url: 'https://github.com/team/spindle/pull/1', number: 1, commit: '1'.repeat(40), baseBranch: 'master', state: 'open', mergeability: 'mergeable' },
+              pullRequest: { url: 'https://github.com/team/acme/pull/1', number: 1, commit: '1'.repeat(40), baseBranch: 'master', state: 'open', mergeability: 'mergeable' },
             }),
             makeJob({
               id: 'SPD-002',
               phase: 'awaiting remote review',
-              pullRequest: { url: 'https://github.com/team/spindle/pull/2', number: 2, commit: '2'.repeat(40), baseBranch: 'master', state: 'draft', mergeability: 'unknown' },
+              pullRequest: { url: 'https://github.com/team/acme/pull/2', number: 2, commit: '2'.repeat(40), baseBranch: 'master', state: 'draft', mergeability: 'unknown' },
             }),
             makeJob({
               id: 'SPD-003',
               phase: 'awaiting remote review',
-              pullRequest: { url: 'https://github.com/team/spindle/pull/3', number: 3, commit: '3'.repeat(40), baseBranch: 'master', state: 'approved', mergeability: 'checking' },
+              pullRequest: { url: 'https://github.com/team/acme/pull/3', number: 3, commit: '3'.repeat(40), baseBranch: 'master', state: 'approved', mergeability: 'checking' },
             }),
             makeJob({
               id: 'SPD-004',
@@ -207,14 +207,14 @@ describe('Review Inbox classification & non-destructive Reopen', () => {
             makeJob({
               id: 'SPD-007',
               phase: 'awaiting remote review',
-              pullRequest: { url: 'https://github.com/team/spindle/pull/7', number: 7, commit: '7'.repeat(40), baseBranch: 'master', state: 'open', mergeability: 'conflicting' },
+              pullRequest: { url: 'https://github.com/team/acme/pull/7', number: 7, commit: '7'.repeat(40), baseBranch: 'master', state: 'open', mergeability: 'conflicting' },
             }),
           ],
         },
       ],
     } as unknown as ProjectRoadmapDocument;
 
-    const entries = collectInboxEntries([project], { 'local:proj-spindle': doc }, () => 'completed');
+    const entries = collectInboxEntries([project], { 'local:proj-acme': doc }, () => 'completed');
     const byId = new Map(entries.map((e) => [e.task.id, e.bucket]));
 
     // Normal open / draft / approved / checking / unknown PRs are NOT in Review Inbox
@@ -239,7 +239,7 @@ describe('Review Inbox classification & non-destructive Reopen', () => {
       reviewThreadId: 'review-old',
       reviewedCommit: oldSha,
       pullRequest: {
-        url: 'https://github.com/team/spindle/pull/12',
+        url: 'https://github.com/team/acme/pull/12',
         number: 12,
         commit: oldSha,
         headOid: oldSha,
@@ -250,7 +250,7 @@ describe('Review Inbox classification & non-destructive Reopen', () => {
     });
 
     reopenInboxTask(linkedPrTask);
-    assert.equal(linkedPrTask.pullRequest?.url, 'https://github.com/team/spindle/pull/12');
+    assert.equal(linkedPrTask.pullRequest?.url, 'https://github.com/team/acme/pull/12');
     assert.equal(linkedPrTask.linkedThreadId, 'worker-spd-025');
     assert.equal(linkedPrTask.reviewThreadId, 'review-old');
     assert.equal(linkedPrTask.reviewedCommit, oldSha);
@@ -298,7 +298,7 @@ describe('Remote PR status mapping, conflicting vs unknown, duplicate repos, and
 
     const parsedUnknown = parseGhListedPr({
       number: 18,
-      url: 'https://github.com/team/spindle/pull/18',
+      url: 'https://github.com/team/acme/pull/18',
       title: 'Checking PR',
       state: 'OPEN',
       isDraft: false,
@@ -311,15 +311,15 @@ describe('Remote PR status mapping, conflicting vs unknown, duplicate repos, and
   });
 
   it('deduplicates duplicate repo mappings, handles missing/non-GitHub remotes, and caches with backoff', async () => {
-    const spindleMain = makeProject({ id: 'p-spindle-1', displayName: 'Spindle', path: 'C:/mock/spindle' });
-    const spindleClone = makeProject({ id: 'p-spindle-2', displayName: 'Spindle Alt', path: 'C:/mock/spindle-alt' });
+    const acmeMain = makeProject({ id: 'p-acme-1', displayName: 'Acme', path: 'C:/mock/acme' });
+    const acmeClone = makeProject({ id: 'p-acme-2', displayName: 'Acme Alt', path: 'C:/mock/acme-alt' });
     const noRemote = makeProject({ id: 'p-local', displayName: 'Local Sandbox', path: 'C:/mock/local' });
     const gitlabProj = makeProject({ id: 'p-gitlab', displayName: 'GitLab Repo', path: 'C:/mock/gitlab' });
 
     let ghCalls = 0;
     let nowMs = 1_700_000_000_000;
     const service = new PullRequestsService({
-      getProjects: () => [spindleMain, spindleClone, noRemote, gitlabProj],
+      getProjects: () => [acmeMain, acmeClone, noRemote, gitlabProj],
       getSessions: () => [],
       isSessionBusy: () => false,
       hasPendingConfirmation: () => false,
@@ -330,7 +330,7 @@ describe('Remote PR status mapping, conflicting vs unknown, duplicate repos, and
       runGit: async (cwd, args) => {
         if (args[0] === 'rev-parse' && args[1] === '--git-dir') return { stdout: '.git\n', stderr: '' };
         if (args[0] === 'remote' && args[1] === 'get-url') {
-          if (cwd.includes('spindle')) return { stdout: 'https://github.com/team/spindle.git\n', stderr: '' };
+          if (cwd.includes('acme')) return { stdout: 'https://github.com/team/acme.git\n', stderr: '' };
           if (cwd.includes('gitlab')) return { stdout: 'https://gitlab.com/team/app.git\n', stderr: '' };
           throw new Error('No such remote');
         }
@@ -343,7 +343,7 @@ describe('Remote PR status mapping, conflicting vs unknown, duplicate repos, and
             stdout: JSON.stringify([
               {
                 number: 12,
-                url: 'https://github.com/team/spindle/pull/12',
+                url: 'https://github.com/team/acme/pull/12',
                 title: 'SPD-025: Shader cache eviction',
                 state: 'OPEN',
                 isDraft: false,
@@ -357,7 +357,7 @@ describe('Remote PR status mapping, conflicting vs unknown, duplicate repos, and
               },
               {
                 number: 13,
-                url: 'https://github.com/team/spindle/pull/13',
+                url: 'https://github.com/team/acme/pull/13',
                 title: 'Merged PR',
                 state: 'MERGED',
                 isDraft: false,
@@ -378,31 +378,31 @@ describe('Remote PR status mapping, conflicting vs unknown, duplicate repos, and
     // Duplicate repo mapping queried GitHub ONCE and deduplicated PRs
     assert.equal(ghCalls, 1);
     assert.equal(first.pullRequests.length, 2);
-    assert.deepEqual(first.pullRequests[0]?.matchedProjectIds, ['p-spindle-1', 'p-spindle-2']);
+    assert.deepEqual(first.pullRequests[0]?.matchedProjectIds, ['p-acme-1', 'p-acme-2']);
 
     const byProject = new Map(first.projects.map((p) => [p.projectId, p]));
-    assert.deepEqual(byProject.get('p-spindle-1')?.sharedWithProjectIds, ['p-spindle-2']);
+    assert.deepEqual(byProject.get('p-acme-1')?.sharedWithProjectIds, ['p-acme-2']);
     assert.equal(byProject.get('p-local')?.status, 'no_remote');
     assert.equal(byProject.get('p-gitlab')?.status, 'not_github');
 
     // Counts & filtering for specific project works for both mapped checkouts
     const counts = countPullRequestStates(first.pullRequests);
     assert.deepEqual({ open: counts.open, merged: counts.merged, conflicting: counts.conflicting }, { open: 1, merged: 1, conflicting: 1 });
-    assert.equal(filterPullRequests(first.pullRequests, { projectId: 'p-spindle-2', stateFilter: 'open' }).length, 1);
+    assert.equal(filterPullRequests(first.pullRequests, { projectId: 'p-acme-2', stateFilter: 'open' }).length, 1);
 
     // Second call within TTL hits cache (no extra gh call)
     nowMs += 5_000;
     const second = await service.listPullRequests();
     assert.equal(ghCalls, 1);
-    assert.equal(second.projects.find((p) => p.projectId === 'p-spindle-1')?.fromCache, true);
+    assert.equal(second.projects.find((p) => p.projectId === 'p-acme-1')?.fromCache, true);
   });
 
   it('surfaces gh_unauthenticated honestly and backs off repeated background errors', async () => {
-    const spindle = makeProject();
+    const acme = makeProject();
     let ghCalls = 0;
     let nowMs = 1_700_000_000_000;
     const service = new PullRequestsService({
-      getProjects: () => [spindle],
+      getProjects: () => [acme],
       getSessions: () => [],
       isSessionBusy: () => false,
       hasPendingConfirmation: () => false,
@@ -412,7 +412,7 @@ describe('Remote PR status mapping, conflicting vs unknown, duplicate repos, and
       now: () => nowMs,
       runGit: async (_cwd, args) => {
         if (args[0] === 'rev-parse') return { stdout: '.git\n', stderr: '' };
-        return { stdout: 'https://github.com/team/spindle.git\n', stderr: '' };
+        return { stdout: 'https://github.com/team/acme.git\n', stderr: '' };
       },
       runGh: async () => {
         ghCalls++;
@@ -441,7 +441,7 @@ describe('Remote PR status mapping, conflicting vs unknown, duplicate repos, and
 
 describe('Exact original worker matching, conflict dispatch guards & duplicate prevention', () => {
   it('routes conflict resolution ONLY to original worker, refuses reviewer/unknown/missing worker, and blocks duplicate in-flight dispatch', async () => {
-    const spindle = makeProject();
+    const acme = makeProject();
     const oldSha = 'a'.repeat(40);
     const workerSession = makeSession({ id: 'worker-spd-025' });
     const reviewerSession = makeSession({
@@ -457,7 +457,7 @@ describe('Exact original worker matching, conflict dispatch guards & duplicate p
     const sent: Array<{ sessionId: string; prompt: string }> = [];
 
     const service = new PullRequestsService({
-      getProjects: () => [spindle],
+      getProjects: () => [acme],
       getSessions: () => [workerSession, reviewerSession],
       isSessionBusy: () => false,
       hasPendingConfirmation: () => false,
@@ -474,7 +474,7 @@ describe('Exact original worker matching, conflict dispatch guards & duplicate p
       },
       runGit: async (_cwd, args) => {
         if (args[0] === 'rev-parse' && args[1] === '--git-dir') return { stdout: '.git\n', stderr: '' };
-        if (args[0] === 'remote') return { stdout: 'https://github.com/team/spindle.git\n', stderr: '' };
+        if (args[0] === 'remote') return { stdout: 'https://github.com/team/acme.git\n', stderr: '' };
         if (args[0] === 'branch') return { stdout: `${workerBranch}\n`, stderr: '' };
         if (args[0] === 'rev-parse' && args[1] === 'HEAD') return { stdout: `${oldSha}\n`, stderr: '' };
         throw new Error('Unexpected git ' + args.join(' '));
@@ -482,7 +482,7 @@ describe('Exact original worker matching, conflict dispatch guards & duplicate p
       runGh: async () => ({
         stdout: JSON.stringify({
           number: 12,
-          url: 'https://github.com/team/spindle/pull/12',
+          url: 'https://github.com/team/acme/pull/12',
           title: 'SPD-025: Shader cache eviction',
           state: 'OPEN',
           isDraft: false,
@@ -498,9 +498,9 @@ describe('Exact original worker matching, conflict dispatch guards & duplicate p
 
     // 1. Requires explicit confirmation
     const unconfirmed = await service.resolveConflicts({
-      projectId: spindle.id,
+      projectId: acme.id,
       prNumber: 12,
-      prUrl: 'https://github.com/team/spindle/pull/12',
+      prUrl: 'https://github.com/team/acme/pull/12',
       headBranch: 'feat/spd-025-shader-cache',
       baseBranch: 'master',
       expectedHeadOid: oldSha,
@@ -512,9 +512,9 @@ describe('Exact original worker matching, conflict dispatch guards & duplicate p
 
     // 2. Rejects reviewer session explicitly
     const reviewerAttempt = await service.resolveConflicts({
-      projectId: spindle.id,
+      projectId: acme.id,
       prNumber: 12,
-      prUrl: 'https://github.com/team/spindle/pull/12',
+      prUrl: 'https://github.com/team/acme/pull/12',
       headBranch: 'feat/spd-025-shader-cache',
       baseBranch: 'master',
       expectedHeadOid: oldSha,
@@ -527,9 +527,9 @@ describe('Exact original worker matching, conflict dispatch guards & duplicate p
     // 3. Rejects UNKNOWN / checking mergeability (never treats UNKNOWN as conflict)
     prMergeable = 'UNKNOWN';
     const unknownAttempt = await service.resolveConflicts({
-      projectId: spindle.id,
+      projectId: acme.id,
       prNumber: 12,
-      prUrl: 'https://github.com/team/spindle/pull/12',
+      prUrl: 'https://github.com/team/acme/pull/12',
       headBranch: 'feat/spd-025-shader-cache',
       baseBranch: 'master',
       expectedHeadOid: oldSha,
@@ -543,9 +543,9 @@ describe('Exact original worker matching, conflict dispatch guards & duplicate p
     prMergeable = 'CONFLICTING';
     workerBranch = 'feat/other-branch';
     const wrongBranch = await service.resolveConflicts({
-      projectId: spindle.id,
+      projectId: acme.id,
       prNumber: 12,
-      prUrl: 'https://github.com/team/spindle/pull/12',
+      prUrl: 'https://github.com/team/acme/pull/12',
       headBranch: 'feat/spd-025-shader-cache',
       baseBranch: 'master',
       expectedHeadOid: oldSha,
@@ -558,9 +558,9 @@ describe('Exact original worker matching, conflict dispatch guards & duplicate p
     // 5. Concurrent duplicate click prevented while first dispatch is in flight
     workerBranch = 'feat/spd-025-shader-cache';
     const req = {
-      projectId: spindle.id,
+      projectId: acme.id,
       prNumber: 12,
-      prUrl: 'https://github.com/team/spindle/pull/12',
+      prUrl: 'https://github.com/team/acme/pull/12',
       headBranch: 'feat/spd-025-shader-cache',
       baseBranch: 'master',
       expectedHeadOid: oldSha,
@@ -585,8 +585,8 @@ describe('Exact original worker matching, conflict dispatch guards & duplicate p
     // Verify prompt includes every required merge/safety instruction
     const prompt = buildConflictResolutionPrompt({
       prNumber: 12,
-      prUrl: 'https://github.com/team/spindle/pull/12',
-      repoSlug: 'team/spindle',
+      prUrl: 'https://github.com/team/acme/pull/12',
+      repoSlug: 'team/acme',
       headBranch: 'feat/spd-025-shader-cache',
       baseBranch: 'master',
       conflictHeadOid: oldSha,
@@ -604,14 +604,14 @@ describe('Exact original worker matching, conflict dispatch guards & duplicate p
   });
 
   it('disables Resolve conflicts with clear explanation when no Chud Code worker matches or only a reviewer exists', async () => {
-    const spindle = makeProject();
+    const acme = makeProject();
     const reviewerOnly = makeSession({
       id: 'rev-only',
       roadmapTask: { id: 'SPD-025', role: 'reviewer' },
     });
 
     const service = new PullRequestsService({
-      getProjects: () => [spindle],
+      getProjects: () => [acme],
       getSessions: () => [reviewerOnly],
       isSessionBusy: () => false,
       hasPendingConfirmation: () => false,
@@ -620,7 +620,7 @@ describe('Exact original worker matching, conflict dispatch guards & duplicate p
       readFile: async () => null,
       runGit: async (_cwd, args) => {
         if (args[0] === 'rev-parse' && args[1] === '--git-dir') return { stdout: '.git\n', stderr: '' };
-        if (args[0] === 'remote') return { stdout: 'https://github.com/team/spindle.git\n', stderr: '' };
+        if (args[0] === 'remote') return { stdout: 'https://github.com/team/acme.git\n', stderr: '' };
         if (args[0] === 'branch') return { stdout: 'feat/spd-025-shader-cache\n', stderr: '' };
         return { stdout: `${'a'.repeat(40)}\n`, stderr: '' };
       },
@@ -628,7 +628,7 @@ describe('Exact original worker matching, conflict dispatch guards & duplicate p
         stdout: JSON.stringify([
           {
             number: 12,
-            url: 'https://github.com/team/spindle/pull/12',
+            url: 'https://github.com/team/acme/pull/12',
             title: 'Reviewer-only PR',
             state: 'OPEN',
             isDraft: false,
@@ -640,7 +640,7 @@ describe('Exact original worker matching, conflict dispatch guards & duplicate p
           },
           {
             number: 14,
-            url: 'https://github.com/team/spindle/pull/14',
+            url: 'https://github.com/team/acme/pull/14',
             title: 'External PR with no Chud Code worker',
             state: 'OPEN',
             isDraft: false,
@@ -668,7 +668,7 @@ describe('Exact original worker matching, conflict dispatch guards & duplicate p
 describe('SPD-025 conflict repair lifecycle, fresh review guard, and stale refresh race', () => {
   it('invalidates stale review approval on old commit, runs fresh independent review (fail -> protected -> pass), never auto-pushes, and guards stale refresh races', async () => {
     const dir = tempDir('spd025-conflict-loop');
-    const root = path.join(dir, 'spindle');
+    const root = path.join(dir, 'acme');
     const workerDir = path.join(root, '.claude', 'worktrees', 'spd-025');
     const reviewFailDir = path.join(dir, 'review-fail');
     const reviewPassDir = path.join(dir, 'review-pass');
@@ -677,7 +677,7 @@ describe('SPD-025 conflict repair lifecycle, fresh review guard, and stale refre
 
     // Set up mock local git repo with conflicting base & feature branch
     await runGit(dir, 'init', '-b', 'master', root);
-    await runGit(root, 'remote', 'add', 'origin', 'https://github.com/team/spindle.git');
+    await runGit(root, 'remote', 'add', 'origin', 'https://github.com/team/acme.git');
     fs.writeFileSync(path.join(root, 'cache.ts'), 'export const ttl = 10;\n');
     await runGit(root, 'add', 'cache.ts');
     await runGit(root, ...AUTHOR, 'commit', '-m', 'initial');
@@ -712,7 +712,7 @@ describe('SPD-025 conflict repair lifecycle, fresh review guard, and stale refre
         remainingIssues: [],
       },
       pullRequest: {
-        url: 'https://github.com/team/spindle/pull/12',
+        url: 'https://github.com/team/acme/pull/12',
         number: 12,
         title: 'SPD-025: Shader cache eviction',
         commit: oldCommit,
@@ -728,7 +728,7 @@ describe('SPD-025 conflict repair lifecycle, fresh review guard, and stale refre
       JSON.stringify({ version: 1, updatedAt: '2026-12-23T20:00:00.000Z', milestones: [{ id: 'm1', title: 'M1', tasks: [initialTask] }] }, null, 2)
     );
 
-    const project = makeProject({ id: 'proj-spindle', path: root });
+    const project = makeProject({ id: 'proj-acme', path: root });
     const workerSession = makeSession({
       id: 'worker-spd-025',
       projectId: project.id,
@@ -783,7 +783,7 @@ describe('SPD-025 conflict repair lifecycle, fresh review guard, and stale refre
       runGh: async () => ({
         stdout: JSON.stringify({
           number: 12,
-          url: 'https://github.com/team/spindle/pull/12',
+          url: 'https://github.com/team/acme/pull/12',
           title: 'SPD-025: Shader cache eviction',
           state: 'OPEN',
           isDraft: false,
@@ -804,7 +804,7 @@ describe('SPD-025 conflict repair lifecycle, fresh review guard, and stale refre
     const dispatched = await prService.resolveConflicts({
       projectId: project.id,
       prNumber: 12,
-      prUrl: 'https://github.com/team/spindle/pull/12',
+      prUrl: 'https://github.com/team/acme/pull/12',
       headBranch: 'feat/spd-025-shader-cache',
       baseBranch: 'master',
       expectedHeadOid: oldCommit,
@@ -819,7 +819,7 @@ describe('SPD-025 conflict repair lifecycle, fresh review guard, and stale refre
     const readTask = (): Job => JSON.parse(fs.readFileSync(roadmapFile, 'utf8')).milestones[0].tasks[0] as Job;
     const afterBegin = readTask();
     assert.equal(phaseOf(afterBegin), 'running');
-    assert.equal(afterBegin.pullRequest?.url, 'https://github.com/team/spindle/pull/12');
+    assert.equal(afterBegin.pullRequest?.url, 'https://github.com/team/acme/pull/12');
     assert.equal(afterBegin.pullRequest?.conflictRepair?.status, 'in_progress');
     assert.equal(afterBegin.reviewedCommit, undefined, 'stale reviewedCommit for oldCommit must be cleared');
     assert.equal(afterBegin.report, undefined, 'stale report for oldCommit must be cleared');
@@ -1052,7 +1052,7 @@ describe('SPD-025 conflict repair lifecycle, fresh review guard, and stale refre
         stdout: JSON.stringify([
           {
             number: 12,
-            url: 'https://github.com/team/spindle/pull/12',
+            url: 'https://github.com/team/acme/pull/12',
             title: 'SPD-025: Shader cache eviction',
             state: 'OPEN',
             isDraft: false,
@@ -1072,7 +1072,7 @@ describe('SPD-025 conflict repair lifecycle, fresh review guard, and stale refre
     // 8. Owner explicitly confirms Update PR -> recordTaskPrPushed transitions cleanly back to awaiting remote review with checking mergeability
     const pushed = await roadmapService.recordTaskPrPushed(project.id, 'SPD-025', mergedSha2, {
       number: 12,
-      url: 'https://github.com/team/spindle/pull/12',
+      url: 'https://github.com/team/acme/pull/12',
       title: 'SPD-025: Shader cache eviction',
       state: 'open',
       isDraft: false,

@@ -58,10 +58,10 @@ async function setupRepoWithBareOrigin(defaultBranch = 'master') {
   await runRealGit(repo, ['remote', 'set-head', 'origin', defaultBranch]);
 
   const baseSha = (await runRealGit(repo, ['rev-parse', 'HEAD'])).stdout.trim();
-  await runRealGit(repo, ['worktree', 'add', '-b', 'feat/spindle-widget', wt, baseSha]);
+  await runRealGit(repo, ['worktree', 'add', '-b', 'feat/acme-widget', wt, baseSha]);
   fs.writeFileSync(path.join(wt, 'widget.ts'), 'export const widget = 1;\n');
   await runRealGit(wt, [...AUTHOR, 'add', 'widget.ts']);
-  await runRealGit(wt, [...AUTHOR, 'commit', '-m', 'Add spindle widget']);
+  await runRealGit(wt, [...AUTHOR, 'commit', '-m', 'Add acme widget']);
   const featureSha = (await runRealGit(wt, ['rev-parse', 'HEAD'])).stdout.trim();
 
   return { dir, bare, repo, wt, baseSha, featureSha };
@@ -75,16 +75,16 @@ describe('shared/gitActions safety & sanitization helpers', () => {
     assert.equal(isProtectedBranch('HEAD', 'master'), true);
     assert.equal(isProtectedBranch('', 'master'), true);
     assert.equal(isProtectedBranch('trunk', 'trunk'), true);
-    assert.equal(isProtectedBranch('feat/spindle-widget', 'master'), false);
+    assert.equal(isProtectedBranch('feat/acme-widget', 'master'), false);
     assert.equal(isProtectedBranch('chud/roadmap-123', 'master'), false);
   });
 
   it('distinguishes Solo vs Collaborative PR push policy for default/protected branches', () => {
-    // Collaborative PR mode (e.g. Spindle): blocks master, main, production, custom default branch
+    // Collaborative PR mode (e.g. Acme): blocks master, main, production, custom default branch
     assert.equal(canPushBranchInMode('master', 'master', 'collaborative-pr').allowed, false);
     assert.equal(canPushBranchInMode('main', 'main', 'collaborative-pr').allowed, false);
     assert.equal(canPushBranchInMode('trunk', 'trunk', 'collaborative-pr').allowed, false);
-    assert.equal(canPushBranchInMode('feat/spindle-widget', 'master', 'collaborative-pr').allowed, true);
+    assert.equal(canPushBranchInMode('feat/acme-widget', 'master', 'collaborative-pr').allowed, true);
 
     // Solo mode (e.g. personal Chud Code): permits default branch with explicit warning flag, still blocks detached/non-default production
     const soloMain = canPushBranchInMode('main', 'main', 'solo');
@@ -103,12 +103,12 @@ describe('shared/gitActions safety & sanitization helpers', () => {
     const sha2 = '2'.repeat(40);
     const openPr: GitPullRequestInfo = {
       number: 42,
-      url: 'https://github.com/friend/spindle/pull/42',
-      title: 'Add spindle widget',
+      url: 'https://github.com/friend/acme/pull/42',
+      title: 'Add acme widget',
       state: 'open',
       isDraft: false,
       displayState: 'open',
-      headRefName: 'feat/spindle-widget',
+      headRefName: 'feat/acme-widget',
       baseRefName: 'master',
       headRefOid: sha1,
     };
@@ -118,7 +118,7 @@ describe('shared/gitActions safety & sanitization helpers', () => {
       workflowMode: 'collaborative-pr',
       gitInfo: {
         isRepo: true,
-        branch: 'feat/spindle-widget',
+        branch: 'feat/acme-widget',
         defaultBranch: 'master',
         isProtectedBranch: false,
         hasRemote: true,
@@ -139,11 +139,11 @@ describe('shared/gitActions safety & sanitization helpers', () => {
       workflowMode: 'collaborative-pr',
       gitInfo: {
         isRepo: true,
-        branch: 'feat/spindle-widget',
+        branch: 'feat/acme-widget',
         defaultBranch: 'master',
         isProtectedBranch: false,
         hasRemote: true,
-        upstream: 'origin/feat/spindle-widget',
+        upstream: 'origin/feat/acme-widget',
         ahead: 0,
         behind: 0,
         commitsAheadOfBase: 1,
@@ -163,11 +163,11 @@ describe('shared/gitActions safety & sanitization helpers', () => {
       workflowMode: 'collaborative-pr',
       gitInfo: {
         isRepo: true,
-        branch: 'feat/spindle-widget',
+        branch: 'feat/acme-widget',
         defaultBranch: 'master',
         isProtectedBranch: false,
         hasRemote: true,
-        upstream: 'origin/feat/spindle-widget',
+        upstream: 'origin/feat/acme-widget',
         ahead: 1,
         behind: 0,
         commitsAheadOfBase: 2,
@@ -187,11 +187,11 @@ describe('shared/gitActions safety & sanitization helpers', () => {
       workflowMode: 'collaborative-pr',
       gitInfo: {
         isRepo: true,
-        branch: 'feat/spindle-widget',
+        branch: 'feat/acme-widget',
         defaultBranch: 'master',
         isProtectedBranch: false,
         hasRemote: true,
-        upstream: 'origin/feat/spindle-widget',
+        upstream: 'origin/feat/acme-widget',
         ahead: 0,
         behind: 2,
         headFull: sha2,
@@ -247,8 +247,8 @@ describe('shared/gitActions safety & sanitization helpers', () => {
 
   it('sanitizes embedded credentials and GitHub tokens from URLs and CLI output', () => {
     assert.equal(
-      sanitizeRemoteUrl('https://alice:ghp_secret1234567890@github.com/org/spindle.git'),
-      'https://github.com/org/spindle.git'
+      sanitizeRemoteUrl('https://alice:ghp_secret1234567890@github.com/org/acme.git'),
+      'https://github.com/org/acme.git'
     );
     const cleaned = sanitizeGitOutput(
       'fatal: https://x-access-token:ghp_1234567890abcdef@github.com/org/repo.git failed with github_pat_abcdef1234567890'
@@ -259,9 +259,9 @@ describe('shared/gitActions safety & sanitization helpers', () => {
   });
 
   it('parses GitHub repo slugs and derives PR display states', () => {
-    assert.equal(parseGitHubRepoSlug('https://github.com/friend/spindle.git'), 'friend/spindle');
-    assert.equal(parseGitHubRepoSlug('git@github.com:friend/spindle.git'), 'friend/spindle');
-    assert.equal(parseGitHubRepoSlug('https://gitlab.com/friend/spindle.git'), null);
+    assert.equal(parseGitHubRepoSlug('https://github.com/friend/acme.git'), 'friend/acme');
+    assert.equal(parseGitHubRepoSlug('git@github.com:friend/acme.git'), 'friend/acme');
+    assert.equal(parseGitHubRepoSlug('https://gitlab.com/friend/acme.git'), null);
 
     assert.equal(derivePrDisplayState({ state: 'OPEN', isDraft: true }), 'draft');
     assert.equal(derivePrDisplayState({ state: 'OPEN', isDraft: false, reviewDecision: 'REVIEW_REQUIRED' }), 'open');
@@ -286,7 +286,7 @@ describe('getGitInfo & gitCommit on worktrees and hooks', () => {
 
     const wtInfo = await getGitInfo(wt);
     assert.equal(wtInfo.isRepo, true);
-    assert.equal(wtInfo.branch, 'feat/spindle-widget');
+    assert.equal(wtInfo.branch, 'feat/acme-widget');
     assert.equal(wtInfo.headFull, featureSha);
     assert.equal(wtInfo.isWorktree, true);
     assert.equal(wtInfo.defaultBranch, 'master');
@@ -315,7 +315,7 @@ describe('getGitInfo & gitCommit on worktrees and hooks', () => {
     fs.writeFileSync(hookFile, '#!/bin/sh\necho "pre-push blocked by test hook" >&2\nexit 1\n', { mode: 0o755 });
 
     const res = await pushFeatureBranch(
-      { cwd: wt, expectedHeadBranch: 'feat/spindle-widget', expectedHeadSha: featureSha, confirmed: true },
+      { cwd: wt, expectedHeadBranch: 'feat/acme-widget', expectedHeadSha: featureSha, confirmed: true },
       { runGit: runRealGit, runGh: async () => ({ stdout: '[]', stderr: '' }) }
     );
     assert.equal(res.ok, false);
@@ -491,14 +491,14 @@ describe('pushFeatureBranch & createPullRequest safety invariants', () => {
     };
 
     const unconfirmed = await pushFeatureBranch(
-      { cwd: wt, expectedHeadBranch: 'feat/spindle-widget', expectedHeadSha: featureSha, confirmed: false },
+      { cwd: wt, expectedHeadBranch: 'feat/acme-widget', expectedHeadSha: featureSha, confirmed: false },
       deps
     );
     assert.equal(unconfirmed.ok, false);
     assert.equal(unconfirmed.errorKind, 'confirmation_required');
 
     const stale = await pushFeatureBranch(
-      { cwd: wt, expectedHeadBranch: 'feat/spindle-widget', expectedHeadSha: 'a'.repeat(40), confirmed: true },
+      { cwd: wt, expectedHeadBranch: 'feat/acme-widget', expectedHeadSha: 'a'.repeat(40), confirmed: true },
       deps
     );
     assert.equal(stale.ok, false);
@@ -516,18 +516,18 @@ describe('pushFeatureBranch & createPullRequest safety invariants', () => {
       runGh: async () => ({ stdout: '[]', stderr: '' }),
     };
 
-    // Simulate another commit already pushed to origin/feat/spindle-widget
+    // Simulate another commit already pushed to origin/feat/acme-widget
     const otherDir = tempDir('other-clone');
     await runRealGit(otherDir, ['clone', bare, 'clone']);
     const clone = path.join(otherDir, 'clone');
-    await runRealGit(clone, ['checkout', '-b', 'feat/spindle-widget', baseSha]);
+    await runRealGit(clone, ['checkout', '-b', 'feat/acme-widget', baseSha]);
     fs.writeFileSync(path.join(clone, 'conflict.txt'), 'remote commit\n');
     await runRealGit(clone, [...AUTHOR, 'add', 'conflict.txt']);
     await runRealGit(clone, [...AUTHOR, 'commit', '-m', 'remote diverged commit']);
-    await runRealGit(clone, ['push', 'origin', 'feat/spindle-widget']);
+    await runRealGit(clone, ['push', 'origin', 'feat/acme-widget']);
 
     const pushRes = await pushFeatureBranch(
-      { cwd: wt, expectedHeadBranch: 'feat/spindle-widget', expectedHeadSha: featureSha, confirmed: true },
+      { cwd: wt, expectedHeadBranch: 'feat/acme-widget', expectedHeadSha: featureSha, confirmed: true },
       deps
     );
     assert.equal(pushRes.ok, false);
@@ -555,17 +555,17 @@ describe('pushFeatureBranch & createPullRequest safety invariants', () => {
           const isDraft = args.includes('--draft');
           existingPr = {
             number: 42,
-            url: 'https://github.com/friend/spindle/pull/42',
-            title: 'Add spindle widget',
+            url: 'https://github.com/friend/acme/pull/42',
+            title: 'Add acme widget',
             state: 'OPEN',
             isDraft,
             reviewDecision: 'REVIEW_REQUIRED',
-            headRefName: 'feat/spindle-widget',
+            headRefName: 'feat/acme-widget',
             baseRefName: 'master',
             headRefOid: featureSha,
             updatedAt: '2026-12-23T18:00:00Z',
           };
-          return { stdout: 'https://github.com/friend/spindle/pull/42\n', stderr: '' };
+          return { stdout: 'https://github.com/friend/acme/pull/42\n', stderr: '' };
         }
         if (args[0] === 'pr' && args[1] === 'view') {
           return { stdout: JSON.stringify(existingPr), stderr: '' };
@@ -576,17 +576,17 @@ describe('pushFeatureBranch & createPullRequest safety invariants', () => {
 
     const preview = await previewGitAction({ cwd: wt, mode: 'create-pr' }, deps);
     assert.equal(preview.canProceed, true);
-    assert.equal(preview.headBranch, 'feat/spindle-widget');
+    assert.equal(preview.headBranch, 'feat/acme-widget');
     assert.equal(preview.baseBranch, 'master');
     assert.equal(preview.existingPr, null);
 
     const first = await createPullRequest(
       {
         cwd: wt,
-        expectedHeadBranch: 'feat/spindle-widget',
+        expectedHeadBranch: 'feat/acme-widget',
         expectedHeadSha: featureSha,
         baseBranch: 'master',
-        title: 'Add spindle widget',
+        title: 'Add acme widget',
         body: 'Summary of changes',
         draft: true,
         confirmed: true,
@@ -601,7 +601,7 @@ describe('pushFeatureBranch & createPullRequest safety invariants', () => {
     assert.equal(createdCount, 1);
 
     // Verify commit landed on bare origin's feature branch, NOT on master
-    const remoteFeature = (await runRealGit(bare, ['rev-parse', 'refs/heads/feat/spindle-widget'])).stdout.trim();
+    const remoteFeature = (await runRealGit(bare, ['rev-parse', 'refs/heads/feat/acme-widget'])).stdout.trim();
     const remoteMaster = (await runRealGit(bare, ['rev-parse', 'refs/heads/master'])).stdout.trim();
     assert.equal(remoteFeature, featureSha);
     assert.notEqual(remoteMaster, featureSha);
@@ -616,10 +616,10 @@ describe('pushFeatureBranch & createPullRequest safety invariants', () => {
     const second = await createPullRequest(
       {
         cwd: wt,
-        expectedHeadBranch: 'feat/spindle-widget',
+        expectedHeadBranch: 'feat/acme-widget',
         expectedHeadSha: secondSha,
         baseBranch: 'master',
-        title: 'Add spindle widget',
+        title: 'Add acme widget',
         body: 'Summary of changes',
         confirmed: true,
       },
@@ -696,7 +696,7 @@ describe('pushFeatureBranch & createPullRequest safety invariants', () => {
     const missingPrPush = await pushFeatureBranch(
       {
         cwd: wt,
-        expectedHeadBranch: 'feat/spindle-widget',
+        expectedHeadBranch: 'feat/acme-widget',
         expectedHeadSha: featureSha,
         requireOpenPr: true,
         workflowMode: 'collaborative-pr',
@@ -708,15 +708,15 @@ describe('pushFeatureBranch & createPullRequest safety invariants', () => {
     assert.equal(missingPrPush.errorKind, 'pr_not_found');
 
     // Now simulate existing open PR #42 at featureSha and a new local commit ahead of it
-    await runRealGit(wt, ['push', '-u', 'origin', 'feat/spindle-widget']);
+    await runRealGit(wt, ['push', '-u', 'origin', 'feat/acme-widget']);
     openPr = {
       number: 42,
-      url: 'https://github.com/friend/spindle/pull/42',
-      title: 'Add spindle widget',
+      url: 'https://github.com/friend/acme/pull/42',
+      title: 'Add acme widget',
       state: 'OPEN',
       isDraft: false,
       reviewDecision: 'REVIEW_REQUIRED',
-      headRefName: 'feat/spindle-widget',
+      headRefName: 'feat/acme-widget',
       baseRefName: 'master',
       headRefOid: featureSha,
       updatedAt: '2026-12-23T18:30:00Z',
@@ -739,11 +739,11 @@ describe('pushFeatureBranch & createPullRequest safety invariants', () => {
     const wrongPr = await pushFeatureBranch(
       {
         cwd: wt,
-        expectedHeadBranch: 'feat/spindle-widget',
+        expectedHeadBranch: 'feat/acme-widget',
         expectedHeadSha: updatedSha,
         requireOpenPr: true,
         expectedPrNumber: 999,
-        expectedPrUrl: 'https://github.com/friend/spindle/pull/42',
+        expectedPrUrl: 'https://github.com/friend/acme/pull/42',
         workflowMode: 'collaborative-pr',
         confirmed: true,
       },
@@ -751,17 +751,17 @@ describe('pushFeatureBranch & createPullRequest safety invariants', () => {
     );
     assert.equal(wrongPr.ok, false);
     assert.equal(wrongPr.errorKind, 'pr_mismatch');
-    assert.equal((await runRealGit(bare, ['rev-parse', 'refs/heads/feat/spindle-widget'])).stdout.trim(), featureSha);
+    assert.equal((await runRealGit(bare, ['rev-parse', 'refs/heads/feat/acme-widget'])).stdout.trim(), featureSha);
 
     // Exact verified Update PR succeeds fast-forward without touching master or force-pushing
     const updated = await pushFeatureBranch(
       {
         cwd: wt,
-        expectedHeadBranch: 'feat/spindle-widget',
+        expectedHeadBranch: 'feat/acme-widget',
         expectedHeadSha: updatedSha,
         requireOpenPr: true,
         expectedPrNumber: 42,
-        expectedPrUrl: 'https://github.com/friend/spindle/pull/42',
+        expectedPrUrl: 'https://github.com/friend/acme/pull/42',
         workflowMode: 'collaborative-pr',
         confirmed: true,
       },
@@ -770,7 +770,7 @@ describe('pushFeatureBranch & createPullRequest safety invariants', () => {
     assert.equal(updated.ok, true);
     assert.equal(updated.pr?.number, 42);
     assert.equal(updated.pr?.headRefOid, updatedSha);
-    assert.equal((await runRealGit(bare, ['rev-parse', 'refs/heads/feat/spindle-widget'])).stdout.trim(), updatedSha);
+    assert.equal((await runRealGit(bare, ['rev-parse', 'refs/heads/feat/acme-widget'])).stdout.trim(), updatedSha);
     assert.equal((await runRealGit(bare, ['rev-parse', 'refs/heads/master'])).stdout.trim(), baseSha);
     for (const args of gitCalls) {
       assert.ok(!args.includes('--force') && !args.includes('-f') && !args.includes('--force-with-lease') && !args.includes('--no-verify'));

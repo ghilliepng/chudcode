@@ -106,14 +106,14 @@ async function setupSpd033BlockedFixture(opts: {
   includePriorClaimOnFixedHead?: boolean;
 } = {}): Promise<Spd033BlockedFixture> {
   const temp = await mkdtemp(path.join(tmpdir(), 'chud-spd033-rem-'));
-  const root = path.join(temp, 'spindle');
+  const root = path.join(temp, 'acme');
   const workerDir = path.join(temp, 'wt-spd-033');
   const roadmapFile = path.join(root, 'ROADMAP.json');
   const approvalsFile = path.join(temp, 'roadmap-approvals.json');
   const headBranch = 'feat/spd-033-storage';
 
   await git(temp, 'init', '-b', 'master', root);
-  await git(root, 'remote', 'add', 'origin', 'https://github.com/team/spindle.git');
+  await git(root, 'remote', 'add', 'origin', 'https://github.com/team/acme.git');
   await writeFile(path.join(root, 'storage.ts'), 'export const v = 0;\n');
   await git(root, 'add', 'storage.ts');
   await git(root, ...AUTHOR, 'commit', '-m', 'seed');
@@ -182,7 +182,7 @@ async function setupSpd033BlockedFixture(opts: {
     reviewBase: baseTip,
     startApproval: { token, expiresAt: yesterday },
     pullRequest: {
-      url: 'https://github.com/team/spindle/pull/8',
+      url: 'https://github.com/team/acme/pull/8',
       number: 8,
       title: 'SPD-033: storage security',
       commit: oldPrHead,
@@ -197,7 +197,7 @@ async function setupSpd033BlockedFixture(opts: {
         updatedAt: '2026-12-24T00:30:00.000Z',
         workerId: 'worker-spd-033',
         prNumber: 8,
-        prUrl: 'https://github.com/team/spindle/pull/8',
+        prUrl: 'https://github.com/team/acme/pull/8',
         headBranch,
         baseBranch: 'master',
         conflictHeadOid: oldPrHead,
@@ -238,7 +238,7 @@ async function setupSpd033BlockedFixture(opts: {
             taskId: 'SPD-033',
             workerId: 'worker-spd-033',
             prNumber: 8,
-            prUrl: 'https://github.com/team/spindle/pull/8',
+            prUrl: 'https://github.com/team/acme/pull/8',
             headBranch,
             baseBranch: 'master',
             conflictHeadOid: oldPrHead,
@@ -263,7 +263,7 @@ async function setupSpd033BlockedFixture(opts: {
     [
       'worker-spd-033',
       {
-        projectId: 'proj-spindle',
+        projectId: 'proj-acme',
         provider: 'claude',
         activity: 'completed',
         worktreePath: workerDir,
@@ -524,7 +524,7 @@ describe('SPD-033 blocked state recovery & end-to-end remainingIssues verificati
       const runTick = async () => {
         await tick(
           undefined,
-          [{ id: 'proj-spindle', workspaceRoot: env.root, collaborativePr: true }],
+          [{ id: 'proj-acme', workspaceRoot: env.root, collaborativePr: true }],
           async (id) => env.shells.get(id) ?? null,
           async (input) => {
             launches.push(input);
@@ -584,7 +584,7 @@ describe('SPD-033 blocked state recovery & end-to-end remainingIssues verificati
         ],
       });
       env.shells.set(reviewId, {
-        projectId: 'proj-spindle',
+        projectId: 'proj-acme',
         provider: 'claude',
         activity: 'completed',
         worktreePath: reviewDir,
@@ -607,9 +607,9 @@ describe('SPD-033 blocked state recovery & end-to-end remainingIssues verificati
 
       // PullRequestsService surfaces Update PR (canUpdatePr: true), keeps canMerge: false, and exposes notes + dispositions
       const project: Project = {
-        id: 'proj-spindle',
-        name: 'spindle',
-        displayName: 'Spindle',
+        id: 'proj-acme',
+        name: 'acme',
+        displayName: 'Acme',
         path: env.root,
         gitWorkflowMode: 'collaborative-pr',
         collapsed: false,
@@ -644,7 +644,7 @@ describe('SPD-033 blocked state recovery & end-to-end remainingIssues verificati
           stdout: JSON.stringify([
             {
               number: 8,
-              url: 'https://github.com/team/spindle/pull/8',
+              url: 'https://github.com/team/acme/pull/8',
               title: 'SPD-033: storage security',
               state: 'OPEN',
               isDraft: false,
@@ -683,7 +683,7 @@ describe('SPD-033 blocked state recovery & end-to-end remainingIssues verificati
       const runTick = async () => {
         await tick(
           undefined,
-          [{ id: 'proj-spindle', workspaceRoot: env.root, collaborativePr: true }],
+          [{ id: 'proj-acme', workspaceRoot: env.root, collaborativePr: true }],
           async (id) => env.shells.get(id) ?? null,
           async (input) => {
             launches.push(input);
@@ -730,7 +730,7 @@ describe('SPD-033 blocked state recovery & end-to-end remainingIssues verificati
         ],
       });
       env.shells.set(revId1, {
-        projectId: 'proj-spindle',
+        projectId: 'proj-acme',
         provider: 'claude',
         activity: 'completed',
         worktreePath: reviewFailDir,
@@ -786,7 +786,7 @@ describe('SPD-033 blocked state recovery & end-to-end remainingIssues verificati
         ],
       });
       env.shells.set(revId2, {
-        projectId: 'proj-spindle',
+        projectId: 'proj-acme',
         provider: 'claude',
         activity: 'completed',
         worktreePath: reviewPassDir,
@@ -857,7 +857,7 @@ describe('Fail-closed negative cases for reviewer approval, commit mismatch, and
         const runTick = async () => {
           await tick(
             undefined,
-            [{ id: 'proj-spindle', workspaceRoot: env.root, collaborativePr: true }],
+            [{ id: 'proj-acme', workspaceRoot: env.root, collaborativePr: true }],
             async (id) => env.shells.get(id) ?? null,
             async () => {},
             env.approvalsFile,
@@ -878,7 +878,7 @@ describe('Fail-closed negative cases for reviewer approval, commit mismatch, and
         await git(env.root, 'worktree', 'add', '--detach', reviewDir, env.fixedHead);
         await putGitReport(reviewDir, 't3-review.json', testCase.reviewJson(env.fixedHead));
         env.shells.set(revId, {
-          projectId: 'proj-spindle',
+          projectId: 'proj-acme',
           provider: 'claude',
           activity: 'completed',
           worktreePath: reviewDir,
@@ -912,7 +912,7 @@ describe('Fail-closed negative cases for reviewer approval, commit mismatch, and
       const runTick = async () => {
         await tick(
           undefined,
-          [{ id: 'proj-spindle', workspaceRoot: env.root, collaborativePr: true }],
+          [{ id: 'proj-acme', workspaceRoot: env.root, collaborativePr: true }],
           async (id) => env.shells.get(id) ?? null,
           async () => {},
           env.approvalsFile,
@@ -949,7 +949,7 @@ describe('Fail-closed negative cases for reviewer approval, commit mismatch, and
         ],
       });
       env.shells.set(revId, {
-        projectId: 'proj-spindle',
+        projectId: 'proj-acme',
         provider: 'claude',
         activity: 'completed',
         worktreePath: reviewDir,
@@ -988,7 +988,7 @@ describe('Fail-closed negative cases for reviewer approval, commit mismatch, and
         const launches: LaunchInput[] = [];
         await tick(
           undefined,
-          [{ id: 'proj-spindle', workspaceRoot: env.root, collaborativePr: true }],
+          [{ id: 'proj-acme', workspaceRoot: env.root, collaborativePr: true }],
           async (id) => env.shells.get(id) ?? null,
           async (input) => {
             launches.push(input);

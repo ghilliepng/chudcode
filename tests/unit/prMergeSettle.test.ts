@@ -13,7 +13,7 @@ const HEAD = 'a'.repeat(40);
 const OTHER_HEAD = 'b'.repeat(40);
 const MERGE_SHA = 'c'.repeat(40);
 const BRANCH = 'feat/spd-025-shader-cache';
-const PR_URL = 'https://github.com/team/spindle/pull/25';
+const PR_URL = 'https://github.com/team/acme/pull/25';
 const TITLE = 'SPD-025: Shader cache eviction';
 const CONFIRMED = JSON.stringify({ merged: true, sha: MERGE_SHA });
 
@@ -34,15 +34,15 @@ interface Options {
 
 function setup(opts: Options = {}) {
   const store = new LocalStore(tempDir('pr-merge-settle'));
-  const project = store.addProject('C:/mock/spindle') as Project;
+  const project = store.addProject('C:/mock/acme') as Project;
   const make = (title: string, patch: Partial<Session> = {}): Session => {
     const s = store.createSession({ projectId: project.id, title, provider: 'claude', model: 'claude-sonnet-5-6' });
     return Object.assign(s, { status: 'idle' as const }, patch);
   };
-  const workerDir = 'C:/mock/spindle/.claude/worktrees/spd-025';
+  const workerDir = 'C:/mock/acme/.claude/worktrees/spd-025';
   const worker = make(TITLE, {
     cwd: workerDir,
-    worktree: { path: workerDir, branch: BRANCH, baseRef: 'master', repoRoot: 'C:/mock/spindle' },
+    worktree: { path: workerDir, branch: BRANCH, baseRef: 'master', repoRoot: 'C:/mock/acme' },
     roadmapTask: { id: 'SPD-025', role: 'worker' },
     ...opts.worker,
   });
@@ -84,7 +84,7 @@ function setup(opts: Options = {}) {
     pathExists: () => true,
     readFile: async () => JSON.stringify({ version: 1, milestones: [{ id: 'm1', title: 'M1', tasks }] }),
     runGit: async (_cwd, args) => {
-      if (args[0] === 'remote') return { stdout: 'https://github.com/team/spindle.git\n', stderr: '' };
+      if (args[0] === 'remote') return { stdout: 'https://github.com/team/acme.git\n', stderr: '' };
       if (args[0] === 'branch') return { stdout: `${opts.workerBranch ?? BRANCH}\n`, stderr: '' };
       if (args.includes('HEAD')) return { stdout: `${opts.workerHead ?? HEAD}\n`, stderr: '' };
       return { stdout: '.git\n', stderr: '' };
@@ -124,7 +124,7 @@ function setup(opts: Options = {}) {
   });
 
   const request: MergePrRequest = {
-    projectId: project.id, prNumber: 25, prUrl: PR_URL, repoSlug: 'team/spindle',
+    projectId: project.id, prNumber: 25, prUrl: PR_URL, repoSlug: 'team/acme',
     expectedHeadBranch: BRANCH, expectedHeadSha: HEAD, expectedBaseBranch: 'master',
     mergeMethod: 'squash', confirmed: true,
   };
@@ -229,7 +229,7 @@ describe('settling the linked task chat after a confirmed merge', () => {
   it('does not settle when ownership is uncertain', async () => {
     const cases: Array<[string, Options]> = [
       ['worktree is on another branch', { workerBranch: 'feat/other' }],
-      ['task records another PR', { task: { pullRequest: { url: 'https://github.com/team/spindle/pull/99', number: 25 } } }],
+      ['task records another PR', { task: { pullRequest: { url: 'https://github.com/team/acme/pull/99', number: 25 } } }],
       ['linked chat belongs to another task', { worker: { roadmapTask: { id: 'SPD-099', role: 'worker' } } }],
       ['linked chat is a reviewer', { worker: { roadmapTask: { id: 'SPD-025', role: 'reviewer' } } }],
       ['linked chat is in another project', { worker: { projectId: 'someone-else' } }],

@@ -50,13 +50,13 @@ function assertNoLeak(text: string, projectDir: string) {
 test('a rename survives a restart and leaves the path and sessions alone', () => {
   const { dir, projectDir, store, project, session } = setup();
   assert.equal(getProjectDisplayName(project), FOLDER);
-  const renamed = store.renameProject(project.id, '  Okaerinyasai\n ');
-  assert.equal(renamed?.displayName, 'Okaerinyasai');
+  const renamed = store.renameProject(project.id, '  Demo Project\n ');
+  assert.equal(renamed?.displayName, 'Demo Project');
   store.saveNow();
 
   const again = new LocalStore(dir);
   const p = again.getProject(project.id);
-  assert.equal(p?.displayName, 'Okaerinyasai');
+  assert.equal(p?.displayName, 'Demo Project');
   assert.equal(p?.path, projectDir);
   assert.ok(fs.existsSync(projectDir));
   assert.equal(again.getSession(session.id)?.projectId, project.id);
@@ -76,12 +76,12 @@ test('a pending rename is applied once at startup, then a later rename wins', as
   const { dir, store, project } = setup();
   store.saveNow();
   const pending = path.join(dir, 'pending-project-renames.json');
-  fs.writeFileSync(pending, JSON.stringify({ [project.id]: 'Okaerinyasai', unknown: 'x' }));
+  fs.writeFileSync(pending, JSON.stringify({ [project.id]: 'Demo Project', unknown: 'x' }));
 
   const second = new LocalStore(dir);
-  assert.equal(second.getProject(project.id)?.displayName, 'Okaerinyasai');
+  assert.equal(second.getProject(project.id)?.displayName, 'Demo Project');
   assert.ok(await waitFor(() => !fs.existsSync(pending)));
-  assert.match(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'), /"displayName":"Okaerinyasai"/);
+  assert.match(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'), /"displayName":"Demo Project"/);
   second.renameProject(project.id, 'Later');
   second.saveNow();
   assert.equal(new LocalStore(dir).getProject(project.id)?.displayName, 'Later');
@@ -100,10 +100,10 @@ test('Discord gets the display name or a generic label, never folder, path, bran
   assert.match(JSON.stringify(frames[0]), new RegExp(GENERIC_DISCORD_PROJECT_LABEL));
 
   // Sent straight away, without waiting for the throttle.
-  store.renameProject(project.id, 'Okaerinyasai');
+  store.renameProject(project.id, 'Demo Project');
   rpc.notifyProjectRenamed();
   assert.equal(frames.length, 2);
-  assert.match(String(frames[1].args.activity.details), /Okaerinyasai/);
+  assert.match(String(frames[1].args.activity.details), /Demo Project/);
 
   // Every state it can show: tools (including ones named after the project), 1, 2 and 3 running sessions.
   const running = (s: Session, tool: string) => {
@@ -129,5 +129,5 @@ test('Discord gets the display name or a generic label, never folder, path, bran
   }
   assert.ok(frames.length > 14);
   for (const f of frames) assertNoLeak(JSON.stringify(f), projectDir);
-  assert.match(String(frames.at(-1)!.args.activity.state), /Okaerinyasai/);
+  assert.match(String(frames.at(-1)!.args.activity.state), /Demo Project/);
 });

@@ -40,25 +40,25 @@ describe('per-project collaborative PR mode in LocalStore', () => {
   it('defaults projects to solo and persists collaborative-pr mode per project', () => {
     const dir = tempDir('store-collab');
     const soloDir = path.join(dir, 'personal');
-    const spindleDir = path.join(dir, 'spindle');
+    const acmeDir = path.join(dir, 'acme');
     fs.mkdirSync(soloDir, { recursive: true });
-    fs.mkdirSync(spindleDir, { recursive: true });
+    fs.mkdirSync(acmeDir, { recursive: true });
 
     const store = new LocalStore(dir);
     const solo = store.addProject(soloDir);
-    const spindle = store.addProject(spindleDir);
+    const acme = store.addProject(acmeDir);
 
     assert.equal(solo.gitWorkflowMode, undefined);
-    const updated = store.setProjectWorkflowMode(spindle.id, 'collaborative-pr');
+    const updated = store.setProjectWorkflowMode(acme.id, 'collaborative-pr');
     assert.equal(updated?.gitWorkflowMode, 'collaborative-pr');
     assert.equal(store.getProject(solo.id)?.gitWorkflowMode, undefined);
 
     store.saveNow();
     const reloaded = new LocalStore(dir);
-    assert.equal(reloaded.getProject(spindle.id)?.gitWorkflowMode, 'collaborative-pr');
+    assert.equal(reloaded.getProject(acme.id)?.gitWorkflowMode, 'collaborative-pr');
     assert.equal(reloaded.getProject(solo.id)?.gitWorkflowMode, undefined);
 
-    const reverted = reloaded.setProjectWorkflowMode(spindle.id, 'solo');
+    const reverted = reloaded.setProjectWorkflowMode(acme.id, 'solo');
     assert.equal(reverted?.gitWorkflowMode, undefined);
   });
 });
@@ -66,7 +66,7 @@ describe('per-project collaborative PR mode in LocalStore', () => {
 describe('collaborative PR roadmap lifecycle & state tracking', () => {
   it('never auto-merges into master when project is in collaborative PR mode', async () => {
     const dir = tempDir('collab-nomerge');
-    const root = path.join(dir, 'spindle');
+    const root = path.join(dir, 'acme');
     const worker = path.join(root, '.claude', 'worktrees', 'sp-01');
     await runGit(dir, 'init', '-b', 'master', root);
     await runGit(root, ...AUTHOR, 'commit', '--allow-empty', '-m', 'seed');
@@ -148,7 +148,7 @@ describe('collaborative PR roadmap lifecycle & state tracking', () => {
     const task = makeJob({
       phase: 'awaiting remote review',
       pullRequest: {
-        url: 'https://github.com/friend/spindle/pull/17',
+        url: 'https://github.com/friend/acme/pull/17',
         number: 17,
         title: 'SP-01: Add collaborative feature',
         commit: sha1,
@@ -222,7 +222,7 @@ describe('collaborative PR roadmap lifecycle & state tracking', () => {
 
   it('transitions closed-without-merge PRs to changes requested and reconciles standalone projects', async () => {
     const dir = tempDir('collab-closed');
-    const root = path.join(dir, 'spindle');
+    const root = path.join(dir, 'acme');
     await runGit(dir, 'init', '-b', 'master', root);
     await runGit(root, ...AUTHOR, 'commit', '--allow-empty', '-m', 'seed');
 
@@ -230,7 +230,7 @@ describe('collaborative PR roadmap lifecycle & state tracking', () => {
     const task = makeJob({
       phase: 'awaiting remote review',
       pullRequest: {
-        url: 'https://github.com/friend/spindle/pull/99',
+        url: 'https://github.com/friend/acme/pull/99',
         number: 99,
         commit: sha,
         headOid: sha,
@@ -271,14 +271,14 @@ describe('collaborative PR roadmap lifecycle & state tracking', () => {
   it('excludes passive awaiting remote review PRs from Review Inbox while keeping ready to merge', () => {
     const project: EnvironmentProject = {
       environmentId: 'local',
-      id: 'spindle',
-      title: 'Spindle',
-      workspaceRoot: 'C:/spindle',
+      id: 'acme',
+      title: 'Acme',
+      workspaceRoot: 'C:/acme',
       gitWorkflowMode: 'collaborative-pr',
     };
     const doc = {
       version: 1,
-      projectName: 'Spindle',
+      projectName: 'Acme',
       vision: '',
       updatedAt: '2026-12-23T00:00:00Z',
       milestones: [
@@ -292,7 +292,7 @@ describe('collaborative PR roadmap lifecycle & state tracking', () => {
               id: 'SP-02',
               phase: 'awaiting remote review',
               pullRequest: {
-                url: 'https://github.com/friend/spindle/pull/5',
+                url: 'https://github.com/friend/acme/pull/5',
                 number: 5,
                 commit: 'a'.repeat(40),
                 baseBranch: 'master',
@@ -304,7 +304,7 @@ describe('collaborative PR roadmap lifecycle & state tracking', () => {
       ],
     } as unknown as ProjectRoadmapDocument;
 
-    const entries = collectInboxEntries([project], { 'local:spindle': doc }, () => 'completed');
+    const entries = collectInboxEntries([project], { 'local:acme': doc }, () => 'completed');
     assert.equal(entries.find((e) => e.task.id === 'SP-01')?.bucket, 'merge');
     assert.equal(entries.find((e) => e.task.id === 'SP-02'), undefined);
   });

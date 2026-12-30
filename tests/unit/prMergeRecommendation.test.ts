@@ -1,7 +1,7 @@
 // @timeout 180
 // Unit & UI tests for deterministic Pull Request merge-method recommendations in the Merge PR modal:
 // - Repository-enforced single-method policy takes priority and is labeled honestly as policy
-// - Spindle PR #10 fixture (two substantive implementation + migration-fix commits, clean checks)
+// - Acme PR #10 fixture (two substantive implementation + migration-fix commits, clean checks)
 // - Shared-history / merge commits, single-commit, iterative/WIP/fixup, and linear rebase fallbacks
 // - No unsupported certainty from commit titles; unknown/head-mismatched evidence falls back neutrally
 // - Re-check head refresh recomputes recommendation & requires conscious confirmation while preserving
@@ -36,10 +36,10 @@ const SHA_STALE = '9'.repeat(40);
 
 function makeProject(overrides: Partial<Project> = {}): Project {
   return {
-    id: 'proj-spindle',
-    name: 'spindle',
-    displayName: 'Spindle',
-    path: 'C:/mock/spindle',
+    id: 'proj-acme',
+    name: 'acme',
+    displayName: 'Acme',
+    path: 'C:/mock/acme',
     gitWorkflowMode: 'collaborative-pr',
     collapsed: false,
     addedAt: 1,
@@ -112,13 +112,13 @@ function makeEvidenceGraphQl(input: {
 
 function makePrItem(overrides: Partial<PullRequestItem> = {}): PullRequestItem {
   return {
-    id: 'team/spindle#10',
-    projectId: 'proj-spindle',
-    projectName: 'Spindle',
-    matchedProjectIds: ['proj-spindle'],
-    repoSlug: 'team/spindle',
+    id: 'team/acme#10',
+    projectId: 'proj-acme',
+    projectName: 'Acme',
+    matchedProjectIds: ['proj-acme'],
+    repoSlug: 'team/acme',
     number: 10,
-    url: 'https://github.com/team/spindle/pull/10',
+    url: 'https://github.com/team/acme/pull/10',
     title: 'SPD-010: Account profile storage and migration',
     state: 'open',
     isDraft: false,
@@ -181,7 +181,7 @@ describe('deterministic PR merge-method recommendation engine', () => {
   });
 
   it('prefers repository-enforced single-method policy first and labels it as policy (never heuristic)', () => {
-    const spindlePr10Evidence: PullRequestMergeEvidence = {
+    const acmePr10Evidence: PullRequestMergeEvidence = {
       headRefOid: SHA_C2,
       baseRefName: 'master',
       commitCount: 2,
@@ -199,7 +199,7 @@ describe('deterministic PR merge-method recommendation engine', () => {
       viewerDefaultMergeMethod: 'squash',
       headRefOid: SHA_C2,
       baseRefName: 'master',
-      evidence: spindlePr10Evidence,
+      evidence: acmePr10Evidence,
     })!;
     assert.equal(rec.method, 'squash');
     assert.equal(rec.source, 'repo_policy');
@@ -212,7 +212,7 @@ describe('deterministic PR merge-method recommendation engine', () => {
     );
   });
 
-  it('recommends merge commit for Spindle PR #10 (two substantive implementation/migration-fix commits) and falls back cleanly when merge is disallowed', () => {
+  it('recommends merge commit for Acme PR #10 (two substantive implementation/migration-fix commits) and falls back cleanly when merge is disallowed', () => {
     const pr10Evidence: PullRequestMergeEvidence = {
       headRefOid: SHA_C2,
       baseRefName: 'master',
@@ -482,8 +482,8 @@ describe('deterministic PR merge-method recommendation engine', () => {
   });
 });
 
-describe('PullRequestsService.previewMergePullRequest recommendation integration (Spindle PR #10 fixture)', () => {
-  it('computes exact-head Spindle PR #10 recommendation via read-only GraphQL without mutating GitHub and recomputes when head changes', async () => {
+describe('PullRequestsService.previewMergePullRequest recommendation integration (Acme PR #10 fixture)', () => {
+  it('computes exact-head Acme PR #10 recommendation via read-only GraphQL without mutating GitHub and recomputes when head changes', async () => {
     const project = makeProject();
     let currentHead = SHA_C2;
     let currentEvidence = makeEvidenceGraphQl({
@@ -523,7 +523,7 @@ describe('PullRequestsService.previewMergePullRequest recommendation integration
               phase: 'awaiting remote review',
               reviewedCommit: SHA_C2,
               pullRequest: {
-                url: 'https://github.com/team/spindle/pull/10',
+                url: 'https://github.com/team/acme/pull/10',
                 number: 10,
                 commit: SHA_C2,
                 headOid: SHA_C2,
@@ -548,7 +548,7 @@ describe('PullRequestsService.previewMergePullRequest recommendation integration
       readFile: async () => roadmapJson,
       runGit: async (_cwd, args) => {
         if (args[0] === 'rev-parse') return { stdout: '.git\n', stderr: '' };
-        return { stdout: 'https://github.com/team/spindle.git\n', stderr: '' };
+        return { stdout: 'https://github.com/team/acme.git\n', stderr: '' };
       },
       runGh: async (_cwd, args) => {
         ghCalls.push([...args]);
@@ -558,7 +558,7 @@ describe('PullRequestsService.previewMergePullRequest recommendation integration
           return {
             stdout: JSON.stringify({
               number: 10,
-              url: 'https://github.com/team/spindle/pull/10',
+              url: 'https://github.com/team/acme/pull/10',
               title: 'SPD-010: Account profile storage and migration',
               state: 'OPEN',
               isDraft: false,
@@ -605,8 +605,8 @@ describe('PullRequestsService.previewMergePullRequest recommendation integration
     const preview1 = await service.previewMergePullRequest({
       projectId: project.id,
       prNumber: 10,
-      prUrl: 'https://github.com/team/spindle/pull/10',
-      repoSlug: 'team/spindle',
+      prUrl: 'https://github.com/team/acme/pull/10',
+      repoSlug: 'team/acme',
       expectedHeadSha: SHA_C2,
       expectedHeadBranch: 'feat/spd-010-profile-storage',
       expectedBaseBranch: 'master',
@@ -636,8 +636,8 @@ describe('PullRequestsService.previewMergePullRequest recommendation integration
     const preview2 = await service.previewMergePullRequest({
       projectId: project.id,
       prNumber: 10,
-      prUrl: 'https://github.com/team/spindle/pull/10',
-      repoSlug: 'team/spindle',
+      prUrl: 'https://github.com/team/acme/pull/10',
+      repoSlug: 'team/acme',
       taskId: 'SPD-010',
     });
 
@@ -657,9 +657,9 @@ describe('MergePrConfirmModal selection transitions and rendered UI markup', () 
   const basePreview = (overrides: Partial<PreviewMergePrResult> = {}): PreviewMergePrResult => ({
     ok: true,
     canMerge: true,
-    repoSlug: 'team/spindle',
+    repoSlug: 'team/acme',
     prNumber: 10,
-    prUrl: 'https://github.com/team/spindle/pull/10',
+    prUrl: 'https://github.com/team/acme/pull/10',
     title: 'SPD-010: Account profile storage and migration',
     state: 'open',
     isDraft: false,
@@ -849,7 +849,7 @@ describe('MergePrConfirmModal selection transitions and rendered UI markup', () 
     assert.doesNotMatch(policyHtml, /Create a merge commit/);
     assert.doesNotMatch(policyHtml, /Rebase and merge/);
 
-    // 3. Refreshed head change disables Confirm Merge until Cam consciously acknowledges updated commit
+    // 3. Refreshed head change disables Confirm Merge until the user consciously acknowledges updated commit
     const unackedHtml = renderToStaticMarkup(
       h(MergePrConfirmModalContent, {
         pr,
