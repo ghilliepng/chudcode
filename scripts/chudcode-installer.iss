@@ -3,7 +3,7 @@
 ; without UAC, keeping Chud Code's built-in rolling auto-updater (electron/autoUpdater.ts) working.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.3.1"
+  #define MyAppVersion "2.3.2"
 #endif
 
 #ifndef MyAppSourceDir
