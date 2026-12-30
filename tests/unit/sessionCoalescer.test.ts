@@ -1,7 +1,12 @@
 // The main process's 'session-updated' batching before IPC (per-session timers and windows).
 import { test, mock, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSessionCoalescer, sessionUpdateIntervalMs } from '../../electron/sessionCoalescer';
+import {
+  createSessionCoalescer,
+  isSessionWatched,
+  prepareRendererSessionEvent,
+  sessionUpdateIntervalMs,
+} from '../../electron/sessionCoalescer';
 import type { Session, StreamEventPayload } from '../../shared/types';
 
 beforeEach(() => mock.timers.enable({ apis: ['setTimeout'] }));
@@ -146,4 +151,100 @@ test('while throttled (window hidden) updates wait 1.5 s; un-throttling flushes 
   c.push(update('a', 'after'));
   mock.timers.tick(50);
   assert.equal(titles().at(-1), 'after', 'back to the normal 50 ms window');
+});
+
+test('isSessionWatched matches watched roots and nested descendant subagents', () => {
+  const byId = new Map<string, Session>([
+    ['root', { id: 'root' } as Session],
+    ['child', { id: 'child', parentId: 'root' } as Session],
+    ['grand', { id: 'grand', parentId: 'child' } as Session],
+    ['other', { id: 'other' } as Session],
+    ['cycleA', { id: 'cycleA', parentId: 'cycleB' } as Session],
+    ['cycleB', { id: 'cycleB', parentId: 'cycleA' } as Session],
+  ]);
+  const lookup = (id: string) => byId.get(id);
+  const roots = new Set(['root']);
+  assert.equal(isSessionWatched(byId.get('root'), roots, lookup), true);
+  assert.equal(isSessionWatched(byId.get('child'), roots, lookup), true);
+  assert.equal(isSessionWatched(byId.get('grand'), roots, lookup), true);
+  assert.equal(isSessionWatched(byId.get('other'), roots, lookup), false);
+  assert.equal(isSessionWatched(byId.get('cycleA'), roots, lookup), false);
+  assert.equal(isSessionWatched(byId.get('root'), new Set(), lookup), false);
+});
+
+test('prepareRendererSessionEvent sends full payloads for watched sessions and stale summaries for unwatched ones', () => {
+  const fullBg = {
+    id: 'bg',
+    title: 'Background',
+    status: 'running',
+    messagesLoaded: true,
+    messages: [{ id: 'm1', role: 'assistant', content: 'huge output', timestamp: 1 }],
+  } as unknown as Session;
+  const fullWatched = {
+    id: 'active',
+    title: 'Active',
+    status: 'running',
+    messagesLoaded: true,
+    messages: [{ id: 'm2', role: 'assistant', content: 'live token', timestamp: 2 }],
+  } as unknown as Session;
+  const subWatched = {
+    id: 'sub',
+    parentId: 'active',
+    title: 'Subagent',
+    status: 'running',
+    messagesLoaded: true,
+    messages: [{ id: 'm3', role: 'assistant', content: 'sub output', timestamp: 3 }],
+  } as unknown as Session;
+  const alreadySummary = {
+    id: 'renamed',
+    title: 'Renamed',
+    status: 'idle',
+    messagesLoaded: false,
+    messages: [],
+  } as unknown as Session;
+  const byId = new Map<string, Session>([
+    ['bg', fullBg],
+    ['active', fullWatched],
+    ['sub', subWatched],
+    ['renamed', alreadySummary],
+  ]);
+  const opts = {
+    watchedInitialized: true,
+    watchedRoots: new Set(['active']),
+    lookupSession: (id: string) => byId.get(id),
+    toSummary: (s: Session) => ({ ...s, messages: [], messagesLoaded: false }),
+  };
+
+  // Before renderer reports watched sessions: pass through untouched.
+  const preInit = prepareRendererSessionEvent(
+    { type: 'session-updated', session: fullBg },
+    { ...opts, watchedInitialized: false }
+  );
+  assert.equal(preInit.session, fullBg);
+
+  // Watched root and descendant subagent receive full transcript.
+  assert.equal(prepareRendererSessionEvent({ type: 'session-updated', session: fullWatched }, opts).session, fullWatched);
+  assert.equal(prepareRendererSessionEvent({ type: 'session-updated', session: subWatched }, opts).session, subWatched);
+
+  // Unwatched active session is stripped to a summary with messagesStale=true.
+  const stripped = prepareRendererSessionEvent({ type: 'session-updated', session: fullBg }, opts);
+  assert.deepEqual(stripped.session?.messages, []);
+  assert.equal(stripped.session?.messagesLoaded, false);
+  assert.equal(stripped.session?.messagesStale, true);
+
+  // Already-unloaded metadata summary passes through without messagesStale.
+  const metaOnly = prepareRendererSessionEvent({ type: 'session-updated', session: alreadySummary }, opts);
+  assert.equal(metaOnly.session, alreadySummary);
+  assert.equal(metaOnly.session?.messagesStale, undefined);
+});
+
+test('flushMatching flushes only matching pending sessions', () => {
+  const { c, titles } = setup();
+  c.push(update('a', 'a0'));
+  c.push(update('b', 'b0'));
+  c.flushMatching((ev) => ev.session?.id === 'b');
+  assert.deepEqual(titles(), ['b0']);
+  assert.equal(c.pendingCount(), 1);
+  mock.timers.tick(50);
+  assert.deepEqual(titles(), ['b0', 'a0']);
 });

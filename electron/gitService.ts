@@ -96,15 +96,61 @@ const LFS_FILTER_COMMANDS = new Set([
   'git-lfs filter-process --skip',
 ]);
 const FILTER_GUARD_TTL_MS = 3000;
-const filterGuardCache = new Map<string, { at: number; args: string[] }>();
+const FILTER_GUARD_MTIME_TTL_MS = 60_000;
+const filterGuardCache = new Map<string, { at: number; configStamp: string | null; args: string[] }>();
 
 const filterGuardInflight = new Map<string, Promise<string[]>>();
 
+/**
+ * Cheaply stats `.git/config` (resolving worktree `.git` pointer files without spawning git).
+ * Returns `"mtimeMs:size"` when found, or `null` when `.git` is elsewhere (falls back to 3s TTL).
+ */
+async function readGitConfigStamp(cwd: string): Promise<string | null> {
+  try {
+    const dotGit = path.join(cwd, '.git');
+    const st = await fsp.stat(dotGit);
+    let configPath: string;
+    if (st.isDirectory()) {
+      configPath = path.join(dotGit, 'config');
+    } else if (st.isFile() && st.size < 4096) {
+      const raw = await fsp.readFile(dotGit, 'utf8');
+      const m = /^gitdir:\s*(.+)$/im.exec(raw);
+      if (!m) return null;
+      const gitDir = path.resolve(cwd, m[1].trim());
+      // Worktrees share `<commonDir>/config` (indicated by `<gitDir>/commondir`).
+      let commonDir = gitDir;
+      try {
+        const relCommon = (await fsp.readFile(path.join(gitDir, 'commondir'), 'utf8')).trim();
+        if (relCommon) commonDir = path.resolve(gitDir, relCommon);
+      } catch {
+        // single gitdir without commondir
+      }
+      configPath = path.join(commonDir, 'config');
+    } else {
+      return null;
+    }
+    const cst = await fsp.stat(configPath);
+    return `${Math.trunc(cst.mtimeMs)}:${cst.size}`;
+  } catch {
+    return null;
+  }
+}
+
 /** Concurrent callers for one folder share a single `git config` child instead of one each. */
-export function repoFilterGuardArgs(cwd: string): Promise<string[]> {
+export async function repoFilterGuardArgs(cwd: string): Promise<string[]> {
   const key = path.resolve(cwd).toLowerCase();
   const hit = filterGuardCache.get(key);
-  if (hit && Date.now() - hit.at < FILTER_GUARD_TTL_MS) return Promise.resolve(hit.args);
+  const now = Date.now();
+  if (hit) {
+    if (hit.configStamp !== null && now - hit.at < FILTER_GUARD_MTIME_TTL_MS) {
+      const currentStamp = await readGitConfigStamp(cwd);
+      if (currentStamp !== null && currentStamp === hit.configStamp) {
+        return hit.args;
+      }
+    } else if (hit.configStamp === null && now - hit.at < FILTER_GUARD_TTL_MS) {
+      return hit.args;
+    }
+  }
   const pending = filterGuardInflight.get(key);
   if (pending) return pending;
   const job = computeRepoFilterGuardArgs(cwd, key).finally(() => filterGuardInflight.delete(key));
@@ -113,6 +159,7 @@ export function repoFilterGuardArgs(cwd: string): Promise<string[]> {
 }
 
 async function computeRepoFilterGuardArgs(cwd: string, key: string): Promise<string[]> {
+  const configStamp = await readGitConfigStamp(cwd);
   let out = '';
   try {
     const res = await execFileAsync('git', [...SAFE_GIT_PREFIX, 'config', '-z', '--get-regexp', '^filter\.'], {
@@ -149,7 +196,7 @@ async function computeRepoFilterGuardArgs(cwd: string, key: string): Promise<str
     for (const v of ['clean', 'smudge', 'process']) args.push('-c', `filter.${name}.${v}=`);
     args.push('-c', `filter.${name}.required=false`);
   }
-  filterGuardCache.set(key, { at: Date.now(), args });
+  filterGuardCache.set(key, { at: Date.now(), configStamp, args });
   if (filterGuardCache.size > 200) filterGuardCache.delete(filterGuardCache.keys().next().value as string);
   return args;
 }
@@ -276,37 +323,83 @@ export function parseWorktreeList(wtOut: string, projectPath: string): GitWorktr
 }
 
 async function detectLocalDefaultBranch(cwd: string): Promise<string | undefined> {
-  const originHead = await runGit(cwd, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).catch(() => '');
-  if (originHead.trim()) return originHead.trim().replace(/^origin\//, '');
-  for (const candidate of ['main', 'master']) {
-    const existsRemote = await runGit(cwd, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${candidate}^{commit}`])
-      .then(() => true)
-      .catch(() => false);
-    if (existsRemote) return candidate;
+  // Single `for-each-ref` call replaces up to 5 sequential `symbolic-ref` / `rev-parse` spawns.
+  const out = await runGit(cwd, [
+    'for-each-ref',
+    '--format=%(refname)\t%(symref:short)',
+    'refs/remotes/origin/HEAD',
+    'refs/remotes/origin/main',
+    'refs/remotes/origin/master',
+    'refs/heads/main',
+    'refs/heads/master',
+  ]).catch(() => '');
+  if (!out.trim()) return undefined;
+  const refs = new Map<string, string>();
+  for (const line of out.split(/\r?\n/)) {
+    if (!line) continue;
+    const tab = line.indexOf('\t');
+    const ref = tab === -1 ? line.trim() : line.slice(0, tab).trim();
+    const sym = tab === -1 ? '' : line.slice(tab + 1).trim();
+    if (ref) refs.set(ref, sym);
   }
-  for (const candidate of ['main', 'master']) {
-    const existsLocal = await runGit(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${candidate}^{commit}`])
-      .then(() => true)
-      .catch(() => false);
-    if (existsLocal) return candidate;
-  }
+  const originHeadSym = refs.get('refs/remotes/origin/HEAD');
+  if (originHeadSym) return originHeadSym.replace(/^origin\//, '');
+  if (refs.has('refs/remotes/origin/main')) return 'main';
+  if (refs.has('refs/remotes/origin/master')) return 'master';
+  if (refs.has('refs/heads/main')) return 'main';
+  if (refs.has('refs/heads/master')) return 'master';
   return undefined;
+}
+
+const EMPTY_GIT_INFO: GitInfo = {
+  isRepo: false,
+  branch: '',
+  headShort: '',
+  worktrees: [],
+  changedFiles: [],
+  recentCommits: [],
+};
+
+const gitInfoInflight = new Map<string, Promise<GitInfo>>();
+const gitTimeoutBackoff = new Map<string, { until: number; count: number }>();
+const GIT_TIMEOUT_BACKOFF_INITIAL_MS = 15_000;
+const GIT_TIMEOUT_BACKOFF_MAX_MS = 60_000;
+
+function isGitTimeoutError(err: unknown): boolean {
+  const e = err as { killed?: boolean; signal?: string; code?: string } | null;
+  return Boolean(e && (e.killed || e.code === 'ETIMEDOUT' || e.signal === 'SIGTERM'));
 }
 
 /**
  * Inspects local repository / worktree state with zero network calls.
+ * Coalesces concurrent polls per folder and backs off briefly after a hung/timed-out drive.
  */
-export async function getGitInfo(projectPath: string): Promise<GitInfo> {
+export function getGitInfo(projectPath: string): Promise<GitInfo> {
+  const key = path.resolve(projectPath).toLowerCase();
+  const backoff = gitTimeoutBackoff.get(key);
+  if (backoff && Date.now() < backoff.until) {
+    return Promise.resolve({ ...EMPTY_GIT_INFO, worktrees: [], changedFiles: [], recentCommits: [] });
+  }
+  const pending = gitInfoInflight.get(key);
+  if (pending) return pending;
+  const job = computeGitInfo(projectPath, key).finally(() => gitInfoInflight.delete(key));
+  gitInfoInflight.set(key, job);
+  return job;
+}
+
+async function computeGitInfo(projectPath: string, key: string): Promise<GitInfo> {
   try {
-    const [statusOut, logOut, wtOut, originUrlOut, gitDirOut, commonDirOut, defaultBranch] = await Promise.all([
+    const [statusOut, logOut, wtOut, originUrlOut, dirsOut, defaultBranch] = await Promise.all([
       runGit(projectPath, ['status', '--porcelain=v2', '--branch', '-z']),
       runGit(projectPath, ['log', '-n', '8', '--no-show-signature', '--pretty=format:%h\t%s\t%cr']).catch(() => ''),
       runGit(projectPath, ['worktree', 'list', '--porcelain']).catch(() => ''),
       runGit(projectPath, ['remote', 'get-url', 'origin']).catch(() => ''),
-      runGit(projectPath, ['rev-parse', '--path-format=absolute', '--git-dir']).catch(() => ''),
-      runGit(projectPath, ['rev-parse', '--path-format=absolute', '--git-common-dir']).catch(() => ''),
+      runGit(projectPath, ['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']).catch(() => ''),
       detectLocalDefaultBranch(projectPath),
     ]);
+    gitTimeoutBackoff.delete(key);
+
+    const [gitDirOut = '', commonDirOut = ''] = dirsOut.trim().split(/\r?\n/);
 
     const { branch, oid, upstream, ahead, behind, changedFiles } = parseStatusV2(statusOut);
 
@@ -359,7 +452,13 @@ export async function getGitInfo(projectPath: string): Promise<GitInfo> {
       changedFiles,
       recentCommits,
     };
-  } catch {
+  } catch (err) {
+    if (isGitTimeoutError(err)) {
+      const prev = gitTimeoutBackoff.get(key);
+      const count = (prev?.count ?? 0) + 1;
+      const delay = Math.min(GIT_TIMEOUT_BACKOFF_MAX_MS, GIT_TIMEOUT_BACKOFF_INITIAL_MS * 2 ** (count - 1));
+      gitTimeoutBackoff.set(key, { until: Date.now() + delay, count });
+    }
     return { isRepo: false, branch: '', headShort: '', worktrees: [], changedFiles: [], recentCommits: [] };
   }
 }

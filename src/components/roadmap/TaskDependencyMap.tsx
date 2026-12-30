@@ -1,5 +1,6 @@
 import { useOpenThread, type EnvironmentProject } from "./roadmapHost";
 import { openDecisions, phaseOf, startable } from "../../../shared/roadmap";
+import type { RoadmapPlanStatus } from "../../../shared/roadmapIpc";
 import { T, useGT, useMessages, Var } from "./i18n";
 import {
   AlertTriangleIcon,
@@ -19,7 +20,7 @@ import {
   XIcon,
   ZapIcon,
 } from "lucide-react";
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { PlanUpdateNotice, planHoldText, usePlanStatusOf } from "./PlanUpdateNotice";
 import { cn } from "./ui";
@@ -51,15 +52,6 @@ import {
   type TaskDependencyEdge,
 } from "./taskDependencyGraph.logic";
 
-interface MeasuredEdge {
-  readonly id: string;
-  readonly kind: "dependency" | "conflict";
-  readonly path: string;
-  readonly depState?: TaskDependencyEdge["state"];
-  readonly highlighted: boolean;
-  readonly dimmed: boolean;
-}
-
 interface NodeBox {
   readonly left: number;
   readonly right: number;
@@ -69,26 +61,109 @@ interface NodeBox {
   readonly cy: number;
 }
 
-function dependencyCurvePath(from: NodeBox, to: NodeBox): string {
+interface CubicGeometry {
+  readonly kind: "cubic";
+  readonly x0: number;
+  readonly y0: number;
+  readonly cx1: number;
+  readonly cy1: number;
+  readonly cx2: number;
+  readonly cy2: number;
+  readonly x3: number;
+  readonly y3: number;
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minY: number;
+  readonly maxY: number;
+}
+
+interface QuadGeometry {
+  readonly kind: "quad";
+  readonly x0: number;
+  readonly y0: number;
+  readonly cx: number;
+  readonly cy: number;
+  readonly x2: number;
+  readonly y2: number;
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minY: number;
+  readonly maxY: number;
+}
+
+interface CanvasEdge {
+  readonly id: string;
+  readonly edgeKind: "dependency" | "conflict";
+  readonly depState?: TaskDependencyEdge["state"];
+  readonly geom: CubicGeometry | QuadGeometry;
+  readonly highlighted: boolean;
+  readonly dimmed: boolean;
+}
+
+function dependencyCurveGeometry(from: NodeBox, to: NodeBox): CubicGeometry {
+  let x0: number;
+  let y0: number;
+  let cx1: number;
+  let cy1: number;
+  let cx2: number;
+  let cy2: number;
+  let x3: number;
+  let y3: number;
   // Standard left-to-right topological flow between wave columns.
   if (from.right <= to.left - 8) {
     const dx = to.left - from.right;
     const cp = Math.max(24, Math.min(84, dx * 0.46));
-    return `M${from.right.toFixed(1)},${from.cy.toFixed(1)} C${(from.right + cp).toFixed(1)},${from.cy.toFixed(1)} ${(to.left - cp).toFixed(1)},${to.cy.toFixed(1)} ${to.left.toFixed(1)},${to.cy.toFixed(1)}`;
-  }
-  // Vertical fallback when nodes share a column (e.g. cycle fallback or narrow layout).
-  if (Math.abs(from.cx - to.cx) < 40) {
+    x0 = from.right;
+    y0 = from.cy;
+    cx1 = from.right + cp;
+    cy1 = from.cy;
+    cx2 = to.left - cp;
+    cy2 = to.cy;
+    x3 = to.left;
+    y3 = to.cy;
+  } else if (Math.abs(from.cx - to.cx) < 40) {
+    // Vertical fallback when nodes share a column (e.g. cycle fallback or narrow layout).
     const startY = from.cy < to.cy ? from.bottom : from.top;
     const endY = from.cy < to.cy ? to.top : to.bottom;
     const midY = (startY + endY) * 0.5;
-    return `M${from.cx.toFixed(1)},${startY.toFixed(1)} C${from.cx.toFixed(1)},${midY.toFixed(1)} ${to.cx.toFixed(1)},${midY.toFixed(1)} ${to.cx.toFixed(1)},${endY.toFixed(1)}`;
+    x0 = from.cx;
+    y0 = startY;
+    cx1 = from.cx;
+    cy1 = midY;
+    cx2 = to.cx;
+    cy2 = midY;
+    x3 = to.cx;
+    y3 = endY;
+  } else {
+    // Gentle curved fallback across arbitrary positions.
+    const midX = (from.cx + to.cx) * 0.5;
+    x0 = from.right;
+    y0 = from.cy;
+    cx1 = midX;
+    cy1 = from.cy;
+    cx2 = midX;
+    cy2 = to.cy;
+    x3 = to.left;
+    y3 = to.cy;
   }
-  // Gentle curved fallback across arbitrary positions.
-  const midX = (from.cx + to.cx) * 0.5;
-  return `M${from.right.toFixed(1)},${from.cy.toFixed(1)} C${midX.toFixed(1)},${from.cy.toFixed(1)} ${midX.toFixed(1)},${to.cy.toFixed(1)} ${to.left.toFixed(1)},${to.cy.toFixed(1)}`;
+  return {
+    kind: "cubic",
+    x0,
+    y0,
+    cx1,
+    cy1,
+    cx2,
+    cy2,
+    x3,
+    y3,
+    minX: Math.min(x0, cx1, cx2, x3),
+    maxX: Math.max(x0, cx1, cx2, x3),
+    minY: Math.min(y0, cy1, cy2, y3),
+    maxY: Math.max(y0, cy1, cy2, y3),
+  };
 }
 
-function conflictArcPath(a: NodeBox, b: NodeBox): string {
+function conflictArcGeometry(a: NodeBox, b: NodeBox): QuadGeometry {
   const dx = b.cx - a.cx;
   const dy = b.cy - a.cy;
   const dist = Math.hypot(dx, dy) || 1;
@@ -111,7 +186,191 @@ function conflictArcPath(a: NodeBox, b: NodeBox): string {
   const ny = dx / dist;
   const cx = mx + nx * bend;
   const cy = my + ny * bend;
-  return `M${x1.toFixed(1)},${y1.toFixed(1)} Q${cx.toFixed(1)},${cy.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)}`;
+  return {
+    kind: "quad",
+    x0: x1,
+    y0: y1,
+    cx,
+    cy,
+    x2,
+    y2,
+    minX: Math.min(x1, cx, x2),
+    maxX: Math.max(x1, cx, x2),
+    minY: Math.min(y1, cy, y2),
+    maxY: Math.max(y1, cy, y2),
+  };
+}
+
+function resolveCssColor(style: CSSStyleDeclaration, varName: string, fallback: string, isRgbTriplet = false): string {
+  const raw = style.getPropertyValue(varName).trim();
+  if (!raw) return fallback;
+  return isRgbTriplet ? `rgb(${raw})` : raw;
+}
+
+function findScrollAncestors(el: HTMLElement | null): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  let node = el?.parentElement ?? null;
+  while (node && node !== document.documentElement) {
+    const st = window.getComputedStyle(node);
+    const ox = st.overflowX;
+    const oy = st.overflowY;
+    if (ox === "auto" || ox === "scroll" || oy === "auto" || oy === "scroll") {
+      out.push(node);
+    }
+    node = node.parentElement;
+  }
+  return out;
+}
+
+function boxesEqual(a: ReadonlyMap<string, NodeBox>, b: ReadonlyMap<string, NodeBox>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [id, ba] of a.entries()) {
+    const bb = b.get(id);
+    if (!bb) return false;
+    if (
+      Math.abs(ba.left - bb.left) > 0.5 ||
+      Math.abs(ba.top - bb.top) > 0.5 ||
+      Math.abs(ba.right - bb.right) > 0.5 ||
+      Math.abs(ba.bottom - bb.bottom) > 0.5
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const VIEWPORT_OVERSCAN_PX = 160;
+const VIEWPORT_CUSHION_MARGIN_PX = 20;
+const EDGE_CULL_PAD_PX = 20;
+
+interface DrawnWindow {
+  vx: number;
+  vy: number;
+  vw: number;
+  vh: number;
+  edgesRef: readonly CanvasEdge[] | null;
+}
+
+function drawEdgeLayer(
+  canvas: HTMLCanvasElement | null,
+  edges: readonly CanvasEdge[],
+  vx: number,
+  vy: number,
+  vw: number,
+  vh: number,
+  dpr: number,
+  colors: { accent: string; primary: string; muted: string },
+) {
+  if (!canvas) return;
+  if (edges.length === 0 || vw <= 0 || vh <= 0) {
+    if (canvas.style.display !== "none") canvas.style.display = "none";
+    if (canvas.width !== 0) canvas.width = 0;
+    if (canvas.height !== 0) canvas.height = 0;
+    return;
+  }
+
+  const pixelW = Math.max(1, Math.round(vw * dpr));
+  const pixelH = Math.max(1, Math.round(vh * dpr));
+  if (canvas.width !== pixelW) canvas.width = pixelW;
+  if (canvas.height !== pixelH) canvas.height = pixelH;
+  if (canvas.style.display !== "block") canvas.style.display = "block";
+  const cssW = `${vw}px`;
+  const cssH = `${vh}px`;
+  if (canvas.style.width !== cssW) canvas.style.width = cssW;
+  if (canvas.style.height !== cssH) canvas.style.height = cssH;
+  const xform = `translate3d(${vx}px, ${vy}px, 0)`;
+  if (canvas.style.transform !== xform) canvas.style.transform = xform;
+
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  ctx.setTransform(dpr, 0, 0, dpr, -vx * dpr, -vy * dpr);
+  ctx.clearRect(vx, vy, vw, vh);
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  const cullLeft = vx - EDGE_CULL_PAD_PX;
+  const cullTop = vy - EDGE_CULL_PAD_PX;
+  const cullRight = vx + vw + EDGE_CULL_PAD_PX;
+  const cullBottom = vy + vh + EDGE_CULL_PAD_PX;
+
+  for (const edge of edges) {
+    const g = edge.geom;
+    if (g.maxX < cullLeft || g.minX > cullRight || g.maxY < cullTop || g.minY > cullBottom) {
+      continue;
+    }
+
+    if (edge.edgeKind === "conflict") {
+      ctx.strokeStyle = "#f59e0b";
+      ctx.lineWidth = edge.highlighted ? 2.1 : 1.35;
+      ctx.globalAlpha = edge.dimmed ? 0.06 : edge.highlighted ? 0.92 : 0.34;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      const q = g as QuadGeometry;
+      ctx.moveTo(q.x0, q.y0);
+      ctx.quadraticCurveTo(q.cx, q.cy, q.x2, q.y2);
+      ctx.stroke();
+      continue;
+    }
+
+    const color =
+      edge.depState === "active"
+        ? colors.accent
+        : edge.depState === "satisfied"
+          ? "#10b981"
+          : edge.highlighted
+            ? colors.primary
+            : colors.muted;
+    const width = edge.highlighted ? 2.35 : edge.depState === "active" ? 2 : 1.5;
+    const alpha = edge.dimmed
+      ? 0.08
+      : edge.highlighted
+        ? 0.95
+        : edge.depState === "active"
+          ? 0.8
+          : edge.depState === "satisfied"
+            ? 0.42
+            : 0.36;
+
+    const c = g as CubicGeometry;
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = width;
+    ctx.globalAlpha = alpha;
+    ctx.setLineDash(edge.depState === "active" ? [6, 4] : []);
+    ctx.beginPath();
+    ctx.moveTo(c.x0, c.y0);
+    ctx.bezierCurveTo(c.cx1, c.cy1, c.cx2, c.cy2, c.x3, c.y3);
+    ctx.stroke();
+
+    // Arrowhead at (x3, y3) oriented along end tangent.
+    let tx = c.x3 - c.cx2;
+    let ty = c.y3 - c.cy2;
+    if (Math.hypot(tx, ty) < 0.01) {
+      tx = c.x3 - c.cx1;
+      ty = c.y3 - c.cy1;
+    }
+    if (Math.hypot(tx, ty) < 0.01) {
+      tx = c.x3 - c.x0;
+      ty = c.y3 - c.y0;
+    }
+    const len = Math.hypot(tx, ty) || 1;
+    const ux = tx / len;
+    const uy = ty / len;
+    const headLen = edge.highlighted || edge.depState === "active" ? 8.5 : 7.5;
+    const headHalfW = headLen * 0.44;
+    const bx = c.x3 - ux * headLen;
+    const by = c.y3 - uy * headLen;
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.moveTo(c.x3, c.y3);
+    ctx.lineTo(bx - uy * headHalfW, by + ux * headHalfW);
+    ctx.lineTo(bx + uy * headHalfW, by - ux * headHalfW);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.setLineDash([]);
 }
 
 function StatusGlyph({ status }: { readonly status: RoadmapTask["status"] }) {
@@ -120,62 +379,71 @@ function StatusGlyph({ status }: { readonly status: RoadmapTask["status"] }) {
   return <CircleIcon className="size-3.5 shrink-0 text-muted-foreground" />;
 }
 
-function MapTaskNode({
-  item,
-  project,
-  laneAccent,
-  busyTasks,
-  now,
-  saving,
-  launching,
-  checked,
-  selected,
-  relation,
-  dimmed,
-  paceDeltaMap,
-  hasLivePace,
-  paceOnly,
-  showCategoryBadge,
-  registerRef,
-  onHover,
-  onSelect,
-  onToggleCheck,
-  onDecideStart,
-  activity,
-  onStartNow,
-  onQueueAgain,
-}: {
+interface MapTaskNodeProps {
   readonly item: MapTaskItem;
   readonly project: EnvironmentProject;
   readonly laneAccent: string;
-  readonly busyTasks: readonly RoadmapTask[];
+  readonly checkKey: string;
+  readonly live: boolean;
   readonly now: number;
   readonly saving: boolean;
   readonly launching: boolean;
   readonly checked: boolean;
   readonly selected: boolean;
   readonly relation: "focus" | "upstream" | "downstream" | "conflict" | null;
-  readonly dimmed: boolean;
-  readonly paceDeltaMap: Readonly<Record<string, number>>;
+  readonly modelDelta: number;
+  readonly abovePace: boolean;
   readonly hasLivePace: boolean;
   readonly paceOnly: boolean;
   readonly showCategoryBadge: boolean;
+  readonly planStatus: RoadmapPlanStatus | null;
   readonly registerRef: (taskId: string, el: HTMLElement | null) => void;
   readonly onHover: (taskId: string | null) => void;
-  readonly onSelect: () => void;
-  readonly onToggleCheck: () => void;
-  readonly onDecideStart: (approve: boolean) => void;
+  readonly onSelectTask: (project: EnvironmentProject, task: RoadmapTask) => void;
+  readonly onToggleCheck: (key: string) => void;
+  readonly onDecideStart: (
+    project: EnvironmentProject,
+    task: RoadmapTask,
+    approve: boolean,
+  ) => void;
   /** What the task's own chat is doing ("missing" without one). */
   readonly activity: string;
-  readonly onStartNow: () => void;
-  readonly onQueueAgain: () => void;
-}) {
+  readonly onStartNow: (project: EnvironmentProject, task: RoadmapTask) => void;
+  readonly onQueueAgain: (project: EnvironmentProject, task: RoadmapTask) => void;
+}
+
+const MapTaskNode = React.memo(function MapTaskNode({
+  item,
+  project,
+  laneAccent,
+  checkKey,
+  live,
+  now,
+  saving,
+  launching,
+  checked,
+  selected,
+  relation,
+  modelDelta,
+  abovePace,
+  hasLivePace,
+  paceOnly,
+  showCategoryBadge,
+  planStatus,
+  registerRef,
+  onHover,
+  onSelectTask,
+  onToggleCheck,
+  onDecideStart,
+  activity,
+  onStartNow,
+  onQueueAgain,
+}: MapTaskNodeProps) {
   const gt = useGT();
   const m = useMessages();
   const openThread = useOpenThread();
   const { task } = item;
 
-  const live = busyTasks.includes(task);
   const phase = phaseOf(task);
   const autoQueued = scheduled(task, now);
   const pendingDecisions = openDecisions(task);
@@ -183,9 +451,14 @@ function MapTaskNode({
   const issue = autoStartIssue(task);
   const startKind = startable(task, activity);
   const startIssue = startNowIssue(task);
-  const planHold = planHoldText(usePlanStatusOf()(project, task));
+  const planHold = planHoldText(planStatus);
   // Its chat stopped without the task moving on: it may be finished, so offer the chat, not a new start.
   const maybeFinished = phase === "running" && activity === "completed";
+  const handleStartNow = () => onStartNow(project, task);
+  const handleSelect = () => onSelectTask(project, task);
+  const handleToggle = () => onToggleCheck(checkKey);
+  const handleQueueAgain = () => onQueueAgain(project, task);
+
   const startNowButton = (
     <Button
       size="xs"
@@ -196,7 +469,7 @@ function MapTaskNode({
         startIssue ??
         gt`Start it at once in its own chat, even if the queue is paused or full`
       }
-      onClick={onStartNow}
+      onClick={handleStartNow}
       className="h-6 px-2"
     >
       <PlayIcon className="size-3" />
@@ -204,8 +477,6 @@ function MapTaskNode({
     </Button>
   );
   const modelSpec = ROADMAP_MODELS[task.model];
-  const abovePace = isModelAbovePaceTarget(task.model, paceDeltaMap, hasLivePace);
-  const modelDelta = Math.round(paceDeltaMap[task.model] ?? 0);
   const prio = Math.round(task.priority ?? 0);
   const loadMeta = RESOURCE_PROFILE_META[task.resourceProfile as ResourceProfile];
 
@@ -262,16 +533,22 @@ function MapTaskNode({
 
   const hasIncomingPort = item.visibleDepIds.length > 0;
   const hasOutgoingPort = item.downstreamIds.length > 0;
+  const setNodeRef = useCallback(
+    (el: HTMLElement | null) => registerRef(task.id, el),
+    [registerRef, task.id],
+  );
+  const handleMouseEnter = useCallback(() => onHover(task.id), [onHover, task.id]);
+  const handleMouseLeave = useCallback(() => onHover(null), [onHover]);
 
   return (
     <div
-      ref={(el) => registerRef(task.id, el)}
+      ref={setNodeRef}
       data-task-node-id={task.id}
-      onMouseEnter={() => onHover(task.id)}
-      onMouseLeave={() => onHover(null)}
+      data-relation={relation ?? undefined}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
       className={cn(
-        "group relative z-10 flex flex-col justify-between gap-2 rounded-xl border bg-background p-2.5 shadow-2xs transition-all duration-150",
-        dimmed && "opacity-35",
+        "group relative z-10 flex flex-col justify-between gap-2 rounded-xl border bg-background p-2.5 shadow-2xs transition-[opacity,border-color,background-color] duration-150",
         selected && "border-primary ring-2 ring-primary/35 shadow-sm",
         !selected && relation === "focus" && "border-foreground/40 shadow-sm",
         !selected && relation === "upstream" && "border-info/55 ring-1 ring-info/25",
@@ -287,14 +564,14 @@ function MapTaskNode({
                 ? "border-info/45 bg-info/[0.04]"
                 : "border-border/85 hover:border-foreground/30 hover:bg-card/90"),
         checked && "bg-muted/50",
-        task.status === "done" && !live && !dimmed && "opacity-60",
+        task.status === "done" && !live && "opacity-60",
       )}
       style={{
         borderLeftWidth: "3px",
         borderLeftColor: pendingDecisions.length > 0 ? "#f59e0b" : live ? "var(--accent)" : laneAccent,
       }}
     >
-      {/* Physical Left / Right Connection Ports for SVG Arrows */}
+      {/* Physical Left / Right Connection Ports for Arrows */}
       {hasIncomingPort ? (
         <span
           aria-hidden
@@ -329,7 +606,7 @@ function MapTaskNode({
               aria-label={gt`Select ${{ title: task.title }}`}
               checked={checked}
               disabled={saving || (!autoQueued && !!issue)}
-              onChange={onToggleCheck}
+              onChange={handleToggle}
               className="size-3 shrink-0 accent-foreground"
             />
           ) : (
@@ -382,7 +659,7 @@ function MapTaskNode({
       {/* Main Clickable Title (opens Task Inspector) */}
       <button
         type="button"
-        onClick={onSelect}
+        onClick={handleSelect}
         className="line-clamp-2 min-h-[2.2rem] text-left text-xs font-medium leading-snug text-foreground hover:underline"
         title={task.title}
       >
@@ -429,7 +706,7 @@ function MapTaskNode({
         </div>
       ) : null}
 
-      <PlanUpdateNotice project={project} task={task} />
+      {planStatus ? <PlanUpdateNotice project={project} task={task} /> : null}
 
       {/* Bottom Row: Model + Quota + Load + Direct 1-Click Action */}
       <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
@@ -470,7 +747,7 @@ function MapTaskNode({
 
         <div className="ms-auto flex shrink-0 items-center gap-1">
           {pendingDecisions.length > 0 ? (
-            <Button size="xs" variant="secondary" onClick={onSelect} className="h-6 px-2">
+            <Button size="xs" variant="secondary" onClick={handleSelect} className="h-6 px-2">
               <CompassIcon className="size-3 text-warning" />
               <T>Decide</T>
             </Button>
@@ -485,7 +762,7 @@ function MapTaskNode({
                 size="xs"
                 variant="ghost"
                 disabled={saving || launching || !!startIssue}
-                onClick={onQueueAgain}
+                onClick={handleQueueAgain}
                 className="h-6 px-1.5"
                 aria-label={gt`Queue ${{ title: task.title }} again`}
                 title={
@@ -512,7 +789,7 @@ function MapTaskNode({
                   size="xs"
                   variant="ghost"
                   disabled={saving}
-                  onClick={() => onDecideStart(false)}
+                  onClick={() => onDecideStart(project, task, false)}
                   className="h-6 px-1.5"
                   title={gt`Remove from queue`}
                 >
@@ -532,7 +809,7 @@ function MapTaskNode({
                       ? gt`Queue now. It starts once ${{ model: modelSpec.plainLabel }} is above its pace target (now ${{ delta: `${modelDelta}%` }})`
                       : gt`Auto-queue immediately`)
                   }
-                  onClick={() => onDecideStart(true)}
+                  onClick={() => onDecideStart(project, task, true)}
                   className="h-6 px-2"
                 >
                   <ZapIcon className="size-3" />
@@ -545,9 +822,9 @@ function MapTaskNode({
       </div>
     </div>
   );
-}
+});
 
-function ProjectDependencyCanvas({
+const ProjectDependencyCanvas = React.memo(function ProjectDependencyCanvas({
   project,
   doc,
   graph,
@@ -606,32 +883,249 @@ function ProjectDependencyCanvas({
   readonly onSyncToPm: (project: EnvironmentProject, doc: ProjectRoadmapDocument) => void;
 }) {
   const gt = useGT();
+  const planStatusLookup = usePlanStatusOf();
   const pKey = `${project.environmentId}:${project.id}`;
   const canvasRef = useRef<HTMLDivElement | null>(null);
+  const restCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const focusCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const nodeRefs = useRef(new Map<string, HTMLElement>());
+  const nodeBoxesRef = useRef<Map<string, NodeBox>>(new Map());
+  const canvasSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+  const colorsRef = useRef<{ accent: string; primary: string; muted: string } | null>(null);
+  const drawnRestRef = useRef<DrawnWindow>({ vx: 0, vy: 0, vw: 0, vh: 0, edgesRef: null });
+  const drawnFocusRef = useRef<DrawnWindow>({ vx: 0, vy: 0, vw: 0, vh: 0, edgesRef: null });
+  const scrollAncestorsRef = useRef<HTMLElement[]>([]);
+  const drawRafRef = useRef<number | null>(null);
+  const measureRafRef = useRef<number | null>(null);
+
   const [hoveredTaskId, setHoveredTaskId] = useState<string | null>(null);
   const [collapsedLanes, setCollapsedLanes] = useState<ReadonlySet<string>>(() => new Set());
-  const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
-  const [nodeBoxes, setNodeBoxes] = useState<ReadonlyMap<string, NodeBox>>(() => new Map());
-  const [layoutTick, setLayoutTick] = useState(0);
+
+  const busySet = useMemo(() => new Set(busyTasks), [busyTasks]);
 
   const registerRef = useCallback((taskId: string, el: HTMLElement | null) => {
     if (el) nodeRefs.current.set(taskId, el);
     else nodeRefs.current.delete(taskId);
   }, []);
 
-  const toggleLane = (laneId: string) => {
+  const toggleLane = useCallback((laneId: string) => {
     setCollapsedLanes((prev) => {
       const next = new Set(prev);
       if (next.has(laneId)) next.delete(laneId);
       else next.add(laneId);
       return next;
     });
-  };
+  }, []);
+
+  const activeFocusId =
+    hoveredTaskId ?? (selectedTaskId && graph.itemById.has(selectedTaskId) ? selectedTaskId : null);
+
+  const neighborhood = useMemo(
+    () =>
+      activeFocusId
+        ? computeTaskNeighborhood(activeFocusId, graph.dependencyEdges, graph.conflictEdges)
+        : null,
+    [activeFocusId, graph.dependencyEdges, graph.conflictEdges],
+  );
+
+  // Latest render parameters kept in a ref so scroll/resize rAF draws never capture stale state.
+  const drawStateRef = useRef({
+    graph,
+    neighborhood,
+    showConflicts,
+  });
+  drawStateRef.current = { graph, neighborhood, showConflicts };
+
+  const cachedEdgesRef = useRef<{
+    boxes: Map<string, NodeBox>;
+    graph: ProjectDependencyGraph;
+    neighborhood: ReturnType<typeof computeTaskNeighborhood> | null;
+    showConflicts: boolean;
+    resting: CanvasEdge[];
+    highlighted: CanvasEdge[];
+  } | null>(null);
+
+  const computeEdgesIfNeeded = useCallback(() => {
+    const boxes = nodeBoxesRef.current;
+    const { graph: g, neighborhood: hood, showConflicts: conflicts } = drawStateRef.current;
+    const prev = cachedEdgesRef.current;
+    if (
+      prev &&
+      prev.boxes === boxes &&
+      prev.graph === g &&
+      prev.neighborhood === hood &&
+      prev.showConflicts === conflicts
+    ) {
+      return prev;
+    }
+
+    const resting: CanvasEdge[] = [];
+    const highlighted: CanvasEdge[] = [];
+
+    for (const edge of g.dependencyEdges) {
+      const from = boxes.get(edge.fromId);
+      const to = boxes.get(edge.toId);
+      if (!from || !to) continue;
+      const isHighlighted = hood ? hood.highlightedDepEdgeIds.has(edge.id) : false;
+      const item: CanvasEdge = {
+        id: edge.id,
+        edgeKind: "dependency",
+        depState: edge.state,
+        geom: dependencyCurveGeometry(from, to),
+        highlighted: isHighlighted,
+        dimmed: hood !== null && !isHighlighted,
+      };
+      if (isHighlighted) highlighted.push(item);
+      else resting.push(item);
+    }
+
+    for (const edge of g.conflictEdges) {
+      const isHighlighted = hood ? hood.highlightedConflictEdgeIds.has(edge.id) : false;
+      if (!conflicts && !isHighlighted) continue;
+      const a = boxes.get(edge.aId);
+      const b = boxes.get(edge.bId);
+      if (!a || !b) continue;
+      const item: CanvasEdge = {
+        id: edge.id,
+        edgeKind: "conflict",
+        geom: conflictArcGeometry(a, b),
+        highlighted: isHighlighted,
+        dimmed: hood !== null && !isHighlighted,
+      };
+      if (isHighlighted) highlighted.push(item);
+      else resting.push(item);
+    }
+
+    const next = { boxes, graph: g, neighborhood: hood, showConflicts: conflicts, resting, highlighted };
+    cachedEdgesRef.current = next;
+    return next;
+  }, []);
+
+  const refreshColors = useCallback((container: HTMLElement) => {
+    const style = window.getComputedStyle(container);
+    colorsRef.current = {
+      accent: resolveCssColor(style, "--accent", "#38bdf8"),
+      primary: resolveCssColor(style, "--rm-primary", "#38bdf8", true),
+      muted: resolveCssColor(style, "--rm-muted-foreground", "#94a3b8", true),
+    };
+  }, []);
+
+  const drawEdgesNow = useCallback(
+    (forceRedraw = false) => {
+      const container = canvasRef.current;
+      if (!container) return;
+      const size = canvasSizeRef.current;
+      if (size.width <= 0 || size.height <= 0) {
+        drawEdgeLayer(restCanvasRef.current, [], 0, 0, 0, 0, 1, { accent: "", primary: "", muted: "" });
+        drawEdgeLayer(focusCanvasRef.current, [], 0, 0, 0, 0, 1, { accent: "", primary: "", muted: "" });
+        drawnRestRef.current.edgesRef = null;
+        drawnFocusRef.current.edgesRef = null;
+        return;
+      }
+
+      const { resting, highlighted } = computeEdgesIfNeeded();
+      if (resting.length === 0 && highlighted.length === 0) {
+        drawEdgeLayer(restCanvasRef.current, [], 0, 0, 0, 0, 1, { accent: "", primary: "", muted: "" });
+        drawEdgeLayer(focusCanvasRef.current, [], 0, 0, 0, 0, 1, { accent: "", primary: "", muted: "" });
+        drawnRestRef.current.edgesRef = null;
+        drawnFocusRef.current.edgesRef = null;
+        return;
+      }
+
+      // Compute visible viewport of `container` clipped by all scroll ancestors + window.
+      const cRect = container.getBoundingClientRect();
+      let visLeft = 0;
+      let visTop = 0;
+      let visRight = window.innerWidth;
+      let visBottom = window.innerHeight;
+      for (const scroller of scrollAncestorsRef.current) {
+        if (!scroller.isConnected) continue;
+        const sRect = scroller.getBoundingClientRect();
+        if (sRect.left > visLeft) visLeft = sRect.left;
+        if (sRect.top > visTop) visTop = sRect.top;
+        if (sRect.right < visRight) visRight = sRect.right;
+        if (sRect.bottom < visBottom) visBottom = sRect.bottom;
+      }
+
+      const localLeft = Math.max(0, visLeft - cRect.left);
+      const localTop = Math.max(0, visTop - cRect.top);
+      const localRight = Math.min(size.width, visRight - cRect.left);
+      const localBottom = Math.min(size.height, visBottom - cRect.top);
+
+      if (localRight <= localLeft || localBottom <= localTop) {
+        // Entire project canvas is scrolled offscreen: hide without reallocating unless needed.
+        if (drawnRestRef.current.vw !== 0) {
+          drawEdgeLayer(restCanvasRef.current, [], 0, 0, 0, 0, 1, { accent: "", primary: "", muted: "" });
+          drawnRestRef.current = { vx: 0, vy: 0, vw: 0, vh: 0, edgesRef: null };
+        }
+        if (drawnFocusRef.current.vw !== 0) {
+          drawEdgeLayer(focusCanvasRef.current, [], 0, 0, 0, 0, 1, { accent: "", primary: "", muted: "" });
+          drawnFocusRef.current = { vx: 0, vy: 0, vw: 0, vh: 0, edgesRef: null };
+        }
+        return;
+      }
+
+      const coversViewport = (d: DrawnWindow, edgesArr: readonly CanvasEdge[]): boolean => {
+        if (d.edgesRef !== edgesArr || d.vw <= 0 || d.vh <= 0) return false;
+        const needLeft = Math.max(0, localLeft - VIEWPORT_CUSHION_MARGIN_PX);
+        const needTop = Math.max(0, localTop - VIEWPORT_CUSHION_MARGIN_PX);
+        const needRight = Math.min(size.width, localRight + VIEWPORT_CUSHION_MARGIN_PX);
+        const needBottom = Math.min(size.height, localBottom + VIEWPORT_CUSHION_MARGIN_PX);
+        return (
+          d.vx <= needLeft &&
+          d.vy <= needTop &&
+          d.vx + d.vw >= needRight &&
+          d.vy + d.vh >= needBottom
+        );
+      };
+
+      const restOk = !forceRedraw && (resting.length === 0 ? drawnRestRef.current.vw === 0 : coversViewport(drawnRestRef.current, resting));
+      const focusOk = !forceRedraw && (highlighted.length === 0 ? drawnFocusRef.current.vw === 0 : coversViewport(drawnFocusRef.current, highlighted));
+      if (restOk && focusOk) return;
+
+      // Keep canvas buffer size constant across scrolling by clamping window size to
+      // viewport + 2*overscan (bounded by total container size) and sliding (vx, vy) inside bounds.
+      const availW = Math.ceil(size.width);
+      const availH = Math.ceil(size.height);
+      const visibleW = Math.ceil(visRight - visLeft);
+      const visibleH = Math.ceil(visBottom - visTop);
+      const vw = Math.max(0, Math.min(availW, visibleW + VIEWPORT_OVERSCAN_PX * 2));
+      const vh = Math.max(0, Math.min(availH, visibleH + VIEWPORT_OVERSCAN_PX * 2));
+      const vx = Math.max(0, Math.min(availW - vw, Math.floor(localLeft - VIEWPORT_OVERSCAN_PX)));
+      const vy = Math.max(0, Math.min(availH - vh, Math.floor(localTop - VIEWPORT_OVERSCAN_PX)));
+
+      if (!colorsRef.current) refreshColors(container);
+      const colors = colorsRef.current!;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+
+      if (!restOk) {
+        drawEdgeLayer(restCanvasRef.current, resting, vx, vy, vw, vh, dpr, colors);
+        drawnRestRef.current =
+          resting.length > 0 ? { vx, vy, vw, vh, edgesRef: resting } : { vx: 0, vy: 0, vw: 0, vh: 0, edgesRef: null };
+      }
+      if (!focusOk) {
+        drawEdgeLayer(focusCanvasRef.current, highlighted, vx, vy, vw, vh, dpr, colors);
+        drawnFocusRef.current =
+          highlighted.length > 0
+            ? { vx, vy, vw, vh, edgesRef: highlighted }
+            : { vx: 0, vy: 0, vw: 0, vh: 0, edgesRef: null };
+      }
+    },
+    [computeEdgesIfNeeded, refreshColors],
+  );
+
+  const scheduleDraw = useCallback(() => {
+    if (drawRafRef.current !== null) return;
+    drawRafRef.current = window.requestAnimationFrame(() => {
+      drawRafRef.current = null;
+      drawEdgesNow(false);
+    });
+  }, [drawEdgesNow]);
 
   const measurePositions = useCallback(() => {
     const container = canvasRef.current;
     if (!container) return;
+    refreshColors(container);
     const containerRect = container.getBoundingClientRect();
     const nextBoxes = new Map<string, NodeBox>();
     for (const [id, el] of nodeRefs.current.entries()) {
@@ -651,195 +1145,159 @@ function ProjectDependencyCanvas({
         cy: top + rect.height * 0.5,
       });
     }
-    setCanvasSize({ width: containerRect.width, height: containerRect.height });
-    setNodeBoxes(nextBoxes);
-  }, []);
 
-  useLayoutEffect(() => {
+    const prevSize = canvasSizeRef.current;
+    const sizeChanged =
+      Math.abs(prevSize.width - containerRect.width) > 0.5 ||
+      Math.abs(prevSize.height - containerRect.height) > 0.5;
+    const boxesChanged = !boxesEqual(nodeBoxesRef.current, nextBoxes);
+
+    if (sizeChanged) {
+      canvasSizeRef.current = { width: containerRect.width, height: containerRect.height };
+    }
+    if (boxesChanged) {
+      nodeBoxesRef.current = nextBoxes;
+      cachedEdgesRef.current = null;
+    }
+    if (sizeChanged || boxesChanged || drawnRestRef.current.edgesRef === null) {
+      drawEdgesNow(true);
+    }
+  }, [drawEdgesNow, refreshColors]);
+
+  // Mount-only ResizeObserver & scroll listeners: never recreated in a state loop.
+  useEffect(() => {
     const container = canvasRef.current;
     if (!container) return;
-    const rafId = window.requestAnimationFrame(measurePositions);
-    const observer = new ResizeObserver(() => {
-      setLayoutTick((t) => t + 1);
+
+    const ancestors = findScrollAncestors(container);
+    scrollAncestorsRef.current = ancestors;
+
+    const onScroll = () => scheduleDraw();
+    for (const scroller of ancestors) {
+      scroller.addEventListener("scroll", onScroll, { passive: true });
+    }
+    window.addEventListener("resize", onScroll, { passive: true });
+
+    let lastW = container.offsetWidth;
+    let lastH = container.offsetHeight;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      const w = entry ? entry.contentRect.width : container.offsetWidth;
+      const h = entry ? entry.contentRect.height : container.offsetHeight;
+      if (Math.abs(w - lastW) <= 0.5 && Math.abs(h - lastH) <= 0.5) return;
+      lastW = w;
+      lastH = h;
+      if (measureRafRef.current !== null) return;
+      measureRafRef.current = window.requestAnimationFrame(() => {
+        measureRafRef.current = null;
+        measurePositions();
+      });
     });
     observer.observe(container);
+
     return () => {
-      window.cancelAnimationFrame(rafId);
       observer.disconnect();
+      for (const scroller of ancestors) {
+        scroller.removeEventListener("scroll", onScroll);
+      }
+      window.removeEventListener("resize", onScroll);
+      if (drawRafRef.current !== null) {
+        window.cancelAnimationFrame(drawRafRef.current);
+        drawRafRef.current = null;
+      }
+      if (measureRafRef.current !== null) {
+        window.cancelAnimationFrame(measureRafRef.current);
+        measureRafRef.current = null;
+      }
     };
-  }, [graph, collapsedLanes, axis, layoutTick, measurePositions]);
+  }, [measurePositions, scheduleDraw]);
 
-  const activeFocusId =
-    hoveredTaskId ?? (selectedTaskId && graph.itemById.has(selectedTaskId) ? selectedTaskId : null);
-
-  const neighborhood = useMemo(
-    () =>
-      activeFocusId
-        ? computeTaskNeighborhood(activeFocusId, graph.dependencyEdges, graph.conflictEdges)
-        : null,
-    [activeFocusId, graph.dependencyEdges, graph.conflictEdges],
-  );
-
-  const measuredEdges = useMemo<readonly MeasuredEdge[]>(() => {
-    const list: MeasuredEdge[] = [];
-    for (const edge of graph.dependencyEdges) {
-      const from = nodeBoxes.get(edge.fromId);
-      const to = nodeBoxes.get(edge.toId);
-      if (!from || !to) continue;
-      const highlighted = neighborhood ? neighborhood.highlightedDepEdgeIds.has(edge.id) : false;
-      const dimmed = neighborhood !== null && !highlighted;
-      list.push({
-        id: edge.id,
-        kind: "dependency",
-        path: dependencyCurvePath(from, to),
-        depState: edge.state,
-        highlighted,
-        dimmed,
-      });
+  // Measure node positions only when graph topology, collapsed lanes, or lane axis changes.
+  useLayoutEffect(() => {
+    if (measureRafRef.current !== null) {
+      window.cancelAnimationFrame(measureRafRef.current);
     }
+    measureRafRef.current = window.requestAnimationFrame(() => {
+      measureRafRef.current = null;
+      measurePositions();
+    });
+  }, [graph, collapsedLanes, axis, measurePositions]);
 
-    for (const edge of graph.conflictEdges) {
-      const highlighted = neighborhood
-        ? neighborhood.highlightedConflictEdgeIds.has(edge.id)
-        : false;
-      if (!showConflicts && !highlighted) continue;
-      const a = nodeBoxes.get(edge.aId);
-      const b = nodeBoxes.get(edge.bId);
-      if (!a || !b) continue;
-      const dimmed = neighborhood !== null && !highlighted;
-      list.push({
-        id: edge.id,
-        kind: "conflict",
-        path: conflictArcPath(a, b),
-        highlighted,
-        dimmed,
-      });
-    }
-    return list;
-  }, [graph.dependencyEdges, graph.conflictEdges, nodeBoxes, neighborhood, showConflicts]);
+  // Redraw canvas layers immediately when hover/selection/conflicts toggle changes (no layout read!).
+  useLayoutEffect(() => {
+    drawEdgesNow(false);
+  }, [neighborhood, showConflicts, drawEdgesNow]);
 
   const waveIndices = useMemo(
     () => Array.from({ length: graph.maxWave + 1 }, (_, i) => i),
     [graph.maxWave],
   );
 
-  const markerPrefix = `map-${project.id.replace(/[^a-zA-Z0-9_-]/g, "")}`;
-
-  const restingEdges = useMemo(
-    () => measuredEdges.filter((edge) => !edge.highlighted),
-    [measuredEdges],
-  );
-  const highlightedEdges = useMemo(
-    () => measuredEdges.filter((edge) => edge.highlighted),
-    [measuredEdges],
-  );
-
-  const renderEdgePath = (edge: MeasuredEdge, suffix: "rest" | "focus") => {
-    if (edge.kind === "conflict") {
-      return (
-        <path
-          key={edge.id}
-          d={edge.path}
-          fill="none"
-          stroke="#f59e0b"
-          strokeWidth={edge.highlighted ? 2.1 : 1.35}
-          strokeOpacity={edge.dimmed ? 0.06 : edge.highlighted ? 0.92 : 0.34}
-          strokeDasharray="4 4"
-          className="transition-opacity duration-150"
-        />
-      );
+  // Pre-group each multi-wave lane's items by wave index once per graph change.
+  const laneColumnsByLaneId = useMemo(() => {
+    const out = new Map<string, readonly (readonly MapTaskItem[])[]>();
+    if (graph.maxWave <= 0) return out;
+    for (const lane of graph.lanes) {
+      if (!lane.hasMultiWave) continue;
+      const cols: MapTaskItem[][] = Array.from({ length: graph.maxWave + 1 }, () => []);
+      for (const item of lane.items) {
+        const bucket = cols[item.wave];
+        if (bucket) bucket.push(item);
+      }
+      out.set(lane.id, cols);
     }
+    return out;
+  }, [graph]);
 
-    const strokeClass =
-      edge.highlighted && edge.depState !== "active" ? "text-primary" : "text-muted-foreground";
-    const strokeColor =
-      edge.depState === "active"
-        ? "var(--accent)"
-        : edge.depState === "satisfied"
-          ? "#10b981"
-          : "currentColor";
-    const markerEnd =
-      edge.depState === "active"
-        ? `url(#${markerPrefix}-${suffix}-dep-active)`
-        : edge.depState === "satisfied"
-          ? `url(#${markerPrefix}-${suffix}-dep-done)`
-          : edge.highlighted
-            ? `url(#${markerPrefix}-${suffix}-dep-primary)`
-            : `url(#${markerPrefix}-${suffix}-dep)`;
+  const hasFocus = neighborhood !== null;
 
+  const renderNode = (item: MapTaskItem, laneAccent: string) => {
+    const task = item.task;
+    const relation = !neighborhood
+      ? null
+      : neighborhood.focusId === task.id
+        ? "focus"
+        : neighborhood.upstreamIds.has(task.id)
+          ? "upstream"
+          : neighborhood.downstreamIds.has(task.id)
+            ? "downstream"
+            : neighborhood.conflictIds.has(task.id)
+              ? "conflict"
+              : null;
+    const checkKey = selectionKey(pKey, task);
+    const modelDelta = Math.round(paceDeltaMap[task.model] ?? 0);
+    const abovePace = isModelAbovePaceTarget(task.model, paceDeltaMap, hasLivePace);
     return (
-      <path
-        key={edge.id}
-        d={edge.path}
-        fill="none"
-        stroke={strokeColor}
-        className={cn(strokeClass, "transition-opacity duration-150")}
-        strokeWidth={edge.highlighted ? 2.35 : edge.depState === "active" ? 2 : 1.5}
-        strokeOpacity={
-          edge.dimmed
-            ? 0.08
-            : edge.highlighted
-              ? 0.95
-              : edge.depState === "active"
-                ? 0.8
-                : edge.depState === "satisfied"
-                  ? 0.42
-                  : 0.36
-        }
-        strokeDasharray={edge.depState === "active" ? "6 4" : undefined}
-        markerEnd={markerEnd}
+      <MapTaskNode
+        key={task.id}
+        item={item}
+        project={project}
+        laneAccent={laneAccent}
+        checkKey={checkKey}
+        live={busySet.has(task)}
+        now={now}
+        saving={saving}
+        launching={launching}
+        checked={selectedTasks.has(checkKey)}
+        selected={selectedTaskId === task.id}
+        relation={relation}
+        modelDelta={modelDelta}
+        abovePace={abovePace}
+        hasLivePace={hasLivePace}
+        paceOnly={paceOnly}
+        showCategoryBadge={axis !== "category"}
+        planStatus={planStatusLookup(project, task)}
+        registerRef={registerRef}
+        onHover={setHoveredTaskId}
+        onSelectTask={onSelectTask}
+        onToggleCheck={onToggleCheck}
+        onDecideStart={onDecideStart}
+        activity={activityOf(project, task)}
+        onStartNow={onStartNow}
+        onQueueAgain={onQueueAgain}
       />
     );
   };
-
-  const renderMarkerDefs = (suffix: string) => (
-    <defs>
-      <marker
-        id={`${markerPrefix}-${suffix}-dep`}
-        viewBox="0 0 10 10"
-        refX="8"
-        refY="5"
-        markerWidth="5.5"
-        markerHeight="5.5"
-        orient="auto"
-      >
-        <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="currentColor" />
-      </marker>
-      <marker
-        id={`${markerPrefix}-${suffix}-dep-primary`}
-        viewBox="0 0 10 10"
-        refX="8"
-        refY="5"
-        markerWidth="6"
-        markerHeight="6"
-        orient="auto"
-      >
-        <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" className="fill-primary" />
-      </marker>
-      <marker
-        id={`${markerPrefix}-${suffix}-dep-active`}
-        viewBox="0 0 10 10"
-        refX="8"
-        refY="5"
-        markerWidth="6"
-        markerHeight="6"
-        orient="auto"
-      >
-        <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--accent)" />
-      </marker>
-      <marker
-        id={`${markerPrefix}-${suffix}-dep-done`}
-        viewBox="0 0 10 10"
-        refX="8"
-        refY="5"
-        markerWidth="5.5"
-        markerHeight="5.5"
-        orient="auto"
-      >
-        <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#10b981" />
-      </marker>
-    </defs>
-  );
 
   return (
     <section className="space-y-2.5">
@@ -865,7 +1323,7 @@ function ProjectDependencyCanvas({
 
       {/* Wave Progression Ruler (when dependency chains span multiple waves) */}
       {graph.maxWave > 0 ? (
-        <div className="overflow-x-auto pb-0.5">
+        <div className="overflow-x-auto composited-scroll pb-0.5">
           <div
             className="grid min-w-fit gap-x-9 px-3 text-4xs font-medium uppercase tracking-wide text-muted-foreground"
             style={{
@@ -896,40 +1354,35 @@ function ProjectDependencyCanvas({
         </div>
       ) : null}
 
-      {/* Scrollable Interactive Dependency Canvas + Two-Layer Measured SVG Overlays */}
-      <div className="overflow-x-auto pb-1">
-        <div ref={canvasRef} className="relative min-w-fit space-y-3">
-          {/* Resting Edges Layer (above lane surfaces, cleanly behind task cards) */}
-          {canvasSize.width > 0 && canvasSize.height > 0 && restingEdges.length > 0 ? (
-            <svg
-              aria-hidden
-              width={canvasSize.width}
-              height={canvasSize.height}
-              className="pointer-events-none absolute inset-0 z-[5] overflow-visible"
-            >
-              {renderMarkerDefs("rest")}
-              {restingEdges.map((edge) => renderEdgePath(edge, "rest"))}
-            </svg>
-          ) : null}
+      {/* Scrollable Interactive Dependency Canvas + Viewport-Culled Canvas Edge Layers */}
+      <div className="overflow-x-auto composited-scroll pb-1">
+        <div
+          ref={canvasRef}
+          data-has-focus={hasFocus ? "true" : undefined}
+          className="roadmap-canvas relative min-w-fit space-y-3"
+        >
+          {/* Resting Edges Layer (viewport-sized canvas above lane surfaces, behind task cards) */}
+          <canvas
+            ref={restCanvasRef}
+            aria-hidden
+            className="pointer-events-none absolute top-0 left-0 z-[5]"
+            style={{ display: "none" }}
+          />
 
-          {/* Highlighted Focus Edges Layer (crisp foreground trace on hover/selection) */}
-          {canvasSize.width > 0 && canvasSize.height > 0 && highlightedEdges.length > 0 ? (
-            <svg
-              aria-hidden
-              width={canvasSize.width}
-              height={canvasSize.height}
-              className="pointer-events-none absolute inset-0 z-20 overflow-visible"
-            >
-              {renderMarkerDefs("focus")}
-              {highlightedEdges.map((edge) => renderEdgePath(edge, "focus"))}
-            </svg>
-          ) : null}
+          {/* Highlighted Focus Edges Layer (viewport-sized canvas above cards on hover/selection) */}
+          <canvas
+            ref={focusCanvasRef}
+            aria-hidden
+            className="pointer-events-none absolute top-0 left-0 z-20"
+            style={{ display: "none" }}
+          />
 
           {/* Category / Milestone Swimlanes */}
           {graph.lanes.map((lane) => {
             const isCollapsed = collapsedLanes.has(lane.id);
             const pct =
               lane.totalCount > 0 ? Math.round((lane.doneCount / lane.totalCount) * 100) : 0;
+            const waveCols = laneColumnsByLaneId.get(lane.id);
 
             return (
               <div
@@ -1023,113 +1476,22 @@ function ProjectDependencyCanvas({
                 {/* Lane Body: Wave Columns (when dependencies flow here) OR Responsive Parallel Grid */}
                 {!isCollapsed ? (
                   <div className="border-t border-border/60 p-3">
-                    {lane.hasMultiWave && graph.maxWave > 0 ? (
+                    {waveCols ? (
                       <div
                         className="grid items-start gap-x-9 gap-y-2.5"
                         style={{
                           gridTemplateColumns: `repeat(${graph.maxWave + 1}, minmax(225px, 1fr))`,
                         }}
                       >
-                        {waveIndices.map((wave) => {
-                          const colItems = lane.items.filter((i) => i.wave === wave);
-                          return (
-                            <div key={wave} className="flex flex-col gap-2.5">
-                              {colItems.map((item) => {
-                                const task = item.task;
-                                const relation = !neighborhood
-                                  ? null
-                                  : neighborhood.focusId === task.id
-                                    ? "focus"
-                                    : neighborhood.upstreamIds.has(task.id)
-                                      ? "upstream"
-                                      : neighborhood.downstreamIds.has(task.id)
-                                        ? "downstream"
-                                        : neighborhood.conflictIds.has(task.id)
-                                          ? "conflict"
-                                          : null;
-                                const dimmed = neighborhood !== null && relation === null;
-                                const checkKey = selectionKey(pKey, task);
-                                return (
-                                  <MapTaskNode
-                                    key={task.id}
-                                    item={item}
-                                    project={project}
-                                    laneAccent={lane.accent}
-                                    busyTasks={busyTasks}
-                                    now={now}
-                                    saving={saving}
-                                    launching={launching}
-                                    checked={selectedTasks.has(checkKey)}
-                                    selected={selectedTaskId === task.id}
-                                    relation={relation}
-                                    dimmed={dimmed}
-                                    paceDeltaMap={paceDeltaMap}
-                                    hasLivePace={hasLivePace}
-                                    paceOnly={paceOnly}
-                                    showCategoryBadge={axis !== "category"}
-                                    registerRef={registerRef}
-                                    onHover={setHoveredTaskId}
-                                    onSelect={() => onSelectTask(project, task)}
-                                    onToggleCheck={() => onToggleCheck(checkKey)}
-                                    onDecideStart={(approve) =>
-                                      onDecideStart(project, task, approve)
-                                    }
-                                    activity={activityOf(project, task)}
-                                    onStartNow={() => onStartNow(project, task)}
-                                    onQueueAgain={() => onQueueAgain(project, task)}
-                                  />
-                                );
-                              })}
-                            </div>
-                          );
-                        })}
+                        {waveCols.map((colItems, wave) => (
+                          <div key={wave} className="flex flex-col gap-2.5">
+                            {colItems.map((item) => renderNode(item, lane.accent))}
+                          </div>
+                        ))}
                       </div>
                     ) : (
                       <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
-                        {lane.items.map((item) => {
-                          const task = item.task;
-                          const relation = !neighborhood
-                            ? null
-                            : neighborhood.focusId === task.id
-                              ? "focus"
-                              : neighborhood.upstreamIds.has(task.id)
-                                ? "upstream"
-                                : neighborhood.downstreamIds.has(task.id)
-                                  ? "downstream"
-                                  : neighborhood.conflictIds.has(task.id)
-                                    ? "conflict"
-                                    : null;
-                          const dimmed = neighborhood !== null && relation === null;
-                          const checkKey = selectionKey(pKey, task);
-                          return (
-                            <MapTaskNode
-                              key={task.id}
-                              item={item}
-                              project={project}
-                              laneAccent={lane.accent}
-                              busyTasks={busyTasks}
-                              now={now}
-                              saving={saving}
-                              launching={launching}
-                              checked={selectedTasks.has(checkKey)}
-                              selected={selectedTaskId === task.id}
-                              relation={relation}
-                              dimmed={dimmed}
-                              paceDeltaMap={paceDeltaMap}
-                              hasLivePace={hasLivePace}
-                              paceOnly={paceOnly}
-                              showCategoryBadge={axis !== "category"}
-                              registerRef={registerRef}
-                              onHover={setHoveredTaskId}
-                              onSelect={() => onSelectTask(project, task)}
-                              onToggleCheck={() => onToggleCheck(checkKey)}
-                              onDecideStart={(approve) => onDecideStart(project, task, approve)}
-                              activity={activityOf(project, task)}
-                              onStartNow={() => onStartNow(project, task)}
-                              onQueueAgain={() => onQueueAgain(project, task)}
-                            />
-                          );
-                        })}
+                        {lane.items.map((item) => renderNode(item, lane.accent))}
                       </div>
                     )}
                   </div>
@@ -1141,9 +1503,9 @@ function ProjectDependencyCanvas({
       </div>
     </section>
   );
-}
+});
 
-export function TaskDependencyMap({
+export const TaskDependencyMap = React.memo(function TaskDependencyMap({
   projects,
   docsByProject,
   matchesFilter,
@@ -1305,4 +1667,4 @@ export function TaskDependencyMap({
       })}
     </div>
   );
-}
+});

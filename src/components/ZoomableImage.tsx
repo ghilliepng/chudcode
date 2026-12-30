@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, Copy, FileText, Maximize2, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
+import { resolveLocalImagePath } from '../../shared/imagePath';
 
 interface Props {
   src: string;
@@ -21,6 +23,22 @@ function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
 
+function rasterizeImageElementToPngDataUrl(img: HTMLImageElement | null): string | null {
+  if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) return null;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/png');
+    return dataUrl.startsWith('data:image/png') ? dataUrl : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Interactive image viewer with cursor-centered wheel zoom, drag-to-pan, double-click zoom,
  * pinch-to-zoom, keyboard shortcuts (+/-, 0), and a compact floating zoom HUD.
@@ -36,6 +54,7 @@ export const ZoomableImage: React.FC<Props> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
 
   const [scale, setScale] = useState(1);
   const [tx, setTx] = useState(0);
@@ -45,26 +64,69 @@ export const ZoomableImage: React.FC<Props> = ({
 
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
+  const [fallbackSrc, setFallbackSrc] = useState<string | null>(null);
+  const fallbackTriedRef = useRef(false);
 
-  // Right-click menu: dismissed by any click, Escape, scroll or losing focus
+  const resolvedFilePath = resolveLocalImagePath(filePath) || resolveLocalImagePath(src);
+
+  useEffect(() => {
+    setFallbackSrc(null);
+    fallbackTriedRef.current = false;
+  }, [src, resolvedFilePath]);
+
+  const effectiveSrc = fallbackSrc || src;
+
+  // Right-click menu: dismissed by clicks outside the menu, Escape, scroll outside, or losing focus.
+  // Crucially, clicks INSIDE menuRef must NOT close the menu on capture-phase pointerdown, or the
+  // menu unmounts before the button's onClick handler can fire.
   useEffect(() => {
     if (!menu) return;
     const close = () => setMenu(null);
+    const onPointerDown = (e: PointerEvent) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
+        return;
+      }
+      close();
+    };
+    const onWheel = (e: WheelEvent) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
+        return;
+      }
+      close();
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         close();
+        return;
+      }
+      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && menuRef.current) {
+        const items = Array.from(
+          menuRef.current.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')
+        );
+        if (items.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const curIdx = items.findIndex((el) => el === document.activeElement);
+        const nextIdx =
+          e.key === 'ArrowDown'
+            ? (curIdx + 1) % items.length
+            : (curIdx <= 0 ? items.length - 1 : curIdx - 1);
+        items[nextIdx]?.focus();
       }
     };
-    window.addEventListener('pointerdown', close, true);
+    window.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('blur', close);
-    window.addEventListener('wheel', close, true);
+    window.addEventListener('wheel', onWheel, true);
+    // Move focus into the menu so Escape / Arrow keys / Enter work immediately
+    menuRef.current?.focus({ preventScroll: true });
     return () => {
-      window.removeEventListener('pointerdown', close, true);
+      window.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('blur', close);
-      window.removeEventListener('wheel', close, true);
+      window.removeEventListener('wheel', onWheel, true);
     };
   }, [menu]);
 
@@ -75,19 +137,46 @@ export const ZoomableImage: React.FC<Props> = ({
 
   const copyImage = async () => {
     setMenu(null);
-    // The main process owns the clipboard image: it handles file:// and data: sources alike
+    // Main process owns the OS clipboard via Electron's clipboard.writeImage:
+    // 1) local file on disk (exact original bytes), 2) src (data:, file:, public https:),
+    // 3) rasterize loaded <img> to PNG data URL (handles webp/gif/bmp/svg/blob:) and send to Electron.
     let ok = false;
-    try {
-      ok = (await window.commandDeck?.copyImage?.(filePath || src)) === true;
-      if (!ok && filePath) ok = (await window.commandDeck?.copyImage?.(src)) === true;
-    } catch {
-      ok = false;
+    const copyViaMain = window.commandDeck?.copyImage;
+    if (copyViaMain) {
+      const candidates: string[] = [];
+      if (resolvedFilePath) candidates.push(resolvedFilePath);
+      if (src && !candidates.includes(src)) candidates.push(src);
+      for (const candidate of candidates) {
+        try {
+          if ((await copyViaMain(candidate)) === true) {
+            ok = true;
+            break;
+          }
+        } catch {
+          // try next candidate
+        }
+      }
+      if (!ok) {
+        const pngDataUrl = rasterizeImageElementToPngDataUrl(imgRef.current);
+        if (pngDataUrl) {
+          try {
+            ok = (await copyViaMain(pngDataUrl)) === true;
+          } catch {
+            ok = false;
+          }
+        }
+      }
     }
-    if (!ok) {
+    if (!ok && typeof navigator !== 'undefined' && navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
       try {
-        const blob = await (await fetch(src)).blob();
-        await navigator.clipboard.write([new ClipboardItem({ [blob.type || 'image/png']: blob })]);
-        ok = true;
+        const pngDataUrl = rasterizeImageElementToPngDataUrl(imgRef.current);
+        const blob = pngDataUrl
+          ? await (await fetch(pngDataUrl)).blob()
+          : await (await fetch(src)).blob();
+        if (blob.type === 'image/png' || pngDataUrl) {
+          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+          ok = true;
+        }
       } catch {
         ok = false;
       }
@@ -95,13 +184,26 @@ export const ZoomableImage: React.FC<Props> = ({
     flashCopied(ok ? 'Image copied' : "Couldn't copy image");
   };
 
-  const copyPath = () => {
+  const copyPath = async () => {
     setMenu(null);
-    if (!filePath) return;
-    void navigator.clipboard.writeText(filePath).then(
-      () => flashCopied('Path copied'),
-      () => flashCopied("Couldn't copy path")
-    );
+    if (!resolvedFilePath) return;
+    let ok = false;
+    try {
+      if (window.commandDeck?.copyText) {
+        ok = (await window.commandDeck.copyText(resolvedFilePath)) === true;
+      }
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      try {
+        await navigator.clipboard.writeText(resolvedFilePath);
+        ok = true;
+      } catch {
+        ok = false;
+      }
+    }
+    flashCopied(ok ? 'Path copied' : "Couldn't copy path");
   };
 
   const stateRef = useRef({ scale: 1, tx: 0, ty: 0 });
@@ -236,6 +338,7 @@ export const ZoomableImage: React.FC<Props> = ({
         resetView();
       } else if (e.key === 'Escape' && onBackdropClick) {
         e.preventDefault();
+        e.stopPropagation();
         onBackdropClick();
       }
     };
@@ -428,7 +531,7 @@ export const ZoomableImage: React.FC<Props> = ({
     >
       <img
         ref={imgRef}
-        src={src}
+        src={effectiveSrc}
         alt={alt}
         draggable={false}
         onLoad={(e) => {
@@ -436,6 +539,16 @@ export const ZoomableImage: React.FC<Props> = ({
           if (im.naturalWidth && im.naturalHeight) {
             setNaturalSize({ w: im.naturalWidth, h: im.naturalHeight });
           }
+        }}
+        onError={() => {
+          if (fallbackTriedRef.current || !resolvedFilePath || !window.commandDeck?.loadLocalImage) return;
+          fallbackTriedRef.current = true;
+          void window.commandDeck
+            .loadLocalImage(resolvedFilePath)
+            .then((url) => {
+              if (url) setFallbackSrc(url);
+            })
+            .catch(() => {});
         }}
         onClick={(e) => {
           e.stopPropagation();
@@ -455,40 +568,51 @@ export const ZoomableImage: React.FC<Props> = ({
         } ${imgClassName}`}
       />
 
-      {menu && (
-        <div
-          role="menu"
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => e.stopPropagation()}
-          style={{
-            position: 'fixed',
-            left: Math.min(menu.x, window.innerWidth - 190),
-            top: Math.min(menu.y, window.innerHeight - 100),
-          }}
-          className="z-[200] w-[180px] py-1 rounded-lg bg-sidebar border border-white/15 shadow-2xl text-[12.5px] text-slate-100 cursor-default"
-        >
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => void copyImage()}
-            className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-white/10 text-left"
-          >
-            <Copy className="w-3.5 h-3.5" />
-            Copy image
-          </button>
-          {filePath && (
-            <button
-              type="button"
-              role="menuitem"
-              onClick={copyPath}
-              className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-white/10 text-left"
+      {menu &&
+        (() => {
+          const menuNode = (
+            <div
+              ref={menuRef}
+              role="menu"
+              tabIndex={-1}
+              data-image-context-menu="true"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+              style={{
+                position: 'fixed',
+                left: Math.max(8, Math.min(menu.x, window.innerWidth - 192)),
+                top: Math.max(8, Math.min(menu.y, window.innerHeight - 96)),
+              }}
+              className="z-[700] w-[180px] py-1 rounded-lg bg-sidebar border border-white/15 shadow-2xl text-[12.5px] text-slate-100 cursor-default focus:outline-none titlebar-no-drag"
             >
-              <FileText className="w-3.5 h-3.5" />
-              Copy path
-            </button>
-          )}
-        </div>
-      )}
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => void copyImage()}
+                className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-white/10 focus:bg-white/10 focus:outline-none text-left"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                Copy image
+              </button>
+              {resolvedFilePath && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => void copyPath()}
+                  className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-white/10 focus:bg-white/10 focus:outline-none text-left"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  Copy path
+                </button>
+              )}
+            </div>
+          );
+          return typeof document !== 'undefined' ? createPortal(menuNode, document.body) : menuNode;
+        })()}
       {copied && (
         <div className="absolute top-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/80 border border-white/15 text-[12px] text-white pointer-events-none">
           <Check className="w-3.5 h-3.5 text-emerald-300" />

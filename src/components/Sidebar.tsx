@@ -63,6 +63,7 @@ interface Props {
   onUpdateSessionTriage?: (updates: Array<{ sessionId: string; patch: SessionTriagePatch }>) => void;
   onMarkSessionUnread?: (sessionId: string) => void;
   onSelectSession: (sessionId: string) => void;
+  onPreloadSession?: (sessionId: string) => void;
   onOpenSplitSession?: (sessionId: string) => void;
   onAddProject: () => void;
   onNewProject?: () => void;
@@ -105,6 +106,7 @@ const PROVIDER_LABELS: Record<ProviderId, string> = {
 
 interface SessionRowActions {
   select: (id: string) => void;
+  preload: (id: string) => void;
   openSplit: (id: string) => void;
   newSub: (projectId: string, parentId: string) => void;
   remove: (id: string) => void;
@@ -139,6 +141,9 @@ const SessionRow = React.memo<{
   return (
       <div
         data-session-row={s.id}
+        onPointerDown={(e) => {
+          if (e.button === 0 && !isRenaming) actions.preload(s.id);
+        }}
         onClick={(e) => {
           if (isRenaming) return;
           if (e.shiftKey && canSplit) {
@@ -328,6 +333,7 @@ const SidebarInner: React.FC<Props> = ({
   onUpdateSessionTriage,
   onMarkSessionUnread,
   onSelectSession,
+  onPreloadSession,
   onOpenSplitSession,
   onAddProject,
   onNewProject,
@@ -543,11 +549,12 @@ const SidebarInner: React.FC<Props> = ({
 
   // Row handlers stay identical across renders so memoised rows can skip
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
-  const handlersRef = useRef({ onSelectSession, onOpenSplitSession, onNewSession, onDeleteSession, onRenameSession, onToggleSessionCollapse });
-  handlersRef.current = { onSelectSession, onOpenSplitSession, onNewSession, onDeleteSession, onRenameSession, onToggleSessionCollapse };
+  const handlersRef = useRef({ onSelectSession, onPreloadSession, onOpenSplitSession, onNewSession, onDeleteSession, onRenameSession, onToggleSessionCollapse });
+  handlersRef.current = { onSelectSession, onPreloadSession, onOpenSplitSession, onNewSession, onDeleteSession, onRenameSession, onToggleSessionCollapse };
   const rowActions = useMemo<SessionRowActions>(
     () => ({
       select: (id) => handlersRef.current.onSelectSession(id),
+      preload: (id) => handlersRef.current.onPreloadSession?.(id),
       openSplit: (id) => handlersRef.current.onOpenSplitSession?.(id),
       newSub: (projectId, parentId) => handlersRef.current.onNewSession(projectId, parentId),
       remove: (id) => handlersRef.current.onDeleteSession(id),
@@ -888,6 +895,7 @@ const SidebarInner: React.FC<Props> = ({
           scopedProjectIds={scopedProjectIds}
           onSetScopedProjectIds={(ids) => onSetScopedProjectIds?.(ids)}
           onSelectSession={onSelectSession}
+          onPreloadSession={onPreloadSession}
           onOpenSplitSession={onOpenSplitSession}
           onOpenNewSessionScreen={onOpenNewSessionScreen}
           onOpenHome={onOpenHome}
@@ -1016,7 +1024,7 @@ const SidebarInner: React.FC<Props> = ({
       </div>
 
       {/* Scrollable General (No folder) + Project -> Parent Session -> Sub-sessions Tree */}
-      <div className="flex-1 overflow-y-auto px-2 pt-1 pb-3 space-y-3.5">
+      <div className="flex-1 overflow-y-auto composited-scroll px-2 pt-1 pb-3 space-y-3.5">
         {noFolderRoots.length > 0 && !otherGroupId && renderGeneralBlock()}
 
         {projects.length === 0 ? (

@@ -30,6 +30,57 @@ export function eventSessionId(event: StreamEventPayload): string | undefined {
 /** While the window is minimised or hidden nobody sees the stream, so updates go out this rarely. */
 export const HIDDEN_FLUSH_MS = 1500;
 
+/** Background sessions not currently visible in any pane only push lightweight sidebar summaries at this cadence. */
+export const UNWATCHED_SUMMARY_FLUSH_MS = 500;
+
+/**
+ * True when `session` is currently open in the renderer (primary chat, split pane, lineage panel,
+ * or embedded Roadmap PM chat) OR is a descendant subagent of any open session.
+ */
+export function isSessionWatched(
+  session: Session | undefined,
+  watchedRoots: ReadonlySet<string>,
+  lookupSession: (id: string) => Session | undefined
+): boolean {
+  if (!session || watchedRoots.size === 0) return false;
+  if (watchedRoots.has(session.id)) return true;
+  let parentId = session.parentId;
+  const visited = new Set<string>([session.id]);
+  while (parentId && !visited.has(parentId)) {
+    if (watchedRoots.has(parentId)) return true;
+    visited.add(parentId);
+    parentId = lookupSession(parentId)?.parentId;
+  }
+  return false;
+}
+
+/**
+ * Filters a `stream:event` right before crossing IPC to the desktop renderer:
+ * watched sessions (and their subagents) receive full transcripts live, while unwatched background
+ * sessions receive lightweight summaries (`messages: []`, `messagesLoaded: false`, `messagesStale: true`)
+ * so active background workers cannot stall scrolling with multi-MB IPC clones and deepEqual walks.
+ */
+export function prepareRendererSessionEvent(
+  event: StreamEventPayload,
+  opts: {
+    watchedInitialized: boolean;
+    watchedRoots: ReadonlySet<string>;
+    lookupSession: (id: string) => Session | undefined;
+    toSummary: (s: Session) => Session;
+  }
+): StreamEventPayload {
+  if (event.type !== 'session-updated' || !event.session) return event;
+  if (!opts.watchedInitialized) return event;
+  if (isSessionWatched(event.session, opts.watchedRoots, opts.lookupSession)) return event;
+  // Already a metadata-only summary (e.g. rename/triage on an unloaded session): pass through without messagesStale.
+  if (event.session.messagesLoaded === false) return event;
+  const summary = opts.toSummary(event.session);
+  if (summary.messagesLoaded === false) {
+    return { ...event, session: { ...summary, messagesStale: true } };
+  }
+  return { ...event, session: summary };
+}
+
 export function createSessionCoalescer(
   send: (event: StreamEventPayload) => void,
   flushMs: number | ((event: StreamEventPayload) => number) = 50,
@@ -48,6 +99,12 @@ export function createSessionCoalescer(
 
   function flush(): void {
     for (const id of [...pending.keys()]) flushSession(id);
+  }
+
+  function flushMatching(predicate: (event: StreamEventPayload) => boolean): void {
+    for (const [id, entry] of [...pending.entries()]) {
+      if (predicate(entry.event)) flushSession(id);
+    }
   }
 
   function push(event: StreamEventPayload): void {
@@ -78,5 +135,5 @@ export function createSessionCoalescer(
     if (!on) flush();
   }
 
-  return { push, flush, flushSession, setThrottled, isThrottled: () => throttled, pendingCount: () => pending.size };
+  return { push, flush, flushSession, flushMatching, setThrottled, isThrottled: () => throttled, pendingCount: () => pending.size };
 }

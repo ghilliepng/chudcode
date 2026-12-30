@@ -73,7 +73,9 @@ const PROVIDER_DISPLAY: Record<Session['provider'], string> = {
   codex: 'GPT',
 };
 
-const LineageTreeRow: React.FC<{
+const PREVIOUS_AGENTS_PAGE_SIZE = 20;
+
+const LineageTreeRow = React.memo<{
   node: LineageNode;
   openPanelSessionId?: string | null;
   viewingMainSessionId: string | null;
@@ -83,7 +85,7 @@ const LineageTreeRow: React.FC<{
   onOpenAgent: (sessionId: string, opts?: { fullSize?: boolean }) => void;
   onStopAgent?: (sessionId: string) => void;
   nowMs: number;
-}> = ({
+}>(function LineageTreeRow({
   node,
   openPanelSessionId,
   viewingMainSessionId,
@@ -93,7 +95,7 @@ const LineageTreeRow: React.FC<{
   onOpenAgent,
   onStopAgent,
   nowMs,
-}) => {
+}) {
   const { session } = node;
   const isSelectedPanel = openPanelSessionId === session.id;
   const isViewingMain = viewingMainSessionId === session.id;
@@ -254,7 +256,7 @@ const LineageTreeRow: React.FC<{
       )}
     </div>
   );
-};
+});
 
 export const LineageSection: React.FC<LineageSectionProps> = ({
   sessions,
@@ -268,6 +270,7 @@ export const LineageSection: React.FC<LineageSectionProps> = ({
   onTogglePanel,
 }) => {
   const [previousExpanded, setPreviousExpanded] = useState(false);
+  const [previousLimit, setPreviousLimit] = useState(PREVIOUS_AGENTS_PAGE_SIZE);
   const [collapsedBranches, setCollapsedBranches] = useState<Set<string>>(() => new Set());
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -291,21 +294,22 @@ export const LineageSection: React.FC<LineageSectionProps> = ({
   const rootId = tree.rootSession?.id ?? null;
   useEffect(() => {
     setPreviousExpanded(false);
+    setPreviousLimit(PREVIOUS_AGENTS_PAGE_SIZE);
     setCollapsedBranches(new Set());
   }, [rootId]);
 
-  if (!tree.rootSession || (tree.totalCount === 0 && !tree.viewingDescendantInMain)) {
-    return null;
-  }
-
-  const toggleBranch = (id: string) => {
+  const toggleBranch = React.useCallback((id: string) => {
     setCollapsedBranches((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
+
+  if (!tree.rootSession || (tree.totalCount === 0 && !tree.viewingDescendantInMain)) {
+    return null;
+  }
 
   const summaryText =
     tree.runningCount > 0
@@ -410,7 +414,7 @@ export const LineageSection: React.FC<LineageSectionProps> = ({
 
           {previousExpanded && (
             <div className="space-y-0.5 max-h-[210px] overflow-y-auto pr-0.5">
-              {tree.previousBranches.map((node) => (
+              {tree.previousBranches.slice(0, previousLimit).map((node) => (
                 <LineageTreeRow
                   key={node.session.id}
                   node={node}
@@ -424,6 +428,15 @@ export const LineageSection: React.FC<LineageSectionProps> = ({
                   nowMs={nowMs}
                 />
               ))}
+              {tree.previousBranches.length > previousLimit && (
+                <button
+                  type="button"
+                  onClick={() => setPreviousLimit((n) => n + PREVIOUS_AGENTS_PAGE_SIZE)}
+                  className="w-full py-1 rounded-md text-[11px] text-slate-400 hover:text-slate-100 hover:bg-white/[0.06] transition-colors text-center"
+                >
+                  Show {Math.min(PREVIOUS_AGENTS_PAGE_SIZE, tree.previousBranches.length - previousLimit)} more ({tree.previousBranches.length - previousLimit} left)
+                </button>
+              )}
             </div>
           )}
         </div>

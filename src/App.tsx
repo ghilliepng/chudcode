@@ -1,4 +1,4 @@
-import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { RemotePairPrompt } from './components/RemotePairPrompt';
 import { SessionApprovalCard } from './components/SessionApprovalCard';
 import { InterruptedChatsCard } from './components/InterruptedChatsCard';
@@ -54,6 +54,8 @@ import {
   writeCachedUsageSummary,
 } from './utils/startupCache';
 import { useWallpaperTheme } from './utils/useWallpaperTheme';
+import { scheduleAfterPaint } from './utils/afterPaint';
+import { isWindowHidden, subscribeWindowVisibility } from './utils/windowVisibility';
 import { Sidebar } from './components/Sidebar';
 import { ThemeBackdrop } from './components/ThemeBackdrop';
 import { ChatCanvas, type QueuedPromptItem } from './components/ChatCanvas';
@@ -67,6 +69,7 @@ import type { GitActionMode, GitPrLookupResult, ProjectGitWorkflowMode } from '.
 import { getProjectDisplayName } from '../shared/projectName';
 import type { DockTab } from './components/DockPanel';
 import type { CompareImageItem } from './components/ImageCompareModal';
+import { ImageLightboxModal, type LightboxImageTarget } from './components/ImageLightboxModal';
 import { COMPARE_IMAGES_EVENT, type CompareImagesDetail } from './components/MarkdownView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { DotsFloatingWidget } from './components/DotsFloatingWidget';
@@ -92,6 +95,7 @@ import { sessionActivityWithDescendants } from '../shared/roadmapSession';
 import {
   LOCAL_ENVIRONMENT_ID,
   RoadmapHostProvider,
+  type EmbeddedChatOptions,
   type EnvironmentProject,
   type RoadmapHostValue,
   type RoadmapProviderId,
@@ -101,6 +105,125 @@ import { hiddenPmChats, readPmThreads, readShowPmChats, usePmThreads, useShowPmC
 
 const EMPTY_PROJECT_GROUPS: NonNullable<AppSettings['projectGroups']> = [];
 const EMPTY_STRING_ARRAY: string[] = [];
+
+interface EmbeddedRoadmapChatCtxValue {
+  readonly sessions: Session[];
+  readonly projects: Project[];
+  readonly settings: AppSettings;
+  readonly providerStatuses: ProviderStatus[];
+  readonly ollamaModels: string[];
+  readonly queuedBySession: Record<string, QueuedPromptItem[]>;
+  readonly pendingConfirmations: Record<string, PendingConfirmationRequest[]>;
+  readonly loadFailedIds: Record<string, boolean>;
+  readonly defaultDraftConfig: {
+    provider: ProviderId;
+    model: string;
+    effort: EffortLevel;
+    permissionMode: PermissionMode;
+    codexEffort?: string;
+    codexServiceTier?: 'fast' | 'default';
+    codexFullAccess?: boolean;
+  };
+  readonly embeddedChatIdRef: React.MutableRefObject<string | null>;
+  readonly onEmbeddedChatActive: (sid: string | null, expectedPrev?: string) => void;
+  readonly ensureSessionLoaded: (sid: string) => void;
+  readonly noopSelectDraft: (projectId: string | null) => void;
+  readonly openRenameProject: (project: Project) => void;
+  readonly handleRespondConfirmation: (decision: ConfirmationDecision) => void;
+  readonly embeddedOpenInMain: (sid: string) => void;
+  readonly embeddedSend: (prompt: string, overrides: any) => Promise<void>;
+  readonly embeddedQueue: (item: Omit<QueuedPromptItem, 'id'>) => void;
+  readonly embeddedRemoveQueued: (qid: string) => void;
+  readonly embeddedSendQueuedNow: (qid: string) => void;
+  readonly embeddedClearQueue: () => void;
+  readonly stableStartNewFromDraft: (prompt: string, overrides: any) => Promise<void>;
+  readonly embeddedStop: () => void;
+  readonly embeddedUpdateConfig: (patch: any) => void;
+  readonly rememberDefaults: (patch: any) => void;
+  readonly stableAddProject: () => void;
+  readonly openImportClaude: () => void;
+  readonly openThemes: () => void;
+  readonly embeddedOpenFilePath: (fp: string) => void;
+  readonly embeddedCompact: () => Promise<void>;
+  readonly embeddedClear: () => Promise<void>;
+  readonly annotateImage: (src: string, caption?: string) => void;
+  readonly stableCompareImage: (src: string, caption?: string) => void;
+  readonly openLightbox: (src: string, caption?: string, filePath?: string) => void;
+}
+
+const EmbeddedRoadmapChatContext = createContext<EmbeddedRoadmapChatCtxValue | null>(null);
+
+/**
+ * Isolated subscriber for the embedded PM chat inside RoadmapPmPane so streaming chunks in any
+ * session never invalidate RoadmapHostProvider or re-render RoadmapPage / TaskDependencyMap.
+ */
+const EmbeddedRoadmapChat: React.FC<{
+  readonly sessionId: string;
+  readonly opts: EmbeddedChatOptions;
+}> = React.memo(function EmbeddedRoadmapChat({ sessionId, opts }) {
+  const ctx = useContext(EmbeddedRoadmapChatContext);
+  const onEmbeddedChatActive = ctx?.onEmbeddedChatActive;
+  useEffect(() => {
+    if (!onEmbeddedChatActive) return;
+    onEmbeddedChatActive(sessionId);
+    return () => onEmbeddedChatActive(null, sessionId);
+  }, [onEmbeddedChatActive, sessionId]);
+  if (!ctx) return null;
+  const sess = ctx.sessions.find((s) => s.id === sessionId);
+  if (!sess) return null;
+  ctx.embeddedChatIdRef.current = sessionId;
+  if (sess.messagesLoaded === false) queueMicrotask(() => ctx.ensureSessionLoaded(sessionId));
+  const proj = ctx.projects.find((p) => p.id === sess.projectId) || null;
+  return (
+    <ErrorBoundary label="PM chat" className="m-3 self-start flex-1">
+      <ChatCanvas
+        projects={ctx.projects}
+        selectedDraftProjectId={null}
+        onSelectDraftProject={ctx.noopSelectDraft}
+        onRenameProject={ctx.openRenameProject}
+        project={proj}
+        session={sess}
+        parentSession={null}
+        childSessions={EMPTY_SESSIONS}
+        settings={ctx.settings}
+        wallpaperDataUrl={null}
+        providerStatuses={ctx.providerStatuses}
+        ollamaModels={ctx.ollamaModels}
+        queuedMessages={ctx.queuedBySession[sessionId] || EMPTY_QUEUE}
+        pendingConfirmation={ctx.pendingConfirmations[sessionId]?.[0] || null}
+        onRespondConfirmation={ctx.handleRespondConfirmation}
+        isSplitPane
+        isFocusedPane
+        loadFailed={Boolean(ctx.loadFailedIds[sessionId])}
+        onRetryLoad={ctx.ensureSessionLoaded}
+        onSelectSession={ctx.embeddedOpenInMain}
+        onSendMessage={ctx.embeddedSend}
+        onQueueMessage={ctx.embeddedQueue}
+        onRemoveQueuedMessage={ctx.embeddedRemoveQueued}
+        onSendQueuedNow={ctx.embeddedSendQueuedNow}
+        onClearQueue={ctx.embeddedClearQueue}
+        onStartNewFromDraft={ctx.stableStartNewFromDraft}
+        onStopSession={ctx.embeddedStop}
+        onUpdateConfig={ctx.embeddedUpdateConfig}
+        onRememberDefaults={ctx.rememberDefaults}
+        defaultDraftConfig={ctx.defaultDraftConfig}
+        onAddProject={ctx.stableAddProject}
+        onOpenImportClaude={ctx.openImportClaude}
+        onOpenThemes={ctx.openThemes}
+        onOpenFilePath={ctx.embeddedOpenFilePath}
+        onCompactSession={ctx.embeddedCompact}
+        onClearSession={ctx.embeddedClear}
+        onAnnotateImage={ctx.annotateImage}
+        onCompareImage={ctx.stableCompareImage}
+        onOpenLightbox={ctx.openLightbox}
+        externalPromptInsert={opts.promptInsert}
+        onPromptChange={opts.onPromptChange}
+        showSubagentActivity
+        hideTopBar
+      />
+    </ErrorBoundary>
+  );
+});
 
 // Modals load on first open (each is only mounted while open)
 const SettingsModal = lazyChunk(() =>
@@ -160,8 +283,10 @@ function looksLikeNeedsUserInput(session?: Session): boolean {
   const lastAssistant = [...session.messages]
     .reverse()
     .find((m) => m.role === 'assistant' && !m.isError);
+  const tailPreview = !lastAssistant ? session.lastAssistantPreview || '' : '';
   const rawContent =
     lastAssistant?.content ||
+    tailPreview ||
     (session.messages.length === 0 &&
     session.lastMessagePreview?.role === 'assistant' &&
     !session.lastMessagePreview.isError
@@ -169,8 +294,8 @@ function looksLikeNeedsUserInput(session?: Session): boolean {
       : '');
   if (!rawContent) return false;
   // lastMessagePreview keeps only the first 280 chars (see electron/store.ts): when it's cut off, its
-  // end isn't the reply's end, so don't guess from it
-  if (!lastAssistant && rawContent.length >= PREVIEW_MAX_CHARS) return false;
+  // end isn't the reply's end, so don't guess from it (lastAssistantPreview already holds the tail).
+  if (!lastAssistant && !tailPreview && rawContent.length >= PREVIEW_MAX_CHARS) return false;
   // Strip fenced code blocks before inspecting the tail of the assistant's reply
   const cleaned = rawContent
     .replace(/```[\s\S]*?```/g, '')
@@ -199,6 +324,7 @@ export default function App() {
   const [stateHydrated, setStateHydrated] = useState(false);
   const loadedSessionOrderRef = useRef<string[]>([]);
   const loadingSessionIdsRef = useRef<Set<string>>(new Set());
+  const hydratingFullIdsRef = useRef<Set<string>>(new Set());
   // Live `session-updated` events are buffered (latest per session) and applied once per frame;
   // sessionsRef is still updated synchronously on arrival.
   const pendingSessionsRef = useRef<Map<string, Session>>(new Map());
@@ -332,6 +458,9 @@ export default function App() {
   const [externalAttachments, setExternalAttachments] = useState<ChatFileAttachment[]>([]);
   const [externalPromptInsert, setExternalPromptInsert] = useState<{ text: string; nonce: number } | null>(null);
   const [paletteProjectFiles, setPaletteProjectFiles] = useState<string[]>([]);
+  const [lightboxTarget, setLightboxTarget] = useState<LightboxImageTarget | null>(null);
+  const appShellRef = useRef<HTMLDivElement | null>(null);
+  const prevFocusBeforeLightboxRef = useRef<HTMLElement | null>(null);
   const [annotateTarget, setAnnotateTarget] = useState<{ src: string; name?: string } | null>(null);
   const [compareModal, setCompareModal] = useState<{
     before: CompareImageItem | null;
@@ -365,6 +494,11 @@ export default function App() {
   /** Home (Roadmap dashboard) or Pull Requests view is shown while no chat is open, unless the user opened a new-chat draft. */
   const [homeOpen, setHomeOpen] = useState(true);
   const [pullRequestsOpen, setPullRequestsOpen] = useState(false);
+  const [embeddedPmSessionId, setEmbeddedPmSessionId] = useState<string | null>(null);
+  const embeddedPmSessionIdRef = useRef<string | null>(null);
+  embeddedPmSessionIdRef.current = embeddedPmSessionId;
+  const watchedSessionIdsRef = useRef<ReadonlySet<string>>(new Set());
+  const ensureSessionLoadedRef = useRef<(sid: string | null) => void>(() => {});
   const [requestedPrProject, setRequestedPrProject] = useState<{ id: string; nonce: number } | null>(null);
   const [pullRequestsRefreshNonce, setPullRequestsRefreshNonce] = useState(0);
   const [pmThreads] = usePmThreads();
@@ -655,12 +789,35 @@ export default function App() {
       } else if (ev.type === 'session-updated' && ev.session) {
         // Reuse unchanged messages (and the whole session when nothing changed) so memoised
         // chat rendering only redoes what actually changed
-        const prevSession = sessionsRef.current.find((s) => s.id === ev.session!.id);
-        const updated = shareSession(prevSession, ev.session);
-        if (updated === prevSession) return;
-        sessionsRef.current = upsertSession(sessionsRef.current, updated);
-        pendingSessionsRef.current.set(updated.id, updated);
-        scheduleSessionFlush();
+        const incoming = ev.session;
+        const staleSummary = incoming.messagesLoaded === false && incoming.messagesStale === true;
+        const prevSession = sessionsRef.current.find((s) => s.id === incoming.id);
+        const updated = shareSession(prevSession, incoming);
+        if (updated !== prevSession) {
+          sessionsRef.current = upsertSession(sessionsRef.current, updated);
+          pendingSessionsRef.current.set(updated.id, updated);
+          scheduleSessionFlush();
+        }
+        // Self-heal the rare race where an in-flight background summary arrived right after the user
+        // switched into that session (or its ancestor) before main processed setWatchedSessions.
+        if (staleSummary && watchedSessionIdsRef.current.size > 0) {
+          const watched = watchedSessionIdsRef.current;
+          let cur: Session | undefined = updated;
+          let watchedRoot: string | null = null;
+          const seen = new Set<string>();
+          while (cur && !seen.has(cur.id)) {
+            if (watched.has(cur.id)) {
+              watchedRoot = cur.id;
+              break;
+            }
+            seen.add(cur.id);
+            cur = cur.parentId ? sessionsRef.current.find((s) => s.id === cur!.parentId) : undefined;
+          }
+          if (watchedRoot) {
+            const reloadId = watchedRoot;
+            queueMicrotask(() => ensureSessionLoadedRef.current(reloadId));
+          }
+        }
       } else if (ev.type === 'confirmation-requested' && ev.confirmation) {
         const conf = ev.confirmation;
         setPendingConfirmations((prev) => addConfirmation(prev, conf));
@@ -678,6 +835,7 @@ export default function App() {
       } else if (ev.type === 'main-focus-session' && ev.sessionId) {
         const target = sessionsRef.current.find((s) => s.id === ev.sessionId);
         if (target) {
+          ensureSessionLoadedRef.current(target.id);
           setActiveSessionId(target.id);
           setFocusedPane('primary');
         }
@@ -955,24 +1113,35 @@ export default function App() {
       }
     }
 
+    let cancelReturn: (() => void) | null = null;
     const onReturn = () => {
-      if (cancelled || document.visibilityState === 'hidden') return;
-      const now = Date.now();
-      const resetPassed = (usageSummary?.limits || []).some(
-        (b) => typeof b.resetAt === 'number' && b.resetAt > 0 && b.resetAt <= now
-      );
-      if (resetPassed || now - lastUsageRefreshRef.current >= 5 * 60_000) {
-        refreshUsage(resetPassed);
+      if (cancelled || isWindowHidden()) {
+        cancelReturn?.();
+        cancelReturn = null;
+        return;
       }
+      cancelReturn?.();
+      cancelReturn = scheduleAfterPaint(() => {
+        cancelReturn = null;
+        if (cancelled || isWindowHidden()) return;
+        const now = Date.now();
+        const resetPassed = (usageSummary?.limits || []).some(
+          (b) => typeof b.resetAt === 'number' && b.resetAt > 0 && b.resetAt <= now
+        );
+        if (resetPassed || now - lastUsageRefreshRef.current >= 5 * 60_000) {
+          refreshUsage(resetPassed);
+        }
+      }, 80);
     };
 
     window.addEventListener('focus', onReturn);
-    document.addEventListener('visibilitychange', onReturn);
+    const unsubVis = subscribeWindowVisibility(onReturn);
     return () => {
       cancelled = true;
+      cancelReturn?.();
       if (resetTimer !== null) window.clearTimeout(resetTimer);
       window.removeEventListener('focus', onReturn);
-      document.removeEventListener('visibilitychange', onReturn);
+      unsubVis();
     };
   }, [usageSummary]);
 
@@ -985,31 +1154,42 @@ export default function App() {
   // Notice installed, signed-in and signed-out CLIs whenever the user switches back to Chud Code
   // (less often while everything is connected).
   useEffect(() => {
+    let cancelScan: (() => void) | null = null;
     const onFocusCheckClis = () => {
-      if (document.visibilityState === 'hidden') return;
-      const statuses = providerStatusesRef.current;
-      const anyMissing =
-        statuses.length === 0 || statuses.some((p) => !p.available || (p.connection && p.connection.state !== 'connected'));
-      const now = Date.now();
-      if (now - lastProviderScanRef.current < (anyMissing ? 15_000 : 120_000)) return;
-      lastProviderScanRef.current = now;
-      const ollamaMissing = statuses.some((p) => p.provider === 'ollama' && !p.available);
-      void window.commandDeck
-        .getProviderStatuses(true)
-        .then((next) => setProviderStatuses(next))
-        .catch(() => {});
-      if (ollamaMissing) {
-        void window.commandDeck
-          .getOllamaModels()
-          .then((om) => setOllamaModels(om))
-          .catch(() => {});
+      if (isWindowHidden()) {
+        cancelScan?.();
+        cancelScan = null;
+        return;
       }
+      cancelScan?.();
+      cancelScan = scheduleAfterPaint(() => {
+        cancelScan = null;
+        if (isWindowHidden()) return;
+        const statuses = providerStatusesRef.current;
+        const anyMissing =
+          statuses.length === 0 || statuses.some((p) => !p.available || (p.connection && p.connection.state !== 'connected'));
+        const now = Date.now();
+        if (now - lastProviderScanRef.current < (anyMissing ? 15_000 : 120_000)) return;
+        lastProviderScanRef.current = now;
+        const ollamaMissing = statuses.some((p) => p.provider === 'ollama' && !p.available);
+        void window.commandDeck
+          .getProviderStatuses(true)
+          .then((next) => setProviderStatuses(next))
+          .catch(() => {});
+        if (ollamaMissing) {
+          void window.commandDeck
+            .getOllamaModels()
+            .then((om) => setOllamaModels(om))
+            .catch(() => {});
+        }
+      }, 120);
     };
     window.addEventListener('focus', onFocusCheckClis);
-    document.addEventListener('visibilitychange', onFocusCheckClis);
+    const unsubVis = subscribeWindowVisibility(onFocusCheckClis);
     return () => {
+      cancelScan?.();
       window.removeEventListener('focus', onFocusCheckClis);
-      document.removeEventListener('visibilitychange', onFocusCheckClis);
+      unsubVis();
     };
   }, []);
 
@@ -1062,6 +1242,7 @@ export default function App() {
       importClaudeOpen ||
       annotateTarget ||
       compareModal ||
+      lightboxTarget ||
       handoffOpen ||
       remoteStatus?.pairRequests?.length
   );
@@ -1227,22 +1408,38 @@ export default function App() {
   }, [activeSession?.id]);
 
   // Each `/context` refresh can start a `claude` child, so only ask while the numbers are on screen
-  // (Inspector overview tab, window visible). The main process keys its cache on the last completed
-  // assistant turn, so switching back to a measured session is a cache hit, not a spawn.
-  const [windowVisible, setWindowVisible] = useState(() => !document.hidden);
-  useEffect(() => {
-    const onVis = () => setWindowVisible(!document.hidden);
-    document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
-  }, []);
-  const contextVisible = windowVisible && inspectorTab === 'overview';
+  // (Inspector overview tab, window visible). Scoped inside this effect (never root React state)
+  // so Alt-Tab visibilitychange never triggers a full App() re-render.
+  const contextOverviewOpen = inspectorTab === 'overview';
   const contextTurnMarker = contextTurnMarkerOf(activeSession);
   const contextSessionRunning = activeSession?.status === 'running';
   useEffect(() => {
-    if (!contextVisible || contextSessionRunning) return;
-    void refreshContextBreakdown(activeSession?.id || null, activeProject?.path, false);
+    if (!contextOverviewOpen || contextSessionRunning) return;
+    const sid = activeSession?.id || null;
+    const projPath = activeProject?.path;
+    let cancelDeferred: (() => void) | null = null;
+    if (!isWindowHidden()) {
+      void refreshContextBreakdown(sid, projPath, false);
+    }
+    const onVis = (hidden: boolean) => {
+      if (hidden) {
+        cancelDeferred?.();
+        cancelDeferred = null;
+        return;
+      }
+      cancelDeferred?.();
+      cancelDeferred = scheduleAfterPaint(() => {
+        cancelDeferred = null;
+        if (!isWindowHidden()) void refreshContextBreakdown(sid, projPath, false);
+      }, 80);
+    };
+    const unsubVis = subscribeWindowVisibility(onVis);
+    return () => {
+      cancelDeferred?.();
+      unsubVis();
+    };
   }, [
-    contextVisible,
+    contextOverviewOpen,
     contextSessionRunning,
     contextTurnMarker,
     activeSession?.id,
@@ -1293,7 +1490,10 @@ export default function App() {
           }
         }
       }
-      const needsLoad = all.some((s) => subtreeIds.has(s.id) && s.messagesLoaded === false);
+      const needsRootFast = root.messagesLoaded === false;
+      const needsFullHydration =
+        Boolean(root.messagesPartial) ||
+        all.some((s) => subtreeIds.has(s.id) && s.messagesLoaded === false);
 
       const evictIdleOverflow = () => {
         const MAX_IDLE_LOADED = 15;
@@ -1319,6 +1519,7 @@ export default function App() {
         protectSubtree(primarySessionIdRef.current);
         protectSubtree(splitSessionIdRef.current);
         protectSubtree(lineagePanelSessionIdRef.current);
+        protectSubtree(embeddedPmSessionIdRef.current);
         for (const s of current) {
           if (s.status === 'running') protectSubtree(s.id);
         }
@@ -1350,46 +1551,127 @@ export default function App() {
         setSessions((prev) => {
           let changed = false;
           const next = prev.map((s) => {
-            if (!toEvict.has(s.id) || s.messagesLoaded === false || s.messages.length === 0) return s;
+            if (!toEvict.has(s.id) || (s.messagesLoaded === false && !s.messagesPartial && s.messages.length === 0)) {
+              return s;
+            }
             changed = true;
-            return { ...s, messages: [], messagesLoaded: false };
+            return { ...s, messages: [], messagesLoaded: false, messagesPartial: undefined };
           });
           return changed ? next : prev;
         });
       };
 
-      if (!needsLoad || loadingSessionIdsRef.current.has(sessionId)) {
+      const mergeLoadedSessions = (loadedList: Session[], isFullLoad: boolean) => {
+        setSessions((prev) => {
+          let out = prev;
+          for (const loaded of loadedList) {
+            const existing = out.find((s) => s.id === loaded.id);
+            // Keep a newer live full streaming update if one arrived while IPC was in flight
+            if (
+              existing &&
+              existing.messagesLoaded !== false &&
+              !existing.messagesPartial &&
+              existing.updatedAt > loaded.updatedAt
+            ) {
+              continue;
+            }
+            const normalized: Session = isFullLoad
+              ? { ...loaded, messagesLoaded: true, messagesPartial: undefined }
+              : { ...loaded, messagesLoaded: loaded.messagesLoaded !== false };
+            out = upsertSession(out, shareSession(existing, normalized));
+          }
+          return out;
+        });
+      };
+
+      const runFullHydration = (reportFailure: boolean) => {
+        if (hydratingFullIdsRef.current.has(sessionId)) return;
+        hydratingFullIdsRef.current.add(sessionId);
+        void window.commandDeck
+          .loadSession(sessionId)
+          .then((loadedList) => {
+            hydratingFullIdsRef.current.delete(sessionId);
+            if (!Array.isArray(loadedList) || loadedList.length === 0) {
+              if (reportFailure) markSessionLoadFailed(sessionId, true);
+              return;
+            }
+            if (reportFailure && !loadedList.some((s) => s && s.id === sessionId && s.messagesLoaded !== false)) {
+              markSessionLoadFailed(sessionId, true);
+            }
+            mergeLoadedSessions(loadedList, true);
+            evictIdleOverflow();
+          })
+          .catch(() => {
+            hydratingFullIdsRef.current.delete(sessionId);
+            if (reportFailure) markSessionLoadFailed(sessionId, true);
+          });
+      };
+
+      if (!needsFullHydration) {
         evictIdleOverflow();
         return;
       }
 
+      // Root already visible (partial tail or loaded root with unloaded descendants): hydrate full in background.
+      if (!needsRootFast) {
+        runFullHydration(false);
+        return;
+      }
+
+      if (loadingSessionIdsRef.current.has(sessionId)) {
+        evictIdleOverflow();
+        return;
+      }
+
+      const loadFast = window.commandDeck.loadSessionFast;
+      if (!loadFast) {
+        loadingSessionIdsRef.current.add(sessionId);
+        markSessionLoadFailed(sessionId, false);
+        void window.commandDeck
+          .loadSession(sessionId)
+          .then((loadedList) => {
+            loadingSessionIdsRef.current.delete(sessionId);
+            if (!Array.isArray(loadedList) || loadedList.length === 0) {
+              markSessionLoadFailed(sessionId, true);
+              return;
+            }
+            if (!loadedList.some((s) => s && s.id === sessionId && s.messagesLoaded !== false)) {
+              markSessionLoadFailed(sessionId, true);
+            }
+            mergeLoadedSessions(loadedList, true);
+            evictIdleOverflow();
+          })
+          .catch(() => {
+            loadingSessionIdsRef.current.delete(sessionId);
+            markSessionLoadFailed(sessionId, true);
+          });
+        return;
+      }
+
+      // Phase 1: fast async root-only (or recent tail) load so "Loading conversation…" clears right away.
       loadingSessionIdsRef.current.add(sessionId);
       markSessionLoadFailed(sessionId, false);
-      void window.commandDeck
-        .loadSession(sessionId)
-        .then((loadedList) => {
+      void loadFast(sessionId)
+        .then((res) => {
           loadingSessionIdsRef.current.delete(sessionId);
+          const loadedList = res?.sessions;
           if (!Array.isArray(loadedList) || loadedList.length === 0) {
             markSessionLoadFailed(sessionId, true);
             return;
           }
-          // The store couldn't read it (it stays unloaded so it can retry): show the error, not a spinner
           if (!loadedList.some((s) => s && s.id === sessionId && s.messagesLoaded !== false)) {
             markSessionLoadFailed(sessionId, true);
+            return;
           }
-          setSessions((prev) => {
-            let out = prev;
-            for (const loaded of loadedList) {
-              const existing = out.find((s) => s.id === loaded.id);
-              // Keep a newer live streaming update if one arrived while IPC was in flight
-              if (existing && existing.messagesLoaded !== false && existing.updatedAt > loaded.updatedAt) {
-                continue;
-              }
-              out = upsertSession(out, shareSession(existing, { ...loaded, messagesLoaded: true }));
-            }
-            return out;
-          });
-          evictIdleOverflow();
+          mergeLoadedSessions(loadedList, Boolean(res.complete));
+          if (res.complete) {
+            evictIdleOverflow();
+          } else {
+            // Phase 2: hydrate full history + descendant subagents right after Phase 1 paints.
+            requestAnimationFrame(() => {
+              window.setTimeout(() => runFullHydration(false), 0);
+            });
+          }
         })
         .catch(() => {
           loadingSessionIdsRef.current.delete(sessionId);
@@ -1398,6 +1680,24 @@ export default function App() {
     },
     [setSessions, markSessionLoadFailed]
   );
+  ensureSessionLoadedRef.current = ensureSessionLoaded;
+
+  const watchedSessionIds = useMemo(() => {
+    const ids: string[] = [];
+    if (activeSessionId) ids.push(activeSessionId);
+    if (splitSessionId && !ids.includes(splitSessionId)) ids.push(splitSessionId);
+    if (lineagePanelSessionId && !ids.includes(lineagePanelSessionId)) ids.push(lineagePanelSessionId);
+    if (showHome && embeddedPmSessionId && !ids.includes(embeddedPmSessionId)) ids.push(embeddedPmSessionId);
+    return ids;
+  }, [activeSessionId, splitSessionId, lineagePanelSessionId, showHome, embeddedPmSessionId]);
+  watchedSessionIdsRef.current = useMemo(() => new Set(watchedSessionIds), [watchedSessionIds]);
+
+  // Tell main which sessions are currently visible BEFORE loading them so background workers stream
+  // lightweight summaries only while active panes and their subagents stream full transcripts live.
+  useEffect(() => {
+    if (!stateHydrated) return;
+    void window.commandDeck.setWatchedSessions?.(watchedSessionIds).catch(() => {});
+  }, [stateHydrated, watchedSessionIds]);
 
   useEffect(() => {
     if (!stateHydrated) return;
@@ -1413,6 +1713,11 @@ export default function App() {
     if (!stateHydrated) return;
     ensureSessionLoaded(lineagePanelSessionId);
   }, [stateHydrated, lineagePanelSessionId, ensureSessionLoaded]);
+
+  useEffect(() => {
+    if (!stateHydrated || !showHome) return;
+    ensureSessionLoaded(embeddedPmSessionId);
+  }, [stateHydrated, showHome, embeddedPmSessionId, ensureSessionLoaded]);
 
   // Mirror open chat ids to sessionStorage so any page reload returns to the current chat instead of home
   useEffect(() => {
@@ -1911,7 +2216,7 @@ export default function App() {
       // Gather images from the active session (loading messages + local paths on demand)
       if (activeSession) {
         let targetSession = activeSession;
-        if (targetSession.messagesLoaded === false) {
+        if (targetSession.messagesLoaded === false || targetSession.messagesPartial) {
           try {
             const loaded = await window.commandDeck.loadSession(targetSession.id);
             const found = loaded.find((s) => s.id === targetSession.id);
@@ -2060,6 +2365,7 @@ export default function App() {
     pmSessionIds && pmSessionIds.size > 0 ? sessions.filter((s) => !pmSessionIds.has(s.id)) : sessions
   );
   const sidebarSelectSession = useStableHandler((sid: string) => {
+    ensureSessionLoadedRef.current(sid);
     setActiveSessionId(sid);
     setFocusedPane('primary');
   });
@@ -2068,6 +2374,7 @@ export default function App() {
       setSplitSessionId(null);
       setFocusedPane('primary');
     } else {
+      ensureSessionLoadedRef.current(sid);
       setSplitSessionId(sid);
       setFocusedPane('secondary');
     }
@@ -2163,6 +2470,34 @@ export default function App() {
   const stableToggleSplit = useStableHandler(handleToggleSplit);
   const stableToggleBrowser = useStableHandler(handleToggleBrowser);
   const relaunchApp = useCallback(() => void window.commandDeck.relaunchApp(), []);
+  const openLightbox = useCallback((src: string, caption?: string, filePath?: string) => {
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      prevFocusBeforeLightboxRef.current = document.activeElement;
+    }
+    setOverflowMenuOpen(false);
+    setLightboxTarget({ src, caption, filePath });
+  }, []);
+  const closeLightbox = useCallback(() => setLightboxTarget(null), []);
+  // While the enlarged image lightbox is open, make the entire underlying workspace shell inert
+  // without unmounting anything so composer drafts, Environment/usage drawers, and the floating
+  // Raiden widget keep their exact prior state and restore cleanly on close.
+  useLayoutEffect(() => {
+    const el = appShellRef.current as (HTMLDivElement & { inert: boolean }) | null;
+    if (!el) return;
+    if (lightboxTarget) {
+      el.inert = true;
+      return () => {
+        el.inert = false;
+      };
+    }
+    el.inert = false;
+    const prev = prevFocusBeforeLightboxRef.current;
+    prevFocusBeforeLightboxRef.current = null;
+    if (prev && prev.isConnected && !annotateTarget && !compareModal) {
+      prev.focus({ preventScroll: true });
+    }
+    return undefined;
+  }, [lightboxTarget, annotateTarget, compareModal]);
   const annotateImage = useCallback((src: string, name?: string) => setAnnotateTarget({ src, name }), []);
   const stableCompareImage = useStableHandler((src: string, name?: string) => void handleOpenCompareModal(src, name));
   const consumeExternalAttachments = useCallback(() => setExternalAttachments([]), []);
@@ -2174,6 +2509,7 @@ export default function App() {
   // Primary pane
   const focusPrimaryPane = useCallback(() => setFocusedPane('primary'), []);
   const selectSessionPrimary = useCallback((sid: string) => {
+    ensureSessionLoadedRef.current(sid);
     setActiveSessionId(sid);
     setFocusedPane('primary');
   }, []);
@@ -2227,6 +2563,7 @@ export default function App() {
     setFocusedPane('primary');
   }, []);
   const selectSessionSecondary = useCallback((sid: string) => {
+    ensureSessionLoadedRef.current(sid);
     setSplitSessionId(sid);
     setFocusedPane('secondary');
   }, []);
@@ -2275,6 +2612,7 @@ export default function App() {
 
   // Lineage dedicated right-side agent panel handlers
   const handleOpenLineageAgent = useStableHandler((sid: string, opts?: { fullSize?: boolean }) => {
+    ensureSessionLoadedRef.current(sid);
     if (opts?.fullSize) {
       setActiveSessionId(sid);
       setFocusedPane('primary');
@@ -2439,6 +2777,12 @@ export default function App() {
 
   // The PM pane's embedded chat: one session at a time, so its handlers read the id from a ref.
   const embeddedChatIdRef = useRef<string | null>(null);
+  const handleEmbeddedChatActive = useCallback((sid: string | null, expectedPrev?: string) => {
+    setEmbeddedPmSessionId((prev) => {
+      if (sid === null && expectedPrev && prev !== expectedPrev) return prev;
+      return prev === sid ? prev : sid;
+    });
+  }, []);
   const embeddedSend = useStableHandler((prompt: string, overrides: SendOverrides) =>
     embeddedChatIdRef.current ? handleSendMessageFor(embeddedChatIdRef.current, prompt, overrides) : Promise.resolve()
   );
@@ -2477,6 +2821,66 @@ export default function App() {
     setFocusedPane('primary');
   });
 
+  const embeddedRoadmapChatCtx = useMemo<EmbeddedRoadmapChatCtxValue | null>(
+    () =>
+      showHome
+        ? {
+            sessions,
+            projects,
+            settings,
+            providerStatuses,
+            ollamaModels,
+            queuedBySession,
+            pendingConfirmations,
+            loadFailedIds,
+            defaultDraftConfig,
+            embeddedChatIdRef,
+            onEmbeddedChatActive: handleEmbeddedChatActive,
+            ensureSessionLoaded,
+            noopSelectDraft,
+            openRenameProject,
+            handleRespondConfirmation,
+            embeddedOpenInMain,
+            embeddedSend,
+            embeddedQueue,
+            embeddedRemoveQueued,
+            embeddedSendQueuedNow,
+            embeddedClearQueue,
+            stableStartNewFromDraft,
+            embeddedStop,
+            embeddedUpdateConfig,
+            rememberDefaults,
+            stableAddProject,
+            openImportClaude,
+            openThemes,
+            embeddedOpenFilePath,
+            embeddedCompact,
+            embeddedClear,
+            annotateImage,
+            stableCompareImage,
+            openLightbox,
+          }
+        : null,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      showHome,
+      showHome ? sessions : null,
+      showHome ? projects : null,
+      showHome ? settings : null,
+      showHome ? providerStatuses : null,
+      showHome ? ollamaModels : null,
+      showHome ? queuedBySession : null,
+      showHome ? pendingConfirmations : null,
+      showHome ? loadFailedIds : null,
+      showHome ? defaultDraftConfig : null,
+    ]
+  );
+
+  const renderEmbeddedSessionChat = useCallback(
+    (sid: string, opts: EmbeddedChatOptions) => <EmbeddedRoadmapChat sessionId={sid} opts={opts} />,
+    []
+  );
+
   const roadmapHost = useMemo<RoadmapHostValue>(
     () => ({
       projects: roadmapProjects,
@@ -2499,61 +2903,7 @@ export default function App() {
         setActiveSessionId(sid);
         setFocusedPane('primary');
       },
-      renderSessionChat: (sid, opts) => {
-        const sess = sessions.find((s) => s.id === sid);
-        if (!sess) return null;
-        embeddedChatIdRef.current = sid;
-        if (sess.messagesLoaded === false) queueMicrotask(() => ensureSessionLoaded(sid));
-        const proj = projects.find((p) => p.id === sess.projectId) || null;
-        return (
-          <ErrorBoundary label="PM chat" className="m-3 self-start flex-1">
-            <ChatCanvas
-              projects={projects}
-              selectedDraftProjectId={null}
-              onSelectDraftProject={noopSelectDraft}
-              onRenameProject={openRenameProject}
-              project={proj}
-              session={sess}
-              parentSession={null}
-              childSessions={EMPTY_SESSIONS}
-              settings={settings}
-              wallpaperDataUrl={null}
-              providerStatuses={providerStatuses}
-              ollamaModels={ollamaModels}
-              queuedMessages={queuedBySession[sid] || EMPTY_QUEUE}
-              pendingConfirmation={pendingConfirmations[sid]?.[0] || null}
-              onRespondConfirmation={handleRespondConfirmation}
-              isSplitPane
-              isFocusedPane
-              loadFailed={Boolean(loadFailedIds[sid])}
-              onRetryLoad={ensureSessionLoaded}
-              onSelectSession={embeddedOpenInMain}
-              onSendMessage={embeddedSend}
-              onQueueMessage={embeddedQueue}
-              onRemoveQueuedMessage={embeddedRemoveQueued}
-              onSendQueuedNow={embeddedSendQueuedNow}
-              onClearQueue={embeddedClearQueue}
-              onStartNewFromDraft={stableStartNewFromDraft}
-              onStopSession={embeddedStop}
-              onUpdateConfig={embeddedUpdateConfig}
-              onRememberDefaults={rememberDefaults}
-              defaultDraftConfig={defaultDraftConfig}
-              onAddProject={stableAddProject}
-              onOpenImportClaude={openImportClaude}
-              onOpenThemes={openThemes}
-              onOpenFilePath={embeddedOpenFilePath}
-              onCompactSession={embeddedCompact}
-              onClearSession={embeddedClear}
-              onAnnotateImage={annotateImage}
-              onCompareImage={stableCompareImage}
-              externalPromptInsert={opts.promptInsert}
-              onPromptChange={opts.onPromptChange}
-              showSubagentActivity
-              hideTopBar
-            />
-          </ErrorBoundary>
-        );
-      },
+      renderSessionChat: renderEmbeddedSessionChat,
       stageComposerText: (sid, text) => {
         setActiveSessionId(sid);
         setFocusedPane('primary');
@@ -2643,15 +2993,8 @@ export default function App() {
       roadmapProviders,
       roadmapVoice,
       usageSummary,
-      showHome ? sessions : null,
-      showHome ? queuedBySession : null,
-      showHome ? pendingConfirmations : null,
-      showHome ? loadFailedIds : null,
-      projects,
-      settings,
       providerStatuses,
-      ollamaModels,
-      defaultDraftConfig,
+      renderEmbeddedSessionChat,
     ]
   );
 
@@ -2811,7 +3154,13 @@ export default function App() {
   const browserOpen = dockTabs.some((t) => t.kind === 'browser');
 
   return (
-    <div className="relative h-screen w-screen flex overflow-hidden" style={{ backgroundColor: 'var(--bg-base)' }}>
+    <>
+    <div
+      ref={appShellRef}
+      aria-hidden={lightboxTarget ? true : undefined}
+      className="relative h-screen w-screen flex overflow-hidden"
+      style={{ backgroundColor: 'var(--bg-base)' }}
+    >
       {/* Continuous wallpaper / backdrop behind the whole window: the sidebar card, breadcrumb and window controls float on it */}
       <div className="absolute inset-0 pointer-events-none">
         <ThemeBackdrop
@@ -2840,6 +3189,7 @@ export default function App() {
         onUpdateSessionTriage={sidebarUpdateSessionTriage}
         onMarkSessionUnread={sidebarMarkSessionUnread}
         onSelectSession={sidebarSelectSession}
+        onPreloadSession={ensureSessionLoaded}
         onOpenSplitSession={sidebarOpenSplit}
         onAddProject={stableAddProject}
         onNewProject={openNewProject}
@@ -3202,9 +3552,11 @@ export default function App() {
               <div className="relative z-10 flex min-h-0 flex-1 flex-col">
                 <ErrorBoundary label="home" className="m-4 self-start flex-1">
                   <Suspense fallback={null}>
-                    <RoadmapHostProvider value={roadmapHost}>
-                      <RoadmapPage />
-                    </RoadmapHostProvider>
+                    <EmbeddedRoadmapChatContext.Provider value={embeddedRoadmapChatCtx}>
+                      <RoadmapHostProvider value={roadmapHost}>
+                        <RoadmapPage />
+                      </RoadmapHostProvider>
+                    </EmbeddedRoadmapChatContext.Provider>
                   </Suspense>
                 </ErrorBoundary>
               </div>
@@ -3282,6 +3634,7 @@ export default function App() {
                   onRelaunchApp={relaunchApp}
                   onAnnotateImage={annotateImage}
                   onCompareImage={stableCompareImage}
+                  onOpenLightbox={openLightbox}
                   externalAttachments={focusedPane === 'primary' ? externalAttachments : undefined}
                   onConsumeExternalAttachments={consumeExternalAttachments}
                   externalPromptInsert={focusedPane === 'primary' ? externalPromptInsert : null}
@@ -3346,6 +3699,7 @@ export default function App() {
                       onRelaunchApp={relaunchApp}
                       onAnnotateImage={annotateImage}
                       onCompareImage={stableCompareImage}
+                      onOpenLightbox={openLightbox}
                       externalAttachments={focusedPane === 'secondary' ? externalAttachments : undefined}
                       onConsumeExternalAttachments={consumeExternalAttachments}
                       externalPromptInsert={focusedPane === 'secondary' ? externalPromptInsert : null}
@@ -3453,6 +3807,7 @@ export default function App() {
                 onClearSession={lineageClear}
                 onAnnotateImage={annotateImage}
                 onCompareImage={stableCompareImage}
+                onOpenLightbox={openLightbox}
               />
             </ErrorBoundary>
           )}
@@ -3902,5 +4257,18 @@ export default function App() {
           </div>
         )}
     </div>
+
+    {/* Top-layer click-to-zoom Image Lightbox (outside inert workspace shell, above all floating widgets) */}
+    {lightboxTarget && (
+      <ErrorBoundary label="image lightbox" className="fixed bottom-4 right-4 z-[600]" onDismiss={closeLightbox}>
+        <ImageLightboxModal
+          target={lightboxTarget}
+          onClose={closeLightbox}
+          onAnnotate={annotateImage}
+          onCompare={stableCompareImage}
+        />
+      </ErrorBoundary>
+    )}
+    </>
   );
 }

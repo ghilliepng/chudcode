@@ -75,7 +75,7 @@ import {
   type SideSessionReportStatus,
 } from '../../shared/syntheticUserMessage';
 import { MarkdownView } from './MarkdownView';
-import { ZoomableImage } from './ZoomableImage';
+import { ImageLightboxModal, type LightboxImageTarget } from './ImageLightboxModal';
 import { KanseiDoriftoOverlay } from './KanseiDoriftoOverlay';
 import { ProviderIcon } from './ProviderIcon';
 import { useCodexStatus } from './hooks/useCodexStatus';
@@ -107,7 +107,8 @@ import { DictationButton, type DictationTarget } from './DictationButton';
 import { insertDictation, resolveVoiceSettings } from '../../shared/voice';
 import { dictation, useDictationActive } from '../voice/dictation';
 import { ThemeBackdrop } from './ThemeBackdrop';
-import { localFileUrl, useLocalImageThumb } from '../utils/localImageThumbs';
+import { localFileUrl, peekLocalImageThumb, useLocalImageThumb } from '../utils/localImageThumbs';
+import { useNearViewport } from '../utils/viewportGate';
 import { reuseArray } from '../utils/sessionShare';
 import { useLatestCallback, useStableArray, useStableHandler } from '../utils/reactHooks';
 import {
@@ -289,6 +290,7 @@ interface Props {
   onRelaunchApp?: () => void;
   onAnnotateImage?: (src: string, name?: string) => void;
   onCompareImage?: (src: string, name?: string) => void;
+  onOpenLightbox?: (src: string, caption?: string, filePath?: string) => void;
   externalAttachments?: ChatFileAttachment[];
   onConsumeExternalAttachments?: () => void;
   /** Text added to the composer (appended, or replacing it when `replace` is set). */
@@ -488,9 +490,14 @@ const InlineImageCard: React.FC<{
 }> = ({ img, onZoom }) => {
   // Local images load straight from disk (file:///) as a copy sized for the chat (big screenshots
   // stutter scrolling at full size), and fall back to loadLocalImage() if the browser can't load
-  // the file URL (dev server origin, odd paths).
+  // the file URL (dev server origin, odd paths). Offscreen cards defer thumbnail/IPC until near viewport.
   const localPath = !img.dataUrl && img.path && LOCAL_IMAGE_EXT_RE.test(img.path.trim()) ? img.path : undefined;
-  const thumbUrl = useLocalImageThumb(localPath, 'inline');
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const nearViewport = useNearViewport(
+    cardRef,
+    Boolean(img.dataUrl || (localPath && peekLocalImageThumb(localPath, 'inline')))
+  );
+  const thumbUrl = useLocalImageThumb(localPath, 'inline', nearViewport);
   const [ipcSrc, setIpcSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const fallbackTriedRef = useRef(false);
@@ -520,8 +527,8 @@ const InlineImageCard: React.FC<{
     [img.path]
   );
 
-  // No file URL for this path: load it over IPC straight away
-  const needsIpc = !img.dataUrl && Boolean(img.path) && (!localPath || thumbUrl === null);
+  // No file URL for this path: load it over IPC straight away once near viewport
+  const needsIpc = nearViewport && !img.dataUrl && Boolean(img.path) && (!localPath || thumbUrl === null);
   useEffect(() => {
     if (!needsIpc || fallbackTriedRef.current) return;
     let active = true;
@@ -554,12 +561,15 @@ const InlineImageCard: React.FC<{
         .catch(() => onZoom(original, caption, img.path));
       return;
     }
-    onZoom(src, caption);
+    onZoom(src, caption, img.path);
   };
 
   if (failed) {
     return (
-      <div className="rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-[11.5px] font-mono text-slate-400">
+      <div
+        ref={cardRef}
+        className="rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-[11.5px] font-mono text-slate-400"
+      >
         Image not found on disk: {img.path}
       </div>
     );
@@ -567,12 +577,18 @@ const InlineImageCard: React.FC<{
 
   if (!src) {
     return (
-      <div className="h-32 w-56 rounded-xl border border-white/10 bg-white/[0.04] animate-pulse" />
+      <div
+        ref={cardRef}
+        className="h-44 w-64 rounded-xl border border-white/10 bg-white/[0.04] animate-pulse"
+      />
     );
   }
 
   return (
-    <div className="inline-block max-w-full rounded-xl overflow-hidden border border-white/15 bg-black/40 shadow-lg">
+    <div
+      ref={cardRef}
+      className="inline-block max-w-full rounded-xl overflow-hidden border border-white/15 bg-black/40 shadow-lg"
+    >
       <img
         src={src}
         alt={img.caption || img.path || 'Image'}
@@ -1884,8 +1900,33 @@ const MessageBlock = React.memo<{
  * re-render the transcript; unchanged turns keep their `msgs` / `subagents` arrays so React.memo
  * skips them when only the streaming turn changes.
  */
-/** Newest chat entries (user messages + assistant turns) rendered at first: about 40 exchanges. */
-const TRANSCRIPT_WINDOW_ENTRIES = 80;
+/** Newest chat entries (user messages + assistant turns) rendered at first: about 25 exchanges. */
+const TRANSCRIPT_INITIAL_ENTRIES = 50;
+/** Older entries added per "Show earlier" step so scrolling back doesn't stall on a massive commit. */
+const TRANSCRIPT_LOAD_STEP = 24;
+const TURN_IMAGE_HINT_RE = /(?:!\[|\.(?:png|jpe?g|webp|gif|bmp)\b)/i;
+
+function estimateTurnHeight(entry: ReturnType<typeof groupMessages>['groups'][number]): number {
+  if (entry.kind === 'single') {
+    if (entry.msg.images && entry.msg.images.length > 0) return 380;
+    const len = entry.msg.content?.length ?? 0;
+    return len > 600 ? 240 : 120;
+  }
+  let textLen = 0;
+  let hasImages = false;
+  let toolCount = 0;
+  for (const m of entry.msgs) {
+    if (m.images && m.images.length > 0) hasImages = true;
+    const c = m.content || '';
+    textLen += c.length;
+    if (!hasImages && TURN_IMAGE_HINT_RE.test(c)) hasImages = true;
+    if (m.tools) toolCount += m.tools.length;
+  }
+  if (hasImages) return 460;
+  if (textLen > 1200) return 340;
+  if (toolCount > 0 || textLen > 400) return 220;
+  return 150;
+}
 
 /** The nearest ancestor that scrolls vertically (the chat column). */
 function findScrollParent(el: HTMLElement | null): HTMLElement | null {
@@ -1950,24 +1991,72 @@ const ChatTranscript = React.memo<{
 
   // Long chats render only the newest entries; older ones (and their markdown parse) wait behind
   // "Show earlier messages", which also loads itself when scrolled to.
-  const [shown, setShown] = useState(TRANSCRIPT_WINDOW_ENTRIES);
+  const [shown, setShown] = useState(TRANSCRIPT_INITIAL_ENTRIES);
   const hiddenCount = Math.max(0, grouped.length - shown);
   const topRef = useRef<HTMLDivElement | null>(null);
   const anchorRef = useRef<{ height: number; top: number } | null>(null);
+  const lastMetricsRef = useRef<{ firstKey: string | null; lastKey: string | null; count: number; height: number; top: number } | null>(null);
   const showEarlier = useCallback(() => {
     const scroller = findScrollParent(topRef.current);
     if (scroller) anchorRef.current = { height: scroller.scrollHeight, top: scroller.scrollTop };
-    setShown((n) => n + TRANSCRIPT_WINDOW_ENTRIES);
+    setShown((n) => n + TRANSCRIPT_LOAD_STEP);
   }, []);
-  // Keep what the user was looking at in place once the older entries are added above it.
-  useLayoutEffect(() => {
-    const anchor = anchorRef.current;
-    if (!anchor) return;
-    anchorRef.current = null;
-    const scroller = findScrollParent(topRef.current);
-    if (scroller) scroller.scrollTop = anchor.top + (scroller.scrollHeight - anchor.height);
-  }, [shown]);
   const hasHidden = hiddenCount > 0;
+  const visibleGroups = hasHidden ? grouped.slice(hiddenCount) : grouped;
+  const firstVisible = visibleGroups[0];
+  const lastVisible = visibleGroups[visibleGroups.length - 1];
+  const firstVisibleKey = firstVisible
+    ? firstVisible.kind === 'single'
+      ? firstVisible.msg.id
+      : firstVisible.msgs[0].id
+    : null;
+  const lastVisibleKey = lastVisible
+    ? lastVisible.kind === 'single'
+      ? lastVisible.msg.id
+      : lastVisible.msgs[0].id
+    : null;
+  // Keep what the user was looking at in place once older entries are added above it (both
+  // "Show earlier" and Phase-2 progressive hydration when the user has already scrolled up).
+  useLayoutEffect(() => {
+    const scroller = findScrollParent(topRef.current);
+    const anchor = anchorRef.current;
+    if (anchor) {
+      anchorRef.current = null;
+      if (scroller) scroller.scrollTop = anchor.top + (scroller.scrollHeight - anchor.height);
+    } else if (scroller && lastMetricsRef.current) {
+      const prev = lastMetricsRef.current;
+      const prepended =
+        prev.lastKey !== null &&
+        prev.lastKey === lastVisibleKey &&
+        prev.firstKey !== firstVisibleKey &&
+        visibleGroups.length > prev.count;
+      const wasAwayFromBottom = prev.height - prev.top - scroller.clientHeight > 80;
+      if (prepended && wasAwayFromBottom) {
+        scroller.scrollTop = prev.top + (scroller.scrollHeight - prev.height);
+      }
+    }
+    if (scroller) {
+      lastMetricsRef.current = {
+        firstKey: firstVisibleKey,
+        lastKey: lastVisibleKey,
+        count: visibleGroups.length,
+        height: scroller.scrollHeight,
+        top: scroller.scrollTop,
+      };
+    }
+  }, [shown, firstVisibleKey, lastVisibleKey, visibleGroups.length]);
+  useEffect(() => {
+    const scroller = findScrollParent(topRef.current);
+    if (!scroller) return;
+    const onScrollTrack = () => {
+      if (lastMetricsRef.current) {
+        lastMetricsRef.current.height = scroller.scrollHeight;
+        lastMetricsRef.current.top = scroller.scrollTop;
+      }
+    };
+    scroller.addEventListener('scroll', onScrollTrack, { passive: true });
+    return () => scroller.removeEventListener('scroll', onScrollTrack);
+  }, []);
   useEffect(() => {
     const el = topRef.current;
     if (!hasHidden || !el || typeof IntersectionObserver === 'undefined') return;
@@ -1991,7 +2080,6 @@ const ChatTranscript = React.memo<{
       scroller?.removeEventListener('scroll', onScroll);
     };
   }, [hasHidden, showEarlier, shown]);
-  const visibleGroups = hasHidden ? grouped.slice(hiddenCount) : grouped;
 
   return (
     <SubagentCtx.Provider value={subagentCtx}>
@@ -2044,8 +2132,13 @@ const ChatTranscript = React.memo<{
         // Always the same wrapper element: the newest entry used to be a Fragment and switched to a
         // div once another entry followed it, which remounted it (tool rows collapsed, markdown re-parsed,
         // images blinked). Only the class changes now; the newest entry skips content-visibility.
+        const estH = isLastEntry ? undefined : estimateTurnHeight(entry);
         return (
-          <div key={key} className={isLastEntry ? undefined : 'chat-turn-item'}>
+          <div
+            key={key}
+            className={isLastEntry ? undefined : 'chat-turn-item'}
+            style={estH !== undefined ? ({ '--turn-est-h': `${estH}px` } as React.CSSProperties) : undefined}
+          >
             {inner}
           </div>
         );
@@ -2220,42 +2313,47 @@ const ChatComposer = React.memo<ChatComposerProps>(function ChatComposer({
   const lastPromptLenRef = useRef<number>(0);
   const lastNewlinesRef = useRef<number>(0);
 
-  // Load workspace files, slash commands, and skills for @ / $ popovers
+  // Load workspace files, slash commands, and skills for @ / $ popovers.
+  // Deferred briefly so autocomplete discovery never races ahead of cold session:load on first open.
   useEffect(() => {
     let active = true;
-    if (projectPath) {
+    const timer = window.setTimeout(() => {
+      if (!active) return;
+      if (projectPath) {
+        window.commandDeck
+          .listProjectFiles(projectPath)
+          .then((files) => {
+            if (active) setProjectFiles(files);
+          })
+          .catch(() => {
+            if (active) setProjectFiles([]);
+          });
+      } else {
+        setProjectFiles([]);
+      }
+
       window.commandDeck
-        .listProjectFiles(projectPath)
-        .then((files) => {
-          if (active) setProjectFiles(files);
+        .listProjectCommands(projectPath)
+        .then((cmds) => {
+          if (active) setProjectCommands(cmds);
         })
         .catch(() => {
-          if (active) setProjectFiles([]);
+          if (active) setProjectCommands([]);
         });
-    } else {
-      setProjectFiles([]);
-    }
 
-    window.commandDeck
-      .listProjectCommands(projectPath)
-      .then((cmds) => {
-        if (active) setProjectCommands(cmds);
-      })
-      .catch(() => {
-        if (active) setProjectCommands([]);
-      });
-
-    window.commandDeck
-      .listProjectSkills(projectPath)
-      .then((sk) => {
-        if (active) setProjectSkills(sk);
-      })
-      .catch(() => {
-        if (active) setProjectSkills([]);
-      });
+      window.commandDeck
+        .listProjectSkills(projectPath)
+        .then((sk) => {
+          if (active) setProjectSkills(sk);
+        })
+        .catch(() => {
+          if (active) setProjectSkills([]);
+        });
+    }, 120);
 
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
   }, [projectPath]);
 
@@ -3070,7 +3168,7 @@ const ChatComposer = React.memo<ChatComposerProps>(function ChatComposer({
                 <img
                   src={att.previewDataUrl}
                   alt={att.name}
-                  onClick={() => onOpenLightbox(att.previewDataUrl!, att.name)}
+                  onClick={() => onOpenLightbox(att.previewDataUrl!, att.name, att.path)}
                   className="w-8 h-8 rounded object-cover shrink-0 cursor-zoom-in border border-white/10"
                 />
               ) : (
@@ -3689,6 +3787,7 @@ const ChatCanvasInner: React.FC<Props> = ({
   onRelaunchApp,
   onAnnotateImage,
   onCompareImage,
+  onOpenLightbox,
   externalAttachments,
   onConsumeExternalAttachments,
   externalPromptInsert,
@@ -3705,14 +3804,21 @@ const ChatCanvasInner: React.FC<Props> = ({
   showSubagentActivity = false,
 }) => {
   const mainRef = useRef<HTMLElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const composerBarRef = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
     const mainEl = mainRef.current;
+    const scrollEl = scrollRef.current;
+    const composerBarEl = composerBarRef.current;
     if (!mainEl) return;
     if (!centerInWindow) {
-      mainEl.style.removeProperty('--chat-center-extra-right');
+      scrollEl?.style.removeProperty('padding-right');
+      composerBarEl?.style.removeProperty('--chat-center-extra-right');
       return;
     }
     const basePaddingPx = compactPadding ? 16 : 24;
+    const basePaddingCss = compactPadding ? '1rem' : '1.5rem';
+    let lastExtraRight = -1;
     const syncCenterOffset = () => {
       const rect = mainEl.getBoundingClientRect();
       const extraRight = computeChatCenterExtraRight({
@@ -3721,7 +3827,14 @@ const ChatCanvasInner: React.FC<Props> = ({
         paneRight: rect.right,
         basePaddingPx,
       });
-      mainEl.style.setProperty('--chat-center-extra-right', `${extraRight}px`);
+      if (extraRight === lastExtraRight) return;
+      lastExtraRight = extraRight;
+      // Apply non-inherited paddingRight directly on the scroll container so resizing never
+      // cascades a CSS custom property across hundreds of chat turns inside <main>.
+      if (scrollEl) {
+        scrollEl.style.paddingRight = extraRight > 0 ? `calc(${basePaddingCss} + ${extraRight}px)` : '';
+      }
+      composerBarEl?.style.setProperty('--chat-center-extra-right', `${extraRight}px`);
     };
     syncCenterOffset();
     const ro = new ResizeObserver(syncCenterOffset);
@@ -3730,7 +3843,8 @@ const ChatCanvasInner: React.FC<Props> = ({
     return () => {
       ro.disconnect();
       window.removeEventListener('resize', syncCenterOffset);
-      mainEl.style.removeProperty('--chat-center-extra-right');
+      scrollEl?.style.removeProperty('padding-right');
+      composerBarEl?.style.removeProperty('--chat-center-extra-right');
     };
   }, [centerInWindow, compactPadding]);
   const [subagentExpanded, setSubagentExpanded] = useState<Record<string, boolean>>({});
@@ -3775,8 +3889,7 @@ const ChatCanvasInner: React.FC<Props> = ({
       });
     }
   }, []);
-  const [lightbox, setLightbox] = useState<{ src: string; caption?: string; filePath?: string } | null>(null);
-  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [localLightbox, setLocalLightbox] = useState<LightboxImageTarget | null>(null);
   const stickToBottomRef = useRef(true);
   const composerRef = useRef<ChatComposerHandle | null>(null);
   // With showSubagentActivity, subagents (child sessions with originToolUseId) render inline as cards and
@@ -3795,7 +3908,17 @@ const ChatCanvasInner: React.FC<Props> = ({
     )
   );
   // Stable handlers for the memoised transcript (App passes fresh closures on every render)
-  const openLightbox = useCallback((src: string, caption?: string, filePath?: string) => setLightbox({ src, caption, filePath }), []);
+  const stableExternalOpenLightbox = useLatestCallback(onOpenLightbox);
+  const openLightbox = useCallback(
+    (src: string, caption?: string, filePath?: string) => {
+      if (stableExternalOpenLightbox) {
+        stableExternalOpenLightbox(src, caption, filePath);
+      } else {
+        setLocalLightbox({ src, caption, filePath });
+      }
+    },
+    [stableExternalOpenLightbox]
+  );
   const toggleSubagent = useCallback(
     (id: string) => setSubagentExpanded((prev) => ({ ...prev, [id]: !prev[id] })),
     []
@@ -3811,6 +3934,36 @@ const ChatCanvasInner: React.FC<Props> = ({
   );
   const stableOpenFilePath = useLatestCallback(onOpenFilePath);
   const stableOpenDiffFilePath = useLatestCallback(onOpenDiffFilePath);
+  // Keep ChatComposer props referentially stable during tool streaming so React.memo(ChatComposer)
+  // never re-renders when parent closures or contextBreakdown skill arrays recreate with same content.
+  const stableSendMessage = useLatestCallback(onSendMessage)!;
+  const stableQueueMessage = useLatestCallback(onQueueMessage);
+  const stableStartNewFromDraft = useLatestCallback(onStartNewFromDraft)!;
+  const stableStopSession = useLatestCallback(onStopSession)!;
+  const stableUpdateConfig = useLatestCallback(onUpdateConfig)!;
+  const stableRememberDefaults = useLatestCallback(onRememberDefaults)!;
+  const stableQuickHandoff = useLatestCallback(onQuickHandoff);
+  const stableOpenHandoffModal = useLatestCallback(onOpenHandoffModal);
+  const stableCompactSession = useLatestCallback(onCompactSession);
+  const stableClearSession = useLatestCallback(onClearSession);
+  const stableToggleSplit = useLatestCallback(onToggleSplit);
+  const stableToggleBrowser = useLatestCallback(onToggleBrowser);
+  const stableRelaunchApp = useLatestCallback(onRelaunchApp);
+  const stableAnnotateImage = useLatestCallback(onAnnotateImage);
+  const stableConsumeExternalAttachments = useLatestCallback(onConsumeExternalAttachments);
+  const stablePromptChange = useLatestCallback(onPromptChange);
+  const stableContextSkillsRef = useRef(contextSkills);
+  const stableContextSkills = useMemo(() => {
+    const prev = stableContextSkillsRef.current;
+    if (
+      prev.length === contextSkills.length &&
+      prev.every((s, i) => s.name === contextSkills[i]?.name && s.detail === contextSkills[i]?.detail)
+    ) {
+      return prev;
+    }
+    stableContextSkillsRef.current = contextSkills;
+    return contextSkills;
+  }, [contextSkills]);
   const subagentCtx = useMemo<SubagentCtxValue>(
     () => ({
       showActivity: showSubagentActivity,
@@ -3849,8 +4002,8 @@ const ChatCanvasInner: React.FC<Props> = ({
   );
   const orphanSubagents = useMemo(() => {
     if (subagentChildren.length === 0) return [];
-    // messages not loaded yet: every child would look orphaned (cards flash while the parent loads)
-    if (session?.messagesLoaded === false) return [];
+    // messages not loaded (or still partial Phase-1 tail): avoid flashing old subagents as orphaned
+    if (session?.messagesLoaded === false || session?.messagesPartial) return [];
     const toolIds = new Set<string>();
     for (const m of session?.messages || []) for (const t of m.tools || []) {
       toolIds.add(t.id);
@@ -3862,15 +4015,21 @@ const ChatCanvasInner: React.FC<Props> = ({
       .filter((c) => !toolIds.has(c.originToolUseId!) && !toolIds.has(c.id))
       .filter((c) => c.status === 'running' || c.status === 'rate_limited')
       .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-  }, [subagentChildren, session?.messages, session?.messagesLoaded]);
+  }, [subagentChildren, session?.messages, session?.messagesLoaded, session?.messagesPartial]);
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+  const showJumpToBottomRef = useRef(false);
+  const setShowJumpStable = (next: boolean) => {
+    if (showJumpToBottomRef.current === next) return;
+    showJumpToBottomRef.current = next;
+    setShowJumpToBottom(next);
+  };
   const dragDepthRef = useRef(0);
 
   useEffect(() => {
     setSendingError(null);
     // Switching sessions starts anchored at the latest message
     stickToBottomRef.current = true;
-    setShowJumpToBottom(false);
+    setShowJumpStable(false);
     requestAnimationFrame(() => {
       const el = scrollRef.current;
       if (el) el.scrollTop = el.scrollHeight;
@@ -3883,24 +4042,35 @@ const ChatCanvasInner: React.FC<Props> = ({
   // Layout shifts (composer shrinking after send, blocks collapsing) also move scrollTop up,
   // and must NOT be mistaken for the user scrolling away from the bottom.
   const userScrollingRef = useRef(false);
+  const sawUserScrollInFrameRef = useRef(false);
+  const scrollRafRef = useRef<number | null>(null);
 
-  const handleChatScroll = () => {
+  const processChatScroll = () => {
+    scrollRafRef.current = null;
+    const sawUserScroll = sawUserScrollInFrameRef.current || userScrollingRef.current;
+    sawUserScrollInFrameRef.current = false;
     const el = scrollRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const atBottom = distanceFromBottom <= 60;
     const movedUp = el.scrollTop < lastScrollTopRef.current - 1;
     lastScrollTopRef.current = el.scrollTop;
-    if (movedUp && userScrollingRef.current) {
+    if (movedUp && sawUserScroll) {
       stickToBottomRef.current = false;
     } else if (atBottom && !movedUp) {
       // Reaching the bottom again (by scrolling down) resumes following
       stickToBottomRef.current = true;
     } else if (stickToBottomRef.current && !atBottom) {
       // Following, but a layout shift moved us off the bottom: snap back
-      requestAnimationFrame(followBottom);
+      followBottom();
     }
-    setShowJumpToBottom(!stickToBottomRef.current && !atBottom && el.scrollHeight > el.clientHeight + 80);
+    setShowJumpStable(!stickToBottomRef.current && !atBottom && el.scrollHeight > el.clientHeight + 80);
+  };
+
+  const handleChatScroll = () => {
+    if (userScrollingRef.current) sawUserScrollInFrameRef.current = true;
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(processChatScroll);
   };
 
   useEffect(() => {
@@ -3912,19 +4082,23 @@ const ChatCanvasInner: React.FC<Props> = ({
     return () => {
       window.removeEventListener('pointerup', release);
       window.removeEventListener('blur', release);
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
     };
   }, []);
 
   const stopFollowingByUser = () => {
     stickToBottomRef.current = false;
     const el = scrollRef.current;
-    if (el && el.scrollHeight > el.clientHeight + 80) setShowJumpToBottom(true);
+    if (el && el.scrollHeight > el.clientHeight + 80) setShowJumpStable(true);
   };
 
   const jumpToBottom = () => {
     const el = scrollRef.current;
     stickToBottomRef.current = true;
-    setShowJumpToBottom(false);
+    setShowJumpStable(false);
     if (el) {
       el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
     }
@@ -3967,7 +4141,7 @@ const ChatCanvasInner: React.FC<Props> = ({
     // Skip the first value for this session (opening a chat is handled by the session-switch effect)
     if (!lastUserMsgId || prev === undefined || prev === lastUserMsgId) return;
     stickToBottomRef.current = true;
-    setShowJumpToBottom(false);
+    setShowJumpStable(false);
     requestAnimationFrame(followBottom);
   }, [lastUserMsgId]);
   useEffect(() => {
@@ -4012,7 +4186,7 @@ const ChatCanvasInner: React.FC<Props> = ({
 
   const scrollToBottomOnSubmit = useStableHandler(() => {
     stickToBottomRef.current = true;
-    setShowJumpToBottom(false);
+    setShowJumpStable(false);
     requestAnimationFrame(followBottom);
   });
 
@@ -4175,11 +4349,8 @@ const ChatCanvasInner: React.FC<Props> = ({
         }}
         style={{
           scrollbarGutter: 'stable both-edges',
-          paddingRight: centerInWindow
-            ? `calc(${compactPadding ? '1rem' : '1.5rem'} + var(--chat-center-extra-right, 0px))`
-            : undefined,
         }}
-        className={`relative z-10 flex-1 overflow-y-auto ${compactPadding ? 'px-4' : 'px-6'}`}
+        className={`relative z-10 flex-1 overflow-y-auto composited-scroll ${compactPadding ? 'px-4' : 'px-6'}`}
       >
         <div ref={contentRef} className="min-h-full chat-column-width py-6">
           {!session ? (
@@ -4568,6 +4739,7 @@ const ChatCanvasInner: React.FC<Props> = ({
 
       {/* Bottom Floating Composer Bar (hidden for read-only provider-native subagents) */}
       <div
+        ref={composerBarRef}
         style={
           centerInWindow
             ? {
@@ -4694,30 +4866,30 @@ const ChatCanvasInner: React.FC<Props> = ({
           lastUsedCodexServiceTier={settings.lastUsedCodexServiceTier}
           statusMap={statusMap}
           ollamaModels={ollamaModels}
-          contextSkills={contextSkills}
+          contextSkills={stableContextSkills}
           defaultDraftConfig={defaultDraftConfig}
           claudeOnly={claudeOnly}
           isSplitPane={isSplitPane}
           isFocusedPane={isFocusedPane}
           externalAttachments={externalAttachments}
-          onConsumeExternalAttachments={onConsumeExternalAttachments}
+          onConsumeExternalAttachments={stableConsumeExternalAttachments}
           externalPromptInsert={externalPromptInsert}
-          onPromptChange={onPromptChange}
+          onPromptChange={stablePromptChange}
           availableFallbacks={availableFallbacks}
-          onSendMessage={onSendMessage}
-          onQueueMessage={onQueueMessage}
-          onStartNewFromDraft={onStartNewFromDraft}
-          onStopSession={onStopSession}
-          onUpdateConfig={onUpdateConfig}
-          onRememberDefaults={onRememberDefaults}
-          onQuickHandoff={onQuickHandoff}
-          onOpenHandoffModal={onOpenHandoffModal}
-          onCompactSession={onCompactSession}
-          onClearSession={onClearSession}
-          onToggleSplit={onToggleSplit}
-          onToggleBrowser={onToggleBrowser}
-          onRelaunchApp={onRelaunchApp}
-          onAnnotateImage={onAnnotateImage}
+          onSendMessage={stableSendMessage}
+          onQueueMessage={stableQueueMessage}
+          onStartNewFromDraft={stableStartNewFromDraft}
+          onStopSession={stableStopSession}
+          onUpdateConfig={stableUpdateConfig}
+          onRememberDefaults={stableRememberDefaults}
+          onQuickHandoff={stableQuickHandoff}
+          onOpenHandoffModal={stableOpenHandoffModal}
+          onCompactSession={stableCompactSession}
+          onClearSession={stableClearSession}
+          onToggleSplit={stableToggleSplit}
+          onToggleBrowser={stableToggleBrowser}
+          onRelaunchApp={stableRelaunchApp}
+          onAnnotateImage={stableAnnotateImage}
           onOpenLightbox={openLightbox}
           onSendingError={setSendingError}
           onBeforeSubmitScroll={scrollToBottomOnSubmit}
@@ -4725,60 +4897,14 @@ const ChatCanvasInner: React.FC<Props> = ({
         </>
         )}
       </div>
-      {/* Click-to-zoom Image Lightbox */}
-      {lightbox && (
-        <div
-          className="fixed inset-x-0 top-9 bottom-0 z-50 bg-black/85 backdrop-blur-md flex flex-col titlebar-no-drag"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="absolute top-4 right-5 z-30 flex items-center gap-2"
-          >
-            {onAnnotateImage && (
-              <button
-                type="button"
-                onClick={() => {
-                  const target = lightbox;
-                  setLightbox(null);
-                  onAnnotateImage(target.src, target.caption);
-                }}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-rose-500/25 hover:bg-rose-500/40 border border-rose-400/40 text-[12.5px] font-medium text-rose-100 transition-colors"
-              >
-                <Pencil className="w-3.5 h-3.5" />
-                <span>Annotate</span>
-              </button>
-            )}
-            {onCompareImage && (
-              <button
-                type="button"
-                onClick={() => {
-                  const target = lightbox;
-                  setLightbox(null);
-                  onCompareImage(target.src, target.caption);
-                }}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-[12.5px] font-medium text-white transition-colors"
-              >
-                <MoveHorizontal className="w-3.5 h-3.5" />
-                <span>Compare</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setLightbox(null)}
-              className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white"
-            >
-              <X className="w-5 h-5" />
-            </button>
-          </div>
-          <ZoomableImage
-            src={lightbox.src}
-            alt={lightbox.caption || 'Preview'}
-            caption={lightbox.caption}
-            filePath={lightbox.filePath}
-            onBackdropClick={() => setLightbox(null)}
-            className="p-6"
-          />
-        </div>
+      {/* Fallback click-to-zoom Image Lightbox when ChatCanvas is rendered standalone */}
+      {localLightbox && (
+        <ImageLightboxModal
+          target={localLightbox}
+          onClose={() => setLocalLightbox(null)}
+          onAnnotate={onAnnotateImage}
+          onCompare={onCompareImage}
+        />
       )}
     </main>
   );

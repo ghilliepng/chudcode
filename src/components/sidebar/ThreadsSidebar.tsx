@@ -104,6 +104,7 @@ export interface ThreadsSidebarProps {
   scopedProjectIds: string[];
   onSetScopedProjectIds: (ids: string[]) => void;
   onSelectSession: (sessionId: string) => void;
+  onPreloadSession?: (sessionId: string) => void;
   onOpenSplitSession?: (sessionId: string) => void;
   onOpenNewSessionScreen: () => void;
   /** Opens the Home (Roadmap) dashboard. */
@@ -244,6 +245,7 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
   scopedProjectIds,
   onSetScopedProjectIds,
   onSelectSession,
+  onPreloadSession,
   onOpenSplitSession,
   onOpenNewSessionScreen,
   onOpenHome,
@@ -446,6 +448,7 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
         unreadBySession,
         descendantConfirmSessionIds: descendantConfirmSet,
         descendantRunningSessionIds: descendantRuns.runningAncestors,
+        descendantRunSummary: descendantRuns,
         descendantAttnByParent,
         isWorking: inboxObs.isWorking,
         observedReturnAt: inboxObs.returnedAt,
@@ -458,7 +461,7 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
       pendingConfirmSessionIds,
       unreadBySession,
       descendantConfirmSet,
-      descendantRuns.runningAncestors,
+      descendantRuns,
       descendantAttnByParent,
       inboxObs,
     ]
@@ -1204,6 +1207,7 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
           isDragging={isDraggingThis}
           dropIndicator={dropInd}
           onSelect={onSelectSession}
+          onPreload={onPreloadSession}
           onOpenSplit={onOpenSplitSession}
           onSettle={(id) => settleIds([id])}
           onUnsettle={(id) => unsettleIds([id])}
@@ -1406,7 +1410,7 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
       </div>
 
       {/* Main scrollable list */}
-      <div className="flex-1 overflow-y-auto px-1.5 pt-1.5 pb-2 flex flex-col">
+      <div className="flex-1 overflow-y-auto composited-scroll px-1.5 pt-1.5 pb-2 flex flex-col">
         {isSearching ? (
           searchResults.length > 0 ? (
             <ul role="listbox" aria-label="Thread search results" className="flex flex-col gap-0.5">
@@ -1441,7 +1445,7 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
                     <li className="list-none">
                       <button
                         type="button"
-                        onMouseMove={() => setSearchHighlightIdx(idx)}
+                        onMouseEnter={() => setSearchHighlightIdx((prev) => (prev === idx ? prev : idx))}
                         onClick={() => {
                           onSelectSession(s.id);
                           setQuery('');

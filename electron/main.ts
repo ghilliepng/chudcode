@@ -6,6 +6,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  nativeTheme,
   net,
   Notification,
   powerMonitor,
@@ -87,6 +88,8 @@ import {
 import { resolveLocalPaths } from './localPathResolver';
 import { preserveWindowsMicLevel } from './callAudioPolicy';
 import { ThumbnailService } from './imageThumbs';
+import { copyImageToClipboard, copyTextToClipboard } from './imageClipboard';
+import { normalizeLocalPathInput, resolveLocalImagePath } from '../shared/imagePath';
 import {
   isValidProviderId,
   isValidSetupAction,
@@ -115,7 +118,14 @@ import { getClaudeUsage, peekClaudeUsage, refreshClaudeUsage, setClaudeUsageProb
 import { liveClaudeRoadmapQuota } from './roadmap/quota';
 import { LimitLog } from './limitLog';
 import { initCrashLogger, logEvent, watchWindow } from './crashLogger';
-import { createSessionCoalescer, sessionUpdateIntervalMs } from './sessionCoalescer';
+import { installWin32RestoreCloak } from './win32RestoreCloak';
+import {
+  createSessionCoalescer,
+  isSessionWatched,
+  prepareRendererSessionEvent,
+  sessionUpdateIntervalMs,
+  UNWATCHED_SUMMARY_FLUSH_MS,
+} from './sessionCoalescer';
 import { createHousekeeping, HOUSEKEEPING_TICK_MS } from './housekeeping';
 import {
   DANGEROUS_OPEN_EXTS,
@@ -240,25 +250,57 @@ let attachmentPaths: Set<string> | null = null;
 let attachmentPathsBuiltAt = 0;
 let streamEventsReceived = 0;
 
+/** Root session IDs currently open in the renderer (primary, split, lineage, embedded PM). */
+const watchedSessionRoots = new Set<string>();
+let watchedSessionsInitialized = false;
+
 function sendToRenderer(event: StreamEventPayload): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
+    const payload = prepareRendererSessionEvent(event, {
+      watchedInitialized: watchedSessionsInitialized,
+      watchedRoots: watchedSessionRoots,
+      lookupSession: (id) => store.getSessionSummary(id),
+      toSummary: (s) => store.toSessionSummary(s, true),
+    });
     ipcEventsSent++;
-    mainWindow.webContents.send('stream:event', event);
+    mainWindow.webContents.send('stream:event', payload);
   }
 }
 
 // 'session-updated' events are batched per session before crossing IPC (see sessionCoalescer.ts).
-// Very long sessions (several MB each update) refresh less often so the window can keep up.
-const rendererEvents = createSessionCoalescer(sendToRenderer, (ev) => sessionUpdateIntervalMs(ev.session));
+// Very long sessions (several MB each update) refresh less often so the window can keep up, and
+// unwatched background sessions send lightweight sidebar summaries at a calm cadence.
+const rendererEvents = createSessionCoalescer(sendToRenderer, (ev) => {
+  if (
+    watchedSessionsInitialized &&
+    ev.session &&
+    !isSessionWatched(ev.session, watchedSessionRoots, (id) => store.getSessionSummary(id))
+  ) {
+    return UNWATCHED_SUMMARY_FLUSH_MS;
+  }
+  return sessionUpdateIntervalMs(ev.session);
+});
 /** True while every app window is minimised or hidden (see syncWindowVisibility). */
 let windowHidden = false;
+let lastMainFocusAt = 0;
+let lastMainRestoreAt = 0;
+let lastMainBlurAt = 0;
+let lastFocusProbeLogAt = 0;
 
 function syncWindowVisibility(): void {
   const mainVisible =
     !!mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized();
   const hidden = !mainVisible;
+  const changed = hidden !== windowHidden;
   windowHidden = hidden;
   rendererEvents.setThrottled(hidden);
+  if (changed && mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('window:visibility', hidden);
+    } catch {
+      // ignore while window is closing
+    }
+  }
 }
 
 /** Last broadcast (status, message count) per session so turn-start/send updates flush immediately. */
@@ -373,6 +415,7 @@ const browserBridge = new BrowserBridgeService(store.getDataDir(), broadcast);
 const dotAvatar = new DotAvatarStore(store.getDataDir());
 const dotsService = new DotsService({
   getMainWindow: () => mainWindow,
+  getBackgroundColor: getActiveBgBase,
   onStateChange: (dotsState) => broadcast({ type: 'dots-state', dotsState }),
   log: (msg) => logEvent('dots', msg),
 });
@@ -790,7 +833,9 @@ function sanitizeSettingsForRenderer(settings: AppSettings): AppSettings {
 function readImageAsDataUrl(filePath?: string): string | null {
   if (!filePath) return null;
   try {
-    const cleanPath = filePath.replace(/^file:\/\//i, '').replace(/^\/([a-zA-Z]:)/, '$1').trim();
+    const cleanPath =
+      resolveLocalImagePath(filePath) ||
+      filePath.replace(/^file:\/\//i, '').replace(/^\/([a-zA-Z]:)/, '$1').trim();
     if (!canUserOpenPath(cleanPath)) return null;
     const ext = path.extname(cleanPath).toLowerCase();
     const allowed: Record<string, string> = {
@@ -848,6 +893,7 @@ function getActiveTitleBarSymbolColor(): string {
 const TITLEBAR_OVERLAY_HEIGHT = 52;
 
 function syncTitleBarOverlay(): void {
+  const bgBase = getActiveBgBase();
   const overlay = {
     color: '#00000000',
     symbolColor: getActiveTitleBarSymbolColor(),
@@ -856,11 +902,17 @@ function syncTitleBarOverlay(): void {
   for (const win of [mainWindow]) {
     if (!win || win.isDestroyed()) continue;
     try {
+      win.setBackgroundColor(bgBase);
+    } catch {
+      // ignore
+    }
+    try {
       win.setTitleBarOverlay(overlay);
     } catch {
       // ignore on platforms without titleBarOverlay
     }
   }
+  dotsService.syncBackgroundColor();
 }
 
 const execFileAsync = promisify(execFile);
@@ -967,6 +1019,8 @@ function createWindow(): void {
   const iconPath = iconCandidates.find((p) => fs.existsSync(p));
   const windowIcon = iconPath ? nativeImage.createFromPath(iconPath) : undefined;
   const bgBase = getActiveBgBase();
+  // Keep Chromium's native Windows frame/DWM brushes explicitly dark across minimize/restore.
+  nativeTheme.themeSource = 'dark';
 
   mainWindow = new BrowserWindow({
     width: 1480,
@@ -990,8 +1044,16 @@ function createWindow(): void {
       webviewTag: true,
       webSecurity: true,
       allowRunningInsecureContent: false,
+      // Retain the DirectComposition GPU swapchain across minimize/restore so Windows 11 doesn't
+      // flash an un-composited fallback frame; video, CSS animations, and polling still pause via
+      // syncWindowVisibility() -> 'window:visibility'.
+      backgroundThrottling: false,
     },
   });
+
+  // Synchronously cloak the Win32 HWND via DWMWA_CLOAK for ~60ms while restoring from minimized so
+  // Chromium's DirectComposition swapchain re-bind never flashes a white frame.
+  installWin32RestoreCloak(mainWindow);
 
   // Harden any attached <webview> guest: strip preload, force sandbox/isolation, restrict to http(s)
   mainWindow.webContents.on('will-attach-webview', (event, webPreferences, params) => {
@@ -1032,6 +1094,10 @@ function createWindow(): void {
   };
   mainWindow.webContents.on('will-navigate', (e, url) => guardAppNavigation(e, url));
   mainWindow.webContents.on('will-redirect', (e, url) => guardAppNavigation(e, url));
+  mainWindow.webContents.on('did-start-loading', () => {
+    watchedSessionsInitialized = false;
+    watchedSessionRoots.clear();
+  });
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
   if (devUrl) {
@@ -1045,11 +1111,22 @@ function createWindow(): void {
   // Minimised or hidden: nobody sees the stream, so slow the session updates and pause UI-only chores.
   mainWindow.on('minimize', syncWindowVisibility);
   mainWindow.on('hide', syncWindowVisibility);
-  mainWindow.on('restore', syncWindowVisibility);
+  mainWindow.on('restore', () => {
+    lastMainRestoreAt = Date.now();
+    syncWindowVisibility();
+  });
   mainWindow.on('show', syncWindowVisibility);
-  mainWindow.on('focus', syncWindowVisibility);
+  mainWindow.on('blur', () => {
+    lastMainBlurAt = Date.now();
+  });
+  mainWindow.on('focus', () => {
+    lastMainFocusAt = Date.now();
+    syncWindowVisibility();
+  });
 
   mainWindow.on('closed', () => {
+    watchedSessionsInitialized = false;
+    watchedSessionRoots.clear();
     dotsService.dispose();
     mainWindow = null;
   });
@@ -1077,8 +1154,15 @@ function registerIpcHandlers(): void {
         (s.worktree?.path && isWithinRoot(p, s.worktree.path))
     );
   };
+  let coldPrefetchScheduled = false;
   handle('state:get', () => {
     const snap = store.getRendererStateSnapshot();
+    if (!coldPrefetchScheduled) {
+      coldPrefetchScheduled = true;
+      setTimeout(() => {
+        void store.prefetchRecentSessions({ maxSessions: 5, maxTotalBytes: 24 * 1024 * 1024 }).catch(() => {});
+      }, 150).unref?.();
+    }
     return {
       ...snap,
       settings: sanitizeSettingsForRenderer(snap.settings),
@@ -1478,32 +1562,25 @@ function registerIpcHandlers(): void {
   handle('wallpaper:load', (_e, filePath?: string) => resolveWallpaperUrl(filePath));
   handle('system:idle-seconds', () => powerMonitor.getSystemIdleTime());
   handle('image:load-local', (_e, filePath: string) => readImageAsDataUrl(filePath));
-  // Right-click > Copy image in the image viewer: a data URL, or a local image path the user opened.
-  handle('image:copy', (_e, rawSrc: unknown): boolean => {
-    if (typeof rawSrc !== 'string' || !rawSrc || rawSrc.length > 80 * 1024 * 1024) return false;
-    try {
-      let img: Electron.NativeImage;
-      if (/^data:image\//i.test(rawSrc)) {
-        img = nativeImage.createFromDataURL(rawSrc);
-      } else {
-        const p = rawSrc.replace(/^file:\/\/\/?/i, '').replace(/\?.*$/, '');
-        const abs = decodeURIComponent(p);
-        if (!/^[a-zA-Z]:[\\/]/.test(abs) || isUncPath(abs) || !canUserOpenPath(abs)) return false;
-        img = nativeImage.createFromPath(abs);
-      }
-      if (img.isEmpty()) return false;
-      clipboard.writeImage(img);
-      return true;
-    } catch {
-      return false;
-    }
-  });
+  // Right-click > Copy image in the image viewer: data URL, local image path/file URL, or public HTTPS image.
+  handle('image:copy', (_e, rawSrc: unknown): Promise<boolean> =>
+    copyImageToClipboard(rawSrc, {
+      nativeImage,
+      clipboard,
+      canUserOpenPath,
+      fetchRemote: (url, signal) => net.fetch(url, { signal }),
+    })
+  );
+  // Right-click > Copy path in the image viewer (uses Electron's authorized clipboard directly).
+  handle('clipboard:write-text', (_e, rawText: unknown): boolean =>
+    copyTextToClipboard(rawText, clipboard)
+  );
   // Smaller copy of a big local image for drawing in the chat (the original when it's small or not a still PNG).
   // Only files the app may read are opened; anything else gets null and the chat shows the original.
   handle('image:thumbnail', async (_e, rawPath: unknown, rawKind: unknown, rawDpr: unknown) => {
     if (typeof rawPath !== 'string' || rawPath.length > 1024) return null;
-    const clean = rawPath.replace(/^file:\/\//i, '').replace(/^\/([a-zA-Z]:)/, '$1').trim();
-    if (!clean || isUncPath(clean) || !/^[a-zA-Z]:[\\/]/.test(clean) || !canUserOpenPath(clean)) return null;
+    const clean = resolveLocalImagePath(rawPath);
+    if (!clean || isUncPath(clean) || !canUserOpenPath(clean)) return null;
     return thumbnails.getThumbnail(path.resolve(clean), rawKind === 'tile' ? 'tile' : 'inline', rawDpr as number);
   });
 
@@ -1558,9 +1635,35 @@ function registerIpcHandlers(): void {
     broadcast({ type: 'session-created', session: s });
     return s;
   });
-  handle('session:load', (_e, sessionId: unknown) => {
+  handle('session:load', async (_e, sessionId: unknown) => {
     if (typeof sessionId !== 'string' || !sessionId) return [];
-    return store.getSessionWithDescendants(sessionId);
+    return store.getSessionWithDescendantsAsync(sessionId);
+  });
+  handle('session:load-fast', async (_e, sessionId: unknown) => {
+    if (typeof sessionId !== 'string' || !sessionId) return { sessions: [], complete: true };
+    return store.getSessionFastAsync(sessionId);
+  });
+  handle('renderer:set-watched-sessions', (_e, sessionIds: unknown) => {
+    const prev = new Set(watchedSessionRoots);
+    watchedSessionRoots.clear();
+    if (Array.isArray(sessionIds)) {
+      for (const id of sessionIds) {
+        if (typeof id === 'string' && id) watchedSessionRoots.add(id);
+      }
+    }
+    watchedSessionsInitialized = true;
+    const newlyWatched = new Set<string>();
+    for (const id of watchedSessionRoots) {
+      if (!prev.has(id)) newlyWatched.add(id);
+    }
+    if (watchedSessionRoots.size > 0) {
+      store.touchSessions(store.collectSubtreeIds(watchedSessionRoots));
+    }
+    if (newlyWatched.size > 0) {
+      rendererEvents.flushMatching((ev) =>
+        isSessionWatched(ev.session, newlyWatched, (id) => store.getSessionSummary(id))
+      );
+    }
   });
   handle('session:delete', (_e, sessionId: string) => {
     if (typeof sessionId !== 'string' || !sessionId) return;
@@ -1972,9 +2075,9 @@ function registerIpcHandlers(): void {
   handle('remote:connect-logout', () => remoteServer!.connectLogout());
   handle('remote:connect-sync', () => remoteServer!.connectSyncNow());
   handle('shell:open-path', async (_e, targetPath: string) => {
-    const cleaned = (targetPath || '')
-      .replace(/^file:\/\//i, '')
-      .replace(/^\/([a-zA-Z]:)/, '$1')
+    const normalized = normalizeLocalPathInput(targetPath || '');
+    if (normalized === null) return;
+    const cleaned = normalized
       .replace(/#L\d+(?:-L\d+)?$/i, '')
       .replace(/:\d+(?::\d+)?$/, '')
       .trim();
@@ -2008,9 +2111,9 @@ function registerIpcHandlers(): void {
     await shell.openPath(resolved);
   });
   handle('shell:reveal-in-explorer', (_e, absPath: string) => {
-    const cleaned = (absPath || '')
-      .replace(/^file:\/\//i, '')
-      .replace(/^\/([a-zA-Z]:)/, '$1')
+    const normalized = normalizeLocalPathInput(absPath || '');
+    if (normalized === null) return;
+    const cleaned = normalized
       .replace(/#L\d+(?:-L\d+)?$/i, '')
       .replace(/:\d+(?::\d+)?$/, '')
       .trim();
@@ -2045,10 +2148,19 @@ function registerIpcHandlers(): void {
   });
   handle('files:read-preview', async (_e, rawPath: string, projectPath?: string): Promise<FilePreviewResult> => {
     let highlightLine: number | undefined;
-    let cleaned = (rawPath || '')
-      .replace(/^file:\/\//i, '')
-      .replace(/^\/([a-zA-Z]:)/, '$1')
-      .trim();
+    const normalizedInput = normalizeLocalPathInput(rawPath || '');
+    if (normalizedInput === null) {
+      return {
+        ok: false,
+        path: String(rawPath || ''),
+        name: String(rawPath || ''),
+        ext: '',
+        kind: 'binary',
+        size: 0,
+        error: 'Access denied: network paths are not previewed.',
+      };
+    }
+    let cleaned = normalizedInput.trim();
 
     const hashMatch = /#L(\d+)(?:-L\d+)?$/i.exec(cleaned);
     if (hashMatch) {
@@ -2626,6 +2738,47 @@ function registerIpcHandlers(): void {
   handle('dots:avatar-commit', () => dotAvatar.commit());
   handle('dots:avatar-load', () => dotAvatar.load());
   handle('dots:avatar-reset', () => dotAvatar.reset());
+  handle('diag:focus-probe', (_e, raw: unknown) => {
+    if (!raw || typeof raw !== 'object') return;
+    const now = Date.now();
+    if (now - lastFocusProbeLogAt < 400) return;
+    lastFocusProbeLogAt = now;
+    const r = raw as Record<string, unknown>;
+    const trig = r.trigger === 'focus' || r.trigger === 'vis' || r.trigger === 'vis+focus' ? r.trigger : 'focus';
+    const num = (v: unknown, max = 86_400_000) =>
+      typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(max, Math.round(v))) : 0;
+    const awayMs = num(r.awayMs);
+    const hiddenMs = num(r.hiddenMs);
+    const raf1Ms = num(r.raf1Ms, 600_000);
+    const raf2Ms = num(r.raf2Ms, 600_000);
+    const longTaskCount = num(r.longTaskCount, 999);
+    const maxLongTaskMs = num(r.maxLongTaskMs, 600_000);
+    const atMs = typeof r.atMs === 'number' && Number.isFinite(r.atMs) ? r.atMs : now;
+    const mainDelta =
+      lastMainFocusAt > 0 && Math.abs(atMs - lastMainFocusAt) < 10_000
+        ? Math.round(atMs - lastMainFocusAt)
+        : null;
+    const mainBlurMs =
+      lastMainBlurAt > 0 && lastMainFocusAt >= lastMainBlurAt
+        ? Math.min(86_400_000, Math.round(lastMainFocusAt - lastMainBlurAt))
+        : null;
+    const restored = lastMainRestoreAt > 0 && Math.abs(atMs - lastMainRestoreAt) < 5_000;
+    const max = mainWindow && !mainWindow.isDestroyed() ? mainWindow.isMaximized() : false;
+    const ds = dotsService.getState();
+    const vid =
+      typeof r.videoReadyState === 'number'
+        ? ` vid=r:${num(r.videoReadyState, 4)},p:${r.videoPaused ? 1 : 0}`
+        : '';
+    logEvent(
+      'focus-probe',
+      `trig=${trig} away=${awayMs}ms hid=${hiddenMs}ms raf1=${raf1Ms}ms raf2=${raf2Ms}ms ` +
+        `lt=${longTaskCount} maxLt=${maxLongTaskMs}ms` +
+        `${mainDelta !== null ? ` mainDelta=${mainDelta}ms` : ''}` +
+        `${mainBlurMs !== null ? ` mainBlur=${mainBlurMs}ms` : ''}` +
+        ` rest=${restored ? 1 : 0} max=${max ? 1 : 0}` +
+        ` dots=m:${ds.mounted ? 1 : 0},v:${ds.visible ? 1 : 0},c:${ds.callStatus}${vid}`
+    );
+  });
   handle('app:relaunch', () => {
     logEvent('app:relaunch', 'requested from the app (Relaunch button / Ctrl+Shift+R / command palette)');
     void remoteServer?.stop();
@@ -2708,6 +2861,21 @@ app.whenReady().then(() => {
       { name: 'claude-limits', everyTicks: Math.round(120_000 / HOUSEKEEPING_TICK_MS), run: logClaudeLimits },
       // Idle compaction: compacts a fork of big idle Claude chats just before their cache expires.
       { name: 'idle-compact', everyTicks: 1, run: () => runner.idleCompactTick() },
+      // Lossless main-process LRU eviction for idle, clean, unwatched session message arrays.
+      {
+        name: 'evict-idle-sessions',
+        everyTicks: Math.round(60_000 / HOUSEKEEPING_TICK_MS),
+        run: () => {
+          const protectedIds = store.collectSubtreeIds(watchedSessionRoots);
+          const res = store.evictIdleSessions({ protectedIds });
+          if (res.evictedIds.length > 0) {
+            logEvent(
+              'store:evict',
+              `evicted=${res.evictedIds.length} freed=${(res.freedBytes / 1048576).toFixed(1)}MB retained=${res.retainedCount}`
+            );
+          }
+        },
+      },
     ],
     () => windowHidden,
     (name, err) => logEvent('housekeeping', `${name} failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -2792,19 +2960,30 @@ app.whenReady().then(() => {
     if (backgroundStarted) return;
     backgroundStarted = true;
     void runner.ensureBrowserBridge();
-    dotsService.prewarm();
     discordRpc.start();
-    analytics.prewarm();
     void providerConnections.getStatuses(false).catch(() => {});
     void codexService.getStatus(false).catch(() => {});
     void autoUpdater.checkAndStage(false);
     // No /context prewarm: the renderer asks when the Inspector overview is shown (and the disk
     // cache already serves the last result), so no `claude` child starts at launch.
   };
+  let deferredWarmupStarted = false;
+  const startDeferredWarmup = () => {
+    if (deferredWarmupStarted) return;
+    deferredWarmupStarted = true;
+    dotsService.prewarm();
+    analytics.prewarm();
+  };
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.once('did-finish-load', () => setTimeout(startBackgroundServices, 1500));
+    mainWindow.webContents.once('did-finish-load', () => {
+      setTimeout(startBackgroundServices, 1500);
+      // Defer heavy WebContentsView creation and 35 MB usage-cache worker scan past the initial
+      // first-conversation-open window; opening Dots or Usage earlier still runs on demand.
+      setTimeout(startDeferredWarmup, 4000);
+    });
   }
   setTimeout(startBackgroundServices, 10_000); // in case the page never reports finishing
+  setTimeout(startDeferredWarmup, 12_000);
   // Only start Remote Control server if explicitly enabled by the user
   if (store.getSettings().remoteControl?.enabled) {
     void remoteServer?.syncConfig();

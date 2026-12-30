@@ -5,7 +5,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { estimateCostUsd, resolveModelPrice } from '../shared/pricing';
 import { detach } from '../shared/detach';
-import { forEachFileLine, scanFileForNeedles } from './lineReader';
+import { forEachFileLine, READ_CHUNK_BYTES, scanFileForNeedles } from './lineReader';
 import type {
   ChatImageAttachment,
   ChatMessage,
@@ -418,6 +418,9 @@ interface ParsedTranscript {
 
 /** Let the event loop (IPC, window painting) run between heavy steps. */
 const yieldToLoop = (): Promise<void> => new Promise((r) => setImmediate(r));
+const MAX_IMPORT_LINE_BYTES = 32 * 1024 * 1024;
+const RE_LINE_TIMESTAMP = /"timestamp"\s*:\s*(?:"([^"]+)"|(\d+))/;
+const RE_LINE_SESSION_ID = /"sessionId"\s*:\s*"([^"]+)"/;
 
 export async function parseClaudeJsonlTranscript(
   filePath: string,
@@ -457,6 +460,31 @@ export async function parseClaudeJsonlTranscript(
 
   const handleLine = (line: string, i: number): void => {
     if (!line || line[0] !== '{') return;
+
+    // Fast pre-filter: skip JSON.parse on progress / file-history-snapshot / system lines that carry
+    // neither conversation messages nor titles (typically 60-80% of multi-hundred-MB transcripts).
+    const needsFullParse =
+      line.includes('"message"') ||
+      line.includes('"customTitle"') ||
+      line.includes('"custom-title"') ||
+      line.includes('"ai-title"') ||
+      line.includes('"summary"') ||
+      (!cwd && line.includes('"cwd"')) ||
+      (!parentSessionId && line.includes('"parentSessionId"'));
+    if (!needsFullParse) {
+      const end = line.length;
+      const probe = end <= 1200 ? line : `${line.slice(0, 600)}\n${line.slice(end - 600)}`;
+      const sidM = RE_LINE_SESSION_ID.exec(probe);
+      if (sidM && sidM[1]) sessionId = sidM[1];
+      const tsM = RE_LINE_TIMESTAMP.exec(probe);
+      if (tsM) {
+        const ts = tsM[1] ? Date.parse(tsM[1]) || mtimeMs : Number(tsM[2]) || mtimeMs;
+        if (ts < createdAt) createdAt = ts;
+        if (ts > updatedAt) updatedAt = ts;
+      }
+      return;
+    }
+
     let obj: Record<string, unknown>;
     try {
       obj = JSON.parse(line) as Record<string, unknown>;
@@ -651,7 +679,7 @@ export async function parseClaudeJsonlTranscript(
   };
 
   try {
-    await forEachFileLine(filePath, handleLine);
+    await forEachFileLine(filePath, handleLine, READ_CHUNK_BYTES, MAX_IMPORT_LINE_BYTES);
   } catch {
     return null;
   }

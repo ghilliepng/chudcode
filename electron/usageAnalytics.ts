@@ -105,6 +105,7 @@ export class UsageAnalyticsService {
   private claudeLastAttemptAt = 0;
   private summaryCache: { cachedAt: number; data: UsageAnalyticsResponse } | null = null;
   private backgroundRefreshInflight: Promise<void> | null = null;
+  private deferredRefreshTimer: NodeJS.Timeout | null = null;
   private hasRefreshedThisRun = false;
   private readonly summaryCachePath: string;
 
@@ -261,7 +262,19 @@ export class UsageAnalyticsService {
       });
       const stale = !this.hasRefreshedThisRun || elapsed > 60_000 || resetCrossed;
       if (stale) {
-        void this.refreshDefaultInBackground(resetCrossed);
+        if (!this.hasRefreshedThisRun && !resetCrossed) {
+          // Cold start already has a valid persisted summary: defer the heavy 35 MB worker cache scan
+          // past the first-conversation-open window so disk/CPU stay free for opening the first chat.
+          if (!this.deferredRefreshTimer && !this.backgroundRefreshInflight) {
+            this.deferredRefreshTimer = setTimeout(() => {
+              this.deferredRefreshTimer = null;
+              void this.refreshDefaultInBackground(false);
+            }, 4_000);
+            this.deferredRefreshTimer.unref?.();
+          }
+        } else {
+          void this.refreshDefaultInBackground(resetCrossed);
+        }
       }
       return this.cloneWithAdjustedResets(this.summaryCache.data, this.summaryCache.cachedAt);
     }
@@ -779,6 +792,10 @@ export class UsageAnalyticsService {
 
   /** Ask the worker to write its cache, then stop it (idle timeout, and on quit when awaited). */
   async stopWorker(): Promise<void> {
+    if (this.deferredRefreshTimer) {
+      clearTimeout(this.deferredRefreshTimer);
+      this.deferredRefreshTimer = null;
+    }
     if (this.workerIdleTimer) clearTimeout(this.workerIdleTimer);
     this.workerIdleTimer = null;
     const worker = this.worker;

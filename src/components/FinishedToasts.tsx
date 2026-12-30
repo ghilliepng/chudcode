@@ -39,6 +39,7 @@ function replySnippet(session: Session): string {
   const raw =
     lastAssistant?.content ||
     (session.lastMessagePreview?.role === 'assistant' ? session.lastMessagePreview.content : '') ||
+    session.lastAssistantPreview ||
     '';
   const text = raw
     .replace(/```[\s\S]*?(```|$)/g, ' ')

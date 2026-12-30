@@ -11,6 +11,7 @@ import {
 import type { ClaudeUsageSnapshot } from '../../../shared/types';
 import { refreshClaudePlan, useClaudePlan } from '../hooks/useClaudePlan';
 import { ipcErrorText } from '../hooks/useClaudeUsage';
+import { scheduleAfterPaint } from '../../utils/afterPaint';
 
 const BUTTON =
   'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-[11.5px] text-slate-200 border border-white/[0.1] disabled:opacity-50 disabled:hover:bg-white/[0.08]';
@@ -92,13 +93,21 @@ export const ClaudePlanSection: React.FC<{
   // Coming back from the browser: read the real limits once by itself, then only on request.
   useEffect(() => {
     if (!handover || autoChecked.current) return;
+    let cancelDeferred: (() => void) | null = null;
     const onFocus = () => {
       if (autoChecked.current) return;
       autoChecked.current = true;
-      void checkAgain();
+      cancelDeferred?.();
+      cancelDeferred = scheduleAfterPaint(() => {
+        cancelDeferred = null;
+        void checkAgain();
+      }, 80);
     };
     window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
+    return () => {
+      cancelDeferred?.();
+      window.removeEventListener('focus', onFocus);
+    };
   }, [handover, checkAgain]);
 
   if (!plan) return <div className="text-[12px] text-slate-400">Checking your Claude plan…</div>;

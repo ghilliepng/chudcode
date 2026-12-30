@@ -666,7 +666,7 @@ export const FileBrowserPane: React.FC<Props> = ({
       )}
 
       {/* Body: Empty State / Search Results / Folder Tree */}
-      <div className="flex-1 min-h-0 overflow-y-auto py-1">
+      <div className="flex-1 min-h-0 overflow-y-auto composited-scroll py-1">
         {!project ? (
           <div className="h-full flex flex-col items-center justify-center text-center px-5 gap-3">
             <div className="w-10 h-10 rounded-xl bg-white/[0.04] border border-white/[0.08] flex items-center justify-center">

@@ -2,9 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { MoveHorizontal } from 'lucide-react';
 import { marked, Renderer } from 'marked';
 import { highlightCode, normalizeLang } from '../utils/highlight';
-import { sanitizeHtml } from '../utils/sanitizeHtml';
-import { useLocalImageThumb } from '../utils/localImageThumbs';
+import { isNetworkPathUrl, sanitizeHtml } from '../utils/sanitizeHtml';
+import { fetchLocalImageThumb, localFileUrl, peekLocalImageThumb, useLocalImageThumb } from '../utils/localImageThumbs';
 import { createMarkdownBlockRenderer } from '../utils/markdownBlocks';
+import { normalizeMarkdownLocalPaths } from '../utils/markdownLocalPaths';
+import { observeNearViewport, useNearViewport } from '../utils/viewportGate';
+import { resolveLocalImagePath } from '../../shared/imagePath';
 
 const FILE_EXT_RE =
   /\.(?:tsx?|jsx?|mjs|cjs|json|css|scss|html?|md|mdx|py|cs|rs|go|java|cpp|c|h|hpp|yaml|yml|toml|sh|ps1|bat|sql|xml|svg|png|jpe?g|webp|gif|bmp|mp4|webm|mov|mkv|mp3|wav|ogg|flac|glb|gltf|fbx|obj|stl|vrm|blend|txt|log|env|config|lock|shader|hlsl|unity|prefab|asset|mat|asmdef)(?::\d+(?::\d+)?|#L\d+(?:-L\d+)?)?$/i;
@@ -14,6 +17,9 @@ function looksLikeFilePath(text: string): boolean {
   if (!s || s.length > 260 || /[\r\n]/.test(s)) return false;
   if (/^https?:\/\//i.test(s)) return false;
   if (/[|;&<>]/.test(s)) return false;
+  // Never treat UNC paths (`\\host\share`), root-relative (`/etc/passwd`), or collapsed leading-backslash
+  // paths (`\host\share` after CommonMark unescapes `\\`) as local project files.
+  if (/^[\\/]/.test(s)) return false;
   if (/^[a-zA-Z]:[\\/]/.test(s)) return FILE_EXT_RE.test(s);
   if ((s.includes('/') || s.includes('\\')) && FILE_EXT_RE.test(s)) {
     if (/^(?:git|npm|npx|node|python|cd|ls|dir|cp|mv|rm|cat|echo|code|claude|agy)\s/i.test(s)) {
@@ -34,9 +40,13 @@ function escapeAttr(s: string): string {
 }
 
 function normalizeLocalHref(raw: string): string {
-  const stripped = (raw || '')
-    .trim()
-    .replace(/^file:\/\//i, '')
+  const s = (raw || '').trim();
+  if (/^file:/i.test(s)) {
+    const resolved = resolveLocalImagePath(s);
+    if (resolved) return resolved;
+  }
+  const stripped = s
+    .replace(/^file:\/\/(?:localhost)?/i, '')
     .replace(/^\/([a-zA-Z]:)/, '$1');
   try {
     return decodeURIComponent(stripped);
@@ -48,7 +58,8 @@ function normalizeLocalHref(raw: string): string {
 function isLocalFileHref(raw: string): boolean {
   const s = (raw || '').trim();
   if (!s) return false;
-  if (/^file:\/\//i.test(s)) return true;
+  if (/^file:\/\//i.test(s)) return !isNetworkPathUrl(s);
+  if (/^[\\/]/.test(s)) return false;
   if (/^[a-zA-Z]:[\\/]/.test(s)) return true;
   if (/^(?:https?:|data:|mailto:|tel:|#)/i.test(s)) return false;
   return looksLikeFilePath(s);
@@ -66,12 +77,13 @@ function looksLikeRelativeFolder(raw: string): boolean {
 
 function toLocalImgSrc(raw: string): string {
   const s = (raw || '').trim();
-  if (/^file:\/\//i.test(s)) {
+  if (/^file:/i.test(s)) {
+    const resolved = resolveLocalImagePath(s);
+    if (resolved) return localFileUrl(resolved) || s;
     return s.replace(/ /g, '%20');
   }
   if (/^[a-zA-Z]:[\\/]/.test(s)) {
-    const forward = s.replace(/\\/g, '/').replace(/ /g, '%20');
-    return `file:///${forward}`;
+    return localFileUrl(s) || `file:///${s.replace(/\\/g, '/').replace(/ /g, '%20')}`;
   }
   return s;
 }
@@ -109,10 +121,10 @@ renderer.image = function ({ href, title, text }) {
     const cleanPath = normalizeLocalHref(safeHref);
     const imgSrc = toLocalImgSrc(safeHref);
     const tip = escapeAttr(title || `Click to open ${cleanPath}`);
-    return `<img src="${escapeAttr(imgSrc)}" alt="${altText}" title="${tip}" class="md-inline-img md-clickable-img" data-file-path="${escapeAttr(cleanPath)}" />`;
+    return `<img src="${escapeAttr(imgSrc)}" alt="${altText}" title="${tip}" loading="lazy" decoding="async" class="md-inline-img md-clickable-img" data-file-path="${escapeAttr(cleanPath)}" />`;
   }
   const titleAttr = title ? ` title="${escapeAttr(title)}"` : '';
-  return `<img src="${escapeAttr(safeHref)}" alt="${altText}"${titleAttr} class="md-inline-img" />`;
+  return `<img src="${escapeAttr(safeHref)}" alt="${altText}"${titleAttr} loading="lazy" decoding="async" class="md-inline-img" />`;
 };
 
 renderer.link = function ({ href, title, text, tokens }) {
@@ -140,7 +152,109 @@ marked.setOptions({
 });
 
 const IMAGE_LINK_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
+const THUMBNAILABLE_EXT_RE = /\.(?:png|jpe?g|webp)$/i;
 const MAX_GRID_IMAGES = 24;
+
+// Short-lived renderer LRU caches for directory listing & local path resolution so remounting or
+// switching between long chats doesn't re-hit main process IPC for unchanged folders/paths.
+const IPC_CACHE_TTL_MS = 30_000;
+const IPC_CACHE_MAX = 256;
+
+interface TimedEntry<T> {
+  readonly value: T;
+  readonly expiresAt: number;
+}
+
+function lruGet<T>(map: Map<string, TimedEntry<T>>, key: string): T | undefined {
+  const hit = map.get(key);
+  if (!hit) return undefined;
+  if (Date.now() > hit.expiresAt) {
+    map.delete(key);
+    return undefined;
+  }
+  map.delete(key);
+  map.set(key, hit);
+  return hit.value;
+}
+
+function lruSet<T>(map: Map<string, TimedEntry<T>>, key: string, value: T): void {
+  map.delete(key);
+  map.set(key, { value, expiresAt: Date.now() + IPC_CACHE_TTL_MS });
+  if (map.size > IPC_CACHE_MAX) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+interface DirImagesResult {
+  readonly images: string[];
+  readonly total: number;
+}
+
+const dirImagesCache = new Map<string, TimedEntry<DirImagesResult>>();
+const dirImagesInflight = new Map<string, Promise<DirImagesResult>>();
+
+function peekDirImages(projectRoot: string, rel: string): DirImagesResult | undefined {
+  return lruGet(dirImagesCache, `${projectRoot.toLowerCase()}|${rel.toLowerCase()}`);
+}
+
+function fetchDirImages(projectRoot: string, rel: string): Promise<DirImagesResult> {
+  const key = `${projectRoot.toLowerCase()}|${rel.toLowerCase()}`;
+  const cached = lruGet(dirImagesCache, key);
+  if (cached) return Promise.resolve(cached);
+  const pending = dirImagesInflight.get(key);
+  if (pending) return pending;
+  const api = typeof window !== 'undefined' ? window.commandDeck?.listProjectDir : undefined;
+  if (!api) return Promise.resolve({ images: [], total: 0 });
+  const job = api(projectRoot, rel, true)
+    .then((entries) => {
+      const imgs = entries
+        .filter((e) => !e.isDirectory && IMAGE_LINK_EXT_RE.test(e.name))
+        .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+        .map((e) => e.absPath);
+      const res: DirImagesResult = { images: imgs.slice(0, MAX_GRID_IMAGES), total: imgs.length };
+      lruSet(dirImagesCache, key, res);
+      return res;
+    })
+    .catch(() => ({ images: [], total: 0 }));
+  dirImagesInflight.set(key, job);
+  void job.finally(() => dirImagesInflight.delete(key));
+  return job;
+}
+
+const resolvePathsCache = new Map<string, TimedEntry<(string | null)[]>>();
+const resolvePathsInflight = new Map<string, Promise<(string | null)[]>>();
+
+function resolvePathsKey(paths: string[], roots: string[], hints: string[]): string {
+  return `${roots.join('\0')}\x01${hints.join('\0')}\x01${paths.join('\0')}`;
+}
+
+function peekResolvedPaths(paths: string[], roots: string[], hints: string[]): (string | null)[] | undefined {
+  return lruGet(resolvePathsCache, resolvePathsKey(paths, roots, hints));
+}
+
+function fetchResolvedPaths(
+  paths: string[],
+  roots: string[],
+  hints: string[]
+): Promise<(string | null)[]> {
+  const key = resolvePathsKey(paths, roots, hints);
+  const cached = lruGet(resolvePathsCache, key);
+  if (cached) return Promise.resolve(cached);
+  const pending = resolvePathsInflight.get(key);
+  if (pending) return pending;
+  const api = typeof window !== 'undefined' ? window.commandDeck?.resolveLocalPaths : undefined;
+  if (!api) return Promise.resolve(paths.map(() => null));
+  const job = api(paths, roots, hints)
+    .then((res) => {
+      lruSet(resolvePathsCache, key, res);
+      return res;
+    })
+    .catch(() => paths.map(() => null));
+  resolvePathsInflight.set(key, job);
+  void job.finally(() => resolvePathsInflight.delete(key));
+  return job;
+}
 
 function unescapeAttr(s: string): string {
   return s
@@ -242,6 +356,7 @@ export function collectHintDirs(content: string): string[] {
   };
   const src = content || '';
   for (const m of src.matchAll(/`([^`\n]{2,260})`/g)) consider(m[1]);
+  for (const m of src.matchAll(/\]\(<([^>\n]{2,260})>\)/g)) consider(m[1]);
   for (const m of src.matchAll(/\]\(([^)\s]{2,260})\)/g)) consider(m[1]);
   return out;
 }
@@ -344,6 +459,10 @@ export function pairPartnerPaths(paths: string[]): string[] {
 function useDataUrlFallback(absPath: string, onFailed: (absPath: string) => void) {
   const [dataUrl, setDataUrl] = useState<string | null>(null);
   const triedFallback = useRef(false);
+  useEffect(() => {
+    setDataUrl(null);
+    triedFallback.current = false;
+  }, [absPath]);
   const onError = () => {
     if (triedFallback.current || !window.commandDeck?.loadLocalImage) {
       onFailed(absPath);
@@ -488,40 +607,53 @@ const FolderImageGrid: React.FC<{
   projectRoot?: string;
   onZoomImage: (src: string, caption?: string, filePath?: string) => void;
 }> = ({ folder, baseDir, projectRoot, onZoomImage }) => {
-  const [images, setImages] = useState<string[] | null>(null);
-  const [total, setTotal] = useState(0);
-  const [failed, setFailed] = useState<Set<string>>(() => new Set());
-  useEffect(() => {
-    let active = true;
+  const lookup = useMemo(() => {
     const abs = resolveImagePath(folder, baseDir);
-    if (!abs || !projectRoot || !window.commandDeck?.listProjectDir) {
-      setImages([]);
-      return;
-    }
+    if (!abs || !projectRoot) return null;
     const root = projectRoot.replace(/[\\/]+$/, '').replace(/\//g, '\\');
     const absN = abs.replace(/[\\/]+$/, '');
     if (absN.toLowerCase() !== root.toLowerCase() && !absN.toLowerCase().startsWith(`${root.toLowerCase()}\\`)) {
-      setImages([]); // only folders inside the project are listed
+      return null; // only folders inside the project are listed
+    }
+    return { projectRoot, rel: absN.slice(root.length).replace(/^\\+/, '') };
+  }, [folder, baseDir, projectRoot]);
+
+  const initial = lookup ? peekDirImages(lookup.projectRoot, lookup.rel) : undefined;
+  const gateRef = useRef<HTMLDivElement | null>(null);
+  const nearViewport = useNearViewport(gateRef, Boolean(initial));
+  const [images, setImages] = useState<string[] | null>(() => (initial ? initial.images : null));
+  const [total, setTotal] = useState(() => (initial ? initial.total : 0));
+  const [failed, setFailed] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    if (!lookup) {
+      setImages([]);
+      setTotal(0);
       return;
     }
-    const rel = absN.slice(root.length).replace(/^\\+/, '');
-    void window.commandDeck
-      .listProjectDir(projectRoot, rel, true)
-      .then((entries) => {
-        if (!active) return;
-        const imgs = entries
-          .filter((e) => !e.isDirectory && IMAGE_LINK_EXT_RE.test(e.name))
-          .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
-          .map((e) => e.absPath);
-        setTotal(imgs.length);
-        setImages(imgs.slice(0, MAX_GRID_IMAGES));
-      })
-      .catch(() => active && setImages([]));
+    const hit = peekDirImages(lookup.projectRoot, lookup.rel);
+    if (hit) {
+      setTotal(hit.total);
+      setImages(hit.images);
+      return;
+    }
+    if (!nearViewport) return;
+    let active = true;
+    void fetchDirImages(lookup.projectRoot, lookup.rel).then((res) => {
+      if (!active) return;
+      setTotal(res.total);
+      setImages(res.images);
+    });
     return () => {
       active = false;
     };
-  }, [folder, baseDir, projectRoot]);
+  }, [lookup, nearViewport]);
+
   const visible = useMemo(() => (images || []).filter((p) => !failed.has(p)), [images, failed]);
+  if (!lookup) return null;
+  if (!nearViewport && images === null) {
+    return <div ref={gateRef} aria-hidden className="h-px w-full pointer-events-none" />;
+  }
   if (visible.length === 0) return null;
   const label = folder.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || folder;
   return (
@@ -546,25 +678,49 @@ const ImageLinkGrid: React.FC<{
   onZoomImage: (src: string, caption?: string, filePath?: string) => void;
 }> = ({ paths, baseDir, projectRoot, hintDirs, onZoomImage }) => {
   const [failed, setFailed] = useState<Set<string>>(() => new Set());
-  // Relative / bare names are looked up by the main process (folders this message mentions, then
-  // the project including git-ignored folders); absolute paths show straight away.
-  const [found, setFound] = useState<Record<string, string | null>>({});
   const pathsKey = paths.join('\n');
   const hintKey = hintDirs.join('\n');
+  const roots = useMemo(
+    () => [baseDir, projectRoot].filter((r): r is string => Boolean(r)),
+    [baseDir, projectRoot]
+  );
+  const initialCached = useMemo(() => {
+    const rel = pathsKey ? pathsKey.split('\n') : [];
+    const hints = hintKey ? hintKey.split('\n') : [];
+    if (rel.length === 0 || roots.length === 0) return undefined;
+    const hit = peekResolvedPaths(rel, roots, hints);
+    if (!hit) return undefined;
+    const map: Record<string, string | null> = {};
+    rel.forEach((p, i) => (map[p] = hit[i] ?? null));
+    return map;
+  }, [pathsKey, hintKey, roots]);
+
+  const gateRef = useRef<HTMLDivElement | null>(null);
+  const nearViewport = useNearViewport(gateRef, Boolean(initialCached));
+  // Relative / bare names are looked up by the main process (folders this message mentions, then
+  // the project including git-ignored folders); absolute paths show straight away.
+  const [found, setFound] = useState<Record<string, string | null>>(() => initialCached || {});
   const mountedRunRef = useRef(false);
+
   useEffect(() => {
     // Absolute paths go too: one in a removed worktree is found again in the project
     const rel = pathsKey ? pathsKey.split('\n') : [];
     const hints = hintKey ? hintKey.split('\n') : [];
-    const roots = [baseDir, projectRoot].filter((r): r is string => Boolean(r));
     if (rel.length === 0 || roots.length === 0 || !window.commandDeck?.resolveLocalPaths) {
       setFound({});
       return;
     }
+    const cached = peekResolvedPaths(rel, roots, hints);
+    if (cached) {
+      const map: Record<string, string | null> = {};
+      rel.forEach((p, i) => (map[p] = cached[i] ?? null));
+      setFound(map);
+      return;
+    }
+    if (!nearViewport) return;
     let active = true;
     const run = () => {
-      void window.commandDeck
-        .resolveLocalPaths(rel, roots, hints)
+      void fetchResolvedPaths(rel, roots, hints)
         .then((res) => {
           if (!active) return;
           const map: Record<string, string | null> = {};
@@ -588,7 +744,8 @@ const ImageLinkGrid: React.FC<{
       active = false;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [pathsKey, baseDir, projectRoot, hintKey]);
+  }, [pathsKey, baseDir, roots, hintKey, nearViewport]);
+
   const resolved = useMemo(() => {
     const out: string[] = [];
     const seen = new Set<string>();
@@ -600,19 +757,19 @@ const ImageLinkGrid: React.FC<{
     }
     return out;
   }, [paths, baseDir, found]);
+
   // Only one half of a before/after pair named: show the other half too if it sits next to it.
   const [partners, setPartners] = useState<string[]>([]);
   const resolvedKey = resolved.join('\n');
   useEffect(() => {
+    if (!nearViewport) return;
     const wanted = pairPartnerPaths(resolved);
-    const roots = [baseDir, projectRoot].filter((r): r is string => Boolean(r));
     if (wanted.length === 0 || roots.length === 0 || !window.commandDeck?.resolveLocalPaths) {
       setPartners([]);
       return;
     }
     let active = true;
-    void window.commandDeck
-      .resolveLocalPaths(wanted, roots, [])
+    void fetchResolvedPaths(wanted, roots, [])
       .then((res) => active && setPartners(res.filter((p): p is string => Boolean(p))))
       .catch(() => active && setPartners([]));
     return () => {
@@ -620,12 +777,17 @@ const ImageLinkGrid: React.FC<{
     };
     // resolvedKey stands in for resolved
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resolvedKey, baseDir, projectRoot]);
+  }, [resolvedKey, roots, nearViewport]);
+
   const visible = useMemo(() => {
     const seen = new Set(resolved.map((p) => p.toLowerCase()));
     const extra = partners.filter((p) => !seen.has(p.toLowerCase()));
     return [...resolved, ...extra].filter((p) => !failed.has(p));
   }, [resolved, partners, failed]);
+
+  if (!nearViewport && !initialCached) {
+    return <div ref={gateRef} aria-hidden className="h-px w-full pointer-events-none" />;
+  }
   if (visible.length === 0) return null;
   return (
     <div className={`mt-2 mb-1 grid gap-2 ${gridCols(visible)}`}>
@@ -656,10 +818,33 @@ const markdownBlocks = createMarkdownBlockRenderer((raw, baseDir) =>
   )
 );
 
+/** Renders chat Markdown to sanitized HTML with Windows backslash local paths preserved. */
+export function renderMarkdownHtml(content: string, breaks = true, baseDir = ''): string {
+  return markdownBlocks.render(normalizeMarkdownLocalPaths(content || ''), breaks, baseDir);
+}
+
 const MarkdownViewInner: React.FC<Props> = ({ content, onOpenFilePath, breaks = true, onZoomImage, baseDir, projectRoot }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  const html = useMemo(() => markdownBlocks.render(content, breaks, baseDir || ''), [content, breaks, baseDir]);
+  const html = useMemo(() => renderMarkdownHtml(content, breaks, baseDir || ''), [content, breaks, baseDir]);
+  // Swap local inline <img> tags to cached thumbnails or deferred pending placeholders so Chromium
+  // never decodes full-res 4K screenshots in the chat stream; data-file-path stays original for clicks.
+  const renderedHtml = useMemo(() => {
+    if (!html.includes('<img ') || !html.includes('data-file-path=')) return html;
+    return html.replace(
+      /<img src="([^"]*)"([^>]*\bdata-file-path="([^"]*)")/g,
+      (tag, origSrc: string, rest: string, attr: string) => {
+        const abs = resolveImagePath(unescapeAttr(attr), baseDir);
+        if (!abs || !THUMBNAILABLE_EXT_RE.test(abs)) return tag;
+        const cached = peekLocalImageThumb(abs, 'inline');
+        if (cached) {
+          return `<img src="${escapeAttr(cached)}" data-thumb-revalidate="1" data-orig-src="${origSrc}"${rest}`;
+        }
+        return `<img data-thumb-pending="1" data-orig-src="${origSrc}"${rest}`;
+      }
+    );
+  }, [html, baseDir]);
+
   const hintDirs = useMemo(() => collectHintDirs(content), [content]);
   const lookupRef = useRef({ baseDir, projectRoot, hintDirs });
   lookupRef.current = { baseDir, projectRoot, hintDirs };
@@ -670,7 +855,7 @@ const MarkdownViewInner: React.FC<Props> = ({ content, onOpenFilePath, breaks = 
     const roots = [b, r].filter((x): x is string => Boolean(x));
     if (roots.length === 0 || !window.commandDeck?.resolveLocalPaths) return null;
     try {
-      const [abs] = await window.commandDeck.resolveLocalPaths([fp], roots, h);
+      const [abs] = await fetchResolvedPaths([fp], roots, h);
       return abs || null;
     } catch {
       return null;
@@ -679,7 +864,7 @@ const MarkdownViewInner: React.FC<Props> = ({ content, onOpenFilePath, breaks = 
 
   useEffect(() => {
     const root = containerRef.current;
-    if (!root || typeof window === 'undefined' || !window.commandDeck?.loadLocalImage) return;
+    if (!root || typeof window === 'undefined') return;
     let cancelled = false;
     const imgs = Array.from(root.querySelectorAll<HTMLImageElement>('img[data-file-path]'));
     const cleanups: (() => void)[] = [];
@@ -687,29 +872,56 @@ const MarkdownViewInner: React.FC<Props> = ({ content, onOpenFilePath, breaks = 
     for (const img of imgs) {
       const fp = img.getAttribute('data-file-path');
       if (!fp) continue;
+      const abs = resolveImagePath(fp, baseDir);
+      const origSrc = img.getAttribute('data-orig-src') || img.getAttribute('src') || '';
+
       const loadFallback = () => {
-        if (cancelled || img.dataset.fallbackTried === '1') return;
+        if (cancelled || img.dataset.fallbackTried === '1' || !window.commandDeck?.loadLocalImage) return;
         img.dataset.fallbackTried = '1';
         void window.commandDeck
-          .loadLocalImage(resolveImagePath(fp, baseDir) || fp)
+          .loadLocalImage(abs || fp)
           .then(async (dataUrl) => {
             if (cancelled) return;
             if (!dataUrl) {
               // Not where the link says: look for it (folders this message names, ignored folders)
-              const abs = await resolveLink(fp);
-              dataUrl = abs && !cancelled ? await window.commandDeck.loadLocalImage(abs) : null;
+              const resolved = await resolveLink(fp);
+              dataUrl = resolved && !cancelled ? await window.commandDeck.loadLocalImage(resolved) : null;
             }
             if (!cancelled && dataUrl) {
+              delete img.dataset.thumbPending;
               img.src = dataUrl;
             }
           })
           .catch(() => {});
       };
-      if (img.complete && img.naturalWidth === 0) {
+
+      img.addEventListener('error', loadFallback, { once: true });
+      cleanups.push(() => img.removeEventListener('error', loadFallback));
+
+      const needsThumb = img.dataset.thumbPending === '1' || img.dataset.thumbRevalidate === '1';
+      if (needsThumb && abs) {
+        const unobserve = observeNearViewport(img, () => {
+          if (cancelled) return;
+          void fetchLocalImageThumb(abs, 'inline')
+            .then((thumbUrl) => {
+              if (cancelled) return;
+              const nextSrc = thumbUrl || origSrc;
+              delete img.dataset.thumbPending;
+              delete img.dataset.thumbRevalidate;
+              if (nextSrc && img.getAttribute('src') !== nextSrc) {
+                img.src = nextSrc;
+              }
+            })
+            .catch(() => {
+              if (cancelled) return;
+              delete img.dataset.thumbPending;
+              delete img.dataset.thumbRevalidate;
+              if (origSrc && !img.getAttribute('src')) img.src = origSrc;
+            });
+        });
+        cleanups.push(unobserve);
+      } else if (img.getAttribute('src') && img.complete && img.naturalWidth === 0) {
         loadFallback();
-      } else {
-        img.addEventListener('error', loadFallback, { once: true });
-        cleanups.push(() => img.removeEventListener('error', loadFallback));
       }
     }
 
@@ -717,7 +929,7 @@ const MarkdownViewInner: React.FC<Props> = ({ content, onOpenFilePath, breaks = 
       cancelled = true;
       for (const fn of cleanups) fn();
     };
-  }, [html, baseDir]);
+  }, [renderedHtml, baseDir, resolveLink]);
 
   const handleClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
@@ -797,7 +1009,7 @@ const MarkdownViewInner: React.FC<Props> = ({ content, onOpenFilePath, breaks = 
       ref={containerRef}
       onClick={handleClick}
       className="md-body"
-      dangerouslySetInnerHTML={{ __html: html }}
+      dangerouslySetInnerHTML={{ __html: renderedHtml }}
     />
   );
   if (!onZoomImage || (linkedImages.length === 0 && linkedFolders.length === 0)) return body;

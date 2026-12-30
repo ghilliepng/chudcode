@@ -385,7 +385,7 @@ export const SettingsModal: React.FC<Props> = ({
         </div>
 
         {/* Content */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-6 text-[13px]">
+        <div className="flex-1 overflow-y-auto composited-scroll p-5 space-y-6 text-[13px]">
           {tab === 'themes' && (
             <>
               {/* Curated Theme Presets */}

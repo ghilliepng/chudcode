@@ -103,7 +103,11 @@ test('protocol serves only the current wallpaper, with ranges and CORS', async (
   const full = await get(req());
   assert.equal(full.status, 200);
   assert.equal(full.headers.get('access-control-allow-origin'), '*');
+  assert.equal(full.headers.get('cache-control'), 'no-store');
   assert.equal(await full.text(), '0123456789');
+  const versioned = await get(new Request('http://current/file?v=file%3A%2F%2F%2Fa.mp4%3Ft%3D123'));
+  assert.equal(versioned.status, 200);
+  assert.equal(versioned.headers.get('cache-control'), 'private, max-age=3600');
   const part = await get(req('bytes=2-4'));
   assert.equal(part.status, 206);
   assert.equal(part.headers.get('content-range'), 'bytes 2-4/10');

@@ -127,6 +127,22 @@ test('snooze wakes early on pending confirmation or fresh error and on timer exp
   });
   assert.equal(effectiveSnoozed(freshErr, { nowMs: now }), false);
 
+  // A deliberate snooze of an existing quota limit is respected.
+  const oldLimit = makeSession({
+    id: 's4',
+    status: 'rate_limited',
+    lastRunCompletedAt: now - 20_000,
+    snoozedAt: now - 10_000,
+    snoozedUntil: now + 60_000,
+  });
+  assert.equal(effectiveSnoozed(oldLimit, { nowMs: now }), true);
+  assert.equal(effectiveSnoozed(oldLimit, { nowMs: now, hasPendingConfirm: true }), false);
+  const freshLimit = { ...oldLimit, id: 's5', lastRunCompletedAt: now - 5_000 };
+  assert.equal(effectiveSnoozed(freshLimit, { nowMs: now }), false);
+  const p = partitionThreadList({ sessions: [oldLimit, freshLimit], nowMs: now });
+  assert.deepEqual(p.snoozedThreads.map((s) => s.id), ['s4']);
+  assert.deepEqual(p.activeThreads.map((s) => s.id), ['s5']);
+
   // Wake countdown labels
   assert.equal(snoozeWakeLabel(INDEFINITE_SNOOZE_UNTIL, now), '∞');
   assert.equal(snoozeWakeLabel(now + 25 * 60_000, now), '25m');

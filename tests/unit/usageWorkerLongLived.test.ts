@@ -119,6 +119,120 @@ test('worker: no double count, cache in memory, written at most every few minute
     // a flush (idle stop / quit) writes it
     await call({ type: 'flush' }, (m) => m.type === 'flushed');
     assert.ok(fs.readFileSync(cachePath, 'utf8').includes('msg_3'));
+    assert.equal(fs.existsSync(`${cachePath}.changes`), false, 'flush compacts and removes sidecar');
+  } finally {
+    await worker.terminate();
+  }
+});
+
+test('worker: .changes sidecar replays upserts and deletes losslessly on restart and compacts on flush', async () => {
+  const root = tempDir('uwl-sidecar');
+  const cfg = path.join(root, 'claude');
+  const proj = path.join(cfg, 'projects', 'C--Users-me-proj');
+  fs.mkdirSync(proj, { recursive: true });
+  const t1 = path.join(proj, 'sessA.jsonl');
+  const t2 = path.join(proj, 'sessB.jsonl');
+  fs.writeFileSync(t1, `${line(1, 1000)}\n`);
+  fs.writeFileSync(t2, `${line(2, 2000)}\n`);
+  const st1 = fs.statSync(t1);
+  const st2 = fs.statSync(t2);
+  const cachePath = path.join(root, 'usage-cache.json');
+
+  // Seed a base cache with sessA and an extra deleted file, plus a .changes sidecar updating sessB and deleting the old file.
+  const baseCache = {
+    version: 4,
+    files: {
+      [t1]: {
+        mtimeMs: st1.mtimeMs,
+        size: st1.size,
+        parsedBytes: st1.size,
+        lineCount: 1,
+        provider: 'claude',
+        projectKey: 'c:\\users\\me\\proj',
+        projectName: 'proj',
+        records: [{ mid: 'msg_1', ts: Date.now() - 60_000, model: 'claude-haiku-5-5', sid: 'sessA', inTok: 100, outTok: 1000, crTok: 0, cwTok: 0 }],
+      },
+      'C:\\stale\\gone.jsonl': {
+        mtimeMs: 1,
+        size: 100,
+        provider: 'claude',
+        projectKey: 'c:\\stale',
+        projectName: 'stale',
+        records: [{ mid: 'msg_stale', ts: Date.now() - 60_000, model: 'claude-haiku-5-5', sid: 'stale', inTok: 500, outTok: 500, crTok: 0, cwTok: 0 }],
+      },
+    },
+  };
+  fs.writeFileSync(cachePath, JSON.stringify(baseCache));
+  const sidecarLines = [
+    JSON.stringify({
+      k: t2,
+      v: {
+        mtimeMs: st2.mtimeMs,
+        size: st2.size,
+        parsedBytes: st2.size,
+        lineCount: 1,
+        provider: 'claude',
+        projectKey: 'c:\\users\\me\\proj',
+        projectName: 'proj',
+        records: [{ mid: 'msg_2', ts: Date.now() - 30_000, model: 'claude-haiku-5-5', sid: 'sessB', inTok: 100, outTok: 2000, crTok: 0, cwTok: 0 }],
+      },
+    }),
+    JSON.stringify({ k: 'C:\\stale\\gone.jsonl', d: 1 }),
+    '{"k":"truncated-tail', // partial write simulation must be ignored safely
+  ];
+  fs.writeFileSync(`${cachePath}.changes`, `${sidecarLines.join('\n')}\n`);
+
+  process.env.CLAUDE_CONFIG_DIR = cfg;
+  process.env.CODEX_HOME = path.join(root, 'codex');
+
+  const built = path.join(root, 'usageWorker.cjs');
+  const repo = path.resolve(__dirname, '..', '..');
+  execFileSync(
+    process.execPath,
+    [
+      '-e',
+      "require('esbuild').buildSync({ entryPoints: [process.argv[1]], bundle: true, platform: 'node', format: 'cjs', outfile: process.argv[2], logLevel: 'silent' })",
+      path.join(repo, 'electron', 'usageWorker.ts'),
+      built,
+    ],
+    { cwd: repo }
+  );
+  const worker = new Worker(built);
+  const call = (msg: Record<string, unknown>, want: (m: any) => boolean): Promise<any> =>
+    new Promise((resolve) => {
+      const on = (m: any) => {
+        if (want(m)) {
+          worker.off('message', on);
+          resolve(m);
+        }
+      };
+      worker.on('message', on);
+      worker.postMessage(msg);
+    });
+
+  try {
+    const res = await call(
+      {
+        type: 'run',
+        id: 1,
+        payload: {
+          cachePath,
+          req: { timeframe: '7d', providerFilter: 'all', projectFilter: 'all' },
+          pricing: DEFAULT_SETTINGS.pricing,
+          budgets: DEFAULT_SETTINGS.budgets,
+          liveLedger: [],
+        },
+      },
+      (m) => m.id === 1
+    );
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.data.totals.processedTokens, 1100 + 2100, 'replayed sidecar upsert + delete cleanly');
+
+    await call({ type: 'flush' }, (m) => m.type === 'flushed');
+    assert.equal(fs.existsSync(`${cachePath}.changes`), false, 'flush removes compacted sidecar');
+    const compacted = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    assert.ok(compacted.files[t1] && compacted.files[t2]);
+    assert.equal(compacted.files['C:\\stale\\gone.jsonl'], undefined);
   } finally {
     await worker.terminate();
   }

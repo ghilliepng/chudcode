@@ -53,6 +53,7 @@ const api: CommandDeckAPI = {
   getSystemIdleSeconds: () => ipcRenderer.invoke('system:idle-seconds'),
   loadLocalImage: (filePath: string) => ipcRenderer.invoke('image:load-local', filePath),
   copyImage: (src: string) => ipcRenderer.invoke('image:copy', src),
+  copyText: (text: string) => ipcRenderer.invoke('clipboard:write-text', text),
   getImageThumbnail: (filePath: string, kind: 'inline' | 'tile', dpr: number) =>
     ipcRenderer.invoke('image:thumbnail', filePath, kind, dpr),
   addProject: (folderPath: string) => ipcRenderer.invoke('project:add', folderPath),
@@ -70,6 +71,8 @@ const api: CommandDeckAPI = {
     ipcRenderer.invoke('project:reorder', orderedProjectIds),
   createSession: (req: CreateSessionRequest) => ipcRenderer.invoke('session:create', req),
   loadSession: (sessionId: string) => ipcRenderer.invoke('session:load', sessionId),
+  loadSessionFast: (sessionId: string) => ipcRenderer.invoke('session:load-fast', sessionId),
+  setWatchedSessions: (sessionIds: string[]) => ipcRenderer.invoke('renderer:set-watched-sessions', sessionIds),
   deleteSession: (sessionId: string) => ipcRenderer.invoke('session:delete', sessionId),
   renameSession: (sessionId: string, title: string) => ipcRenderer.invoke('session:rename', sessionId, title),
   updateSessionConfig: (sessionId: string, patch: SessionConfigPatch) =>
@@ -193,6 +196,14 @@ const api: CommandDeckAPI = {
   dotsAvatarCommit: () => ipcRenderer.invoke('dots:avatar-commit'),
   dotsAvatarLoad: () => ipcRenderer.invoke('dots:avatar-load'),
   dotsAvatarReset: () => ipcRenderer.invoke('dots:avatar-reset'),
+  logFocusProbe: (payload) => {
+    void ipcRenderer.invoke('diag:focus-probe', payload).catch(() => {});
+  },
+  onWindowVisibility: (cb: (hidden: boolean) => void) => {
+    const listener = (_evt: Electron.IpcRendererEvent, hidden: boolean) => cb(Boolean(hidden));
+    ipcRenderer.on('window:visibility', listener);
+    return () => ipcRenderer.removeListener('window:visibility', listener);
+  },
   onStreamEvent: (cb: (event: StreamEventPayload) => void) => {
     const listener = (_evt: Electron.IpcRendererEvent, payload: StreamEventPayload) => cb(payload);
     ipcRenderer.on('stream:event', listener);

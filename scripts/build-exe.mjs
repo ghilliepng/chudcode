@@ -171,6 +171,29 @@ async function main() {
   if (fs.existsSync(path.join(ROOT, 'dist-mobile'))) {
     fs.cpSync(path.join(ROOT, 'dist-mobile'), path.join(appDir, 'dist-mobile'), { recursive: true });
   }
+  // Copy the optional Windows restore-cloak native addon into resources/app/native/ only when
+  // missing or changed, so rebuilding while Chud Code is running never hits a DLL file lock.
+  const cloakSrc = path.join(ROOT, 'electron', 'native', 'win32RestoreCloak.node');
+  if (fs.existsSync(cloakSrc)) {
+    const nativeDir = path.join(appDir, 'native');
+    const cloakDst = path.join(nativeDir, 'win32RestoreCloak.node');
+    fs.mkdirSync(nativeDir, { recursive: true });
+    let same = false;
+    if (fs.existsSync(cloakDst)) {
+      try {
+        same = fs.readFileSync(cloakSrc).equals(fs.readFileSync(cloakDst));
+      } catch {
+        same = false;
+      }
+    }
+    if (!same) {
+      try {
+        fs.copyFileSync(cloakSrc, cloakDst);
+      } catch (err) {
+        console.warn('Skipped updating native/win32RestoreCloak.node (in use by running app):', err?.message || err);
+      }
+    }
+  }
 
   // Keep only the en-US Chromium locale pak; Electron ships ~55 others we never use.
   const localesDir = path.join(OUT_DIR, 'locales');

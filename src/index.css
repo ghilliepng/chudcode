@@ -13,6 +13,7 @@
   --text-strong: #ffffff;
   /* Sliders, checkboxes and focus rings drawn by the browser. */
   accent-color: var(--accent);
+  color-scheme: dark;
 }
 
 ::selection {
@@ -81,20 +82,15 @@ body,
   -webkit-app-region: no-drag;
 }
 
-/* Custom sleek scrollbars */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+/* Standard thin GPU-composited scrollbars (avoids legacy ::-webkit-scrollbar RepaintsOnScroll main-thread fallback) */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(var(--slate-400) / 0.26) transparent;
 }
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-::-webkit-scrollbar-thumb {
-  background: rgb(var(--slate-400) / 0.22);
-  border-radius: 999px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: rgb(var(--slate-400) / 0.4);
+
+/* Promote primary scroll containers over transparent/animated backdrops to GPU-composited scroll layers */
+.composited-scroll {
+  will-change: scroll-position;
 }
 
 /* Built-in atmospheric backdrops */
@@ -156,6 +152,8 @@ body,
 
 /* Conversation reading/message column width (~41–42% of desktop viewport; composer keeps its own 740px constraint) */
 .chat-column-width {
+  /* Stop any ancestor centering custom property from cascading into message/composer subtrees on resize */
+  --chat-center-extra-right: initial;
   width: 100%;
   max-width: clamp(600px, 41.5vw, 1100px);
   margin-left: auto;
@@ -165,12 +163,17 @@ body,
 /* Skip layout/paint for offscreen chat turns and sidebar rows */
 .chat-turn-item {
   content-visibility: auto;
-  contain-intrinsic-size: auto 140px;
+  contain-intrinsic-size: auto var(--turn-est-h, 140px);
 }
 
 .sidebar-session-row {
   content-visibility: auto;
   contain-intrinsic-size: auto 34px;
+}
+
+/* Dim unrelated roadmap cards on hover/selection in CSS without re-rendering every card */
+.roadmap-canvas[data-has-focus="true"] [data-task-node-id]:not([data-relation]) {
+  opacity: 0.35;
 }
 
 /* Markdown prose styling (matched to Claude Code Desktop scale) */
@@ -320,6 +323,11 @@ body,
   border-radius: 10px;
   border: 1px solid rgba(255, 255, 255, 0.12);
   background: rgba(0, 0, 0, 0.3);
+}
+.md-body img.md-inline-img[data-thumb-pending="1"] {
+  min-width: 160px;
+  min-height: 120px;
+  background: rgba(255, 255, 255, 0.04);
 }
 .md-body img.md-clickable-img {
   cursor: pointer;

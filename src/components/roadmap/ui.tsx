@@ -394,7 +394,7 @@ export function ScrollArea({
   observeContent?: boolean;
   scrollFade?: boolean;
 }) {
-  return <div className={cn('overflow-y-auto overflow-x-hidden', className)}>{children}</div>;
+  return <div className={cn('overflow-y-auto overflow-x-hidden composited-scroll', className)}>{children}</div>;
 }
 
 // ── Sheet (slide-over drawer) ───────────────────────────────────────────────────────────────────

@@ -103,3 +103,33 @@ test('transcript titles: custom name, then Claude\'s ai-title (latest), then sum
   assert.equal(await parse([{ type: 'ai-title', aiTitle: '   ' }, { type: 'summary', summary: 'Sum' }]), 'Sum');
   assert.equal(await parse([]), 'hello there');
 });
+
+test('forEachFileLine maxLineBytes skips oversized lines cleanly without losing surrounding lines', async () => {
+  const dir = tempDir('line-cap');
+  const f = path.join(dir, 'huge-line.jsonl');
+  const lines = ['first-ok', 'x'.repeat(200), 'second-ok', 'y'.repeat(150), 'tail-ok'];
+  fs.writeFileSync(f, lines.join('\n'), 'utf8');
+  for (const chunk of [4, 16, 64, 512]) {
+    const out: string[] = [];
+    await forEachFileLine(f, (l) => out.push(l), chunk, 50);
+    assert.deepEqual(out, ['first-ok', 'second-ok', 'tail-ok'], `chunk=${chunk}`);
+  }
+});
+
+test('parseClaudeJsonlTranscript skips non-conversation progress lines while keeping exact timestamps', async () => {
+  const dir = tempDir('parse-prefilter');
+  const f = path.join(dir, 'sess-pf.jsonl');
+  const futureTs = new Date(Date.now() + 60_000).toISOString();
+  const lines = [
+    L({ type: 'user', uuid: 'u1', sessionId: 'sess-pf', cwd: 'C:\\proj', timestamp: '2026-11-01T00:00:10.000Z', message: { role: 'user', content: 'hi' } }),
+    L({ type: 'progress', sessionId: 'sess-pf', timestamp: '2026-11-01T00:00:05.000Z', data: { blob: 'z'.repeat(4000) } }),
+    L({ type: 'file-history-snapshot', sessionId: 'sess-pf', timestamp: futureTs, snapshot: { files: 'w'.repeat(4000) } }),
+    L({ type: 'assistant', uuid: 'a1', timestamp: '2026-11-01T00:00:20.000Z', message: { role: 'assistant', content: [{ type: 'text', text: 'yo' }] } }),
+  ];
+  fs.writeFileSync(f, lines.join('\n'), 'utf8');
+  const parsed = await parseClaudeJsonlTranscript(f, 'fallback', {});
+  assert.ok(parsed);
+  assert.equal(parsed.messages.length, 2);
+  assert.equal(parsed.createdAt, Date.parse('2026-11-01T00:00:05.000Z'));
+  assert.equal(parsed.updatedAt, Date.parse(futureTs));
+});

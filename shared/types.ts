@@ -361,6 +361,16 @@ export interface Session {
   attachmentPaths?: string[];
   /** False when this session is a lightweight summary whose messages have not been loaded yet. */
   messagesLoaded?: boolean;
+  /**
+   * Transient flag set by main when stripping messages from a live `session-updated` for an
+   * unwatched background session, so the renderer drops stale cached messages and reloads on open.
+   */
+  messagesStale?: boolean;
+  /**
+   * Transient flag set during two-phase cold open when only the recent tail of messages has arrived
+   * so the chat renders immediately while the full history and descendants finish hydrating.
+   */
+  messagesPartial?: boolean;
   /** T3 Code-style Threads sidebar triage & ordering fields. */
   pinnedAt?: number | null;
   pinOrderKey?: string | null;
@@ -1352,6 +1362,19 @@ export interface DotsFallbackResult {
   error?: string;
 }
 
+export interface FocusProbePayload {
+  trigger: 'focus' | 'vis' | 'vis+focus';
+  awayMs: number;
+  hiddenMs: number;
+  raf1Ms: number;
+  raf2Ms: number;
+  longTaskCount: number;
+  maxLongTaskMs: number;
+  videoReadyState?: number;
+  videoPaused?: boolean;
+  atMs: number;
+}
+
 export interface CommandDeckAPI {
   getInitialState: () => Promise<AppStateSnapshot>;
   getProviderStatuses: (force?: boolean) => Promise<ProviderStatus[]>;
@@ -1383,8 +1406,10 @@ export interface CommandDeckAPI {
   /** Seconds since the last mouse or keyboard input anywhere on the PC. */
   getSystemIdleSeconds: () => Promise<number>;
   loadLocalImage: (filePath: string) => Promise<string | null>;
-  /** Puts an image (data URL or a local image path/file URL) on the clipboard; false if it can't. */
+  /** Puts an image (data URL, local image path/file URL, or public HTTPS image) on the clipboard; false if it can't. */
   copyImage: (src: string) => Promise<boolean>;
+  /** Writes plain text (e.g. a local image file path) to the OS clipboard via Electron. */
+  copyText?: (text: string) => Promise<boolean>;
   /** Path of a smaller copy of a local image for drawing at chat size (or the original); null if it may not be read. */
   getImageThumbnail?: (filePath: string, kind: 'inline' | 'tile', dpr: number) => Promise<string | null>;
   addProject: (folderPath: string) => Promise<Project>;
@@ -1401,6 +1426,10 @@ export interface CommandDeckAPI {
   reorderProjects: (orderedProjectIds: string[]) => Promise<Project[]>;
   createSession: (req: CreateSessionRequest) => Promise<Session>;
   loadSession: (sessionId: string) => Promise<Session[]>;
+  /** Fast Phase-1 cold load: async root session (recent tail for large histories) + whether full hydration is done. */
+  loadSessionFast?: (sessionId: string) => Promise<{ sessions: Session[]; complete: boolean }>;
+  /** Tells main which root session IDs are currently visible so background sessions stream summaries only. */
+  setWatchedSessions?: (sessionIds: string[]) => Promise<void>;
   deleteSession: (sessionId: string) => Promise<void>;
   renameSession: (sessionId: string, title: string) => Promise<Session | null>;
   updateSessionConfig: (sessionId: string, patch: SessionConfigPatch) => Promise<Session | null>;
@@ -1553,5 +1582,9 @@ export interface CommandDeckAPI {
   dotsAvatarCommit: () => Promise<boolean>;
   dotsAvatarLoad: () => Promise<DotAvatarImage | null>;
   dotsAvatarReset: () => Promise<void>;
+  /** Lightweight focus/visibility paint latency telemetry written to crash.log. */
+  logFocusProbe?: (payload: FocusProbePayload) => void;
+  /** Main-process minimize/hide state transitions (works even with backgroundThrottling disabled). */
+  onWindowVisibility?: (cb: (hidden: boolean) => void) => () => void;
   onStreamEvent: (cb: (event: StreamEventPayload) => void) => () => void;
 }

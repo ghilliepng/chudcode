@@ -58,6 +58,38 @@ test('a metadata-only summary update preserves already-loaded messages', () => {
   assert.equal(out.messagesLoaded, true);
 });
 
+test('a stale background summary drops cached messages so reopening reloads fresh transcript', () => {
+  const prev = sess('s', [msg('1', 'user'), msg('2', 'assistant')], { messagesLoaded: true, status: 'idle' });
+  const stale = sess('s', [], { status: 'running', messagesLoaded: false, messagesStale: true, updatedAt: 2 });
+  const out = shareSession(prev, stale);
+  assert.equal(out.status, 'running');
+  assert.deepEqual(out.messages, []);
+  assert.equal(out.messagesLoaded, false);
+  assert.equal(out.messagesStale, undefined);
+
+  // Repeated identical stale summaries reuse identity (0 redundant re-renders).
+  const repeat = sess('s', [], { status: 'running', messagesLoaded: false, messagesStale: true, updatedAt: 2 });
+  assert.equal(shareSession(out, repeat), out);
+});
+
+test('shareSession merges full Phase-2 history over partial tail and never downgrades full to partial', () => {
+  const m1 = msg('1', 'user');
+  const m2 = msg('2', 'assistant');
+  const m3 = msg('3', 'user');
+  const m4 = msg('4', 'assistant');
+  const partial = sess('s', [m3, m4], { messagesLoaded: true, messagesPartial: true });
+  const full = sess('s', [m1, m2, clone(m3), clone(m4)], { messagesLoaded: true });
+  const merged = shareSession(partial, full);
+  assert.equal(merged.messages.length, 4);
+  assert.equal(merged.messagesPartial, undefined);
+  assert.equal(merged.messages[2], m3, 'reuses already-rendered tail message object identity');
+  assert.equal(merged.messages[3], m4);
+
+  // Out-of-order partial arrival cannot overwrite an already fully-loaded session.
+  const latePartial = sess('s', [clone(m4)], { messagesLoaded: true, messagesPartial: true });
+  assert.equal(shareSession(merged, latePartial), merged);
+});
+
 test('appended and removed messages are handled', () => {
   const prev = sess('s', [msg('1', 'user'), msg('2', 'assistant')]);
   const appended = clone(prev);

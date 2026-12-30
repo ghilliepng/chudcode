@@ -4,7 +4,7 @@ import { test, mock, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { LocalStore, stateJsonPieces } from '../../electron/store';
+import { LocalStore, sliceRecentTailMessages, stateJsonPieces } from '../../electron/store';
 import { sleep, tempDir, waitFor } from '../helpers/tmp';
 import type { Session } from '../../shared/types';
 
@@ -658,4 +658,182 @@ test('GPT Full access: saved with the chat; a damaged state file cannot widen it
   assert.equal(get(on.id).codexFullAccess, true);
   assert.equal(get(off.id).codexFullAccess, undefined);
   assert.equal(get(claude.id).codexFullAccess, undefined);
+});
+
+test('sliceRecentTailMessages returns full small chats and user-aligned tail for huge chats', () => {
+  const mk = (i: number, role: 'user' | 'assistant', toolCount = 0) => ({
+    id: `m-${i}`,
+    role,
+    content: `msg ${i}`,
+    timestamp: i + 1,
+    ...(toolCount > 0 ? { tools: Array.from({ length: toolCount }, (_, j) => ({ id: `t-${i}-${j}` })) } : {}),
+  });
+  const small = [mk(0, 'user'), mk(1, 'assistant', 5)];
+  const smallRes = sliceRecentTailMessages(small as never);
+  assert.equal(smallRes.partial, false);
+  assert.equal(smallRes.messages, small);
+
+  const large = Array.from({ length: 120 }, (_, i) => mk(i, i % 2 === 0 ? 'user' : 'assistant', i % 2 === 1 ? 15 : 0));
+  const largeRes = sliceRecentTailMessages(large as never, { maxMessages: 20, minMessages: 8, maxTools: 100 });
+  assert.equal(largeRes.partial, true);
+  assert.ok(largeRes.messages.length >= 8 && largeRes.messages.length <= 21);
+  assert.equal(largeRes.messages[0]!.role, 'user', 'snaps to user-message boundary');
+  assert.equal(largeRes.messages[largeRes.messages.length - 1]!.id, 'm-119');
+});
+
+test('getSessionFastAsync, getSessionWithDescendantsAsync, and prefetchRecentSessions preserve full history', async () => {
+  const dir = tempDir('cold-fast-load');
+  const store = new LocalStore(dir);
+  const project = store.addProject(tempDir('p-cold'));
+  const small = store.createSession({ projectId: project.id, provider: 'claude', model: 'haiku' });
+  small.messages.push(
+    { id: 'su1', role: 'user', content: 'hi', timestamp: 10 },
+    { id: 'sa1', role: 'assistant', content: 'hello', timestamp: 11 }
+  );
+  small.updatedAt = 100;
+
+  const big = store.createSession({ projectId: project.id, provider: 'claude', model: 'haiku' });
+  for (let i = 0; i < 70; i++) {
+    big.messages.push({
+      id: `bm-${i}`,
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: `turn ${i}`,
+      timestamp: 200 + i,
+    });
+  }
+  big.updatedAt = 300;
+
+  const child = store.createSession({ projectId: project.id, parentId: big.id, provider: 'claude', model: 'haiku' });
+  child.messages.push({ id: 'cm-1', role: 'assistant', content: 'subagent result', timestamp: 305 });
+  child.updatedAt = 305;
+  store.saveNow();
+
+  // Cold restart: nothing loaded in RAM yet.
+  const cold = new LocalStore(dir);
+  assert.equal(cold.isSessionLoaded(small.id), false);
+  assert.equal(cold.isSessionLoaded(big.id), false);
+  assert.equal(cold.isSessionLoaded(child.id), false);
+
+  // Fast load on small root with no descendants completes in 1 phase.
+  const fastSmall = await cold.getSessionFastAsync(small.id);
+  assert.equal(fastSmall.complete, true);
+  assert.equal(fastSmall.sessions.length, 1);
+  assert.equal(fastSmall.sessions[0]!.messages.length, 2);
+  assert.equal(fastSmall.sessions[0]!.messagesPartial, undefined);
+
+  // Fast load on large root with descendant returns partial root tail (Phase 1) without loading child yet.
+  const fastBig = await cold.getSessionFastAsync(big.id);
+  assert.equal(fastBig.complete, false);
+  assert.equal(fastBig.sessions.length, 1);
+  assert.equal(fastBig.sessions[0]!.messagesPartial, true);
+  assert.ok(fastBig.sessions[0]!.messages.length < 70 && fastBig.sessions[0]!.messages.length >= 8);
+  assert.equal(fastBig.sessions[0]!.messages.at(-1)!.id, 'bm-69');
+  assert.equal(cold.isSessionLoaded(child.id), false, 'Phase 1 does not block on descendants');
+
+  // Phase 2 async full hydration returns full root + descendant intact.
+  const fullBig = await cold.getSessionWithDescendantsAsync(big.id);
+  assert.equal(fullBig.length, 2);
+  assert.equal(fullBig[0]!.messages.length, 70);
+  assert.equal(fullBig[1]!.id, child.id);
+  assert.equal(fullBig[1]!.messages.length, 1);
+
+  // Fresh cold restart: bounded prefetch warms top recent roots without loading children.
+  const cold2 = new LocalStore(dir);
+  const warmed = await cold2.prefetchRecentSessions({ maxSessions: 1, maxTotalBytes: 1024 * 1024 });
+  assert.equal(warmed, 1);
+  assert.equal(cold2.isSessionLoaded(big.id), true, 'most recent root warmed');
+  assert.equal(cold2.isSessionLoaded(small.id), false, 'respects maxSessions bound');
+  assert.equal(cold2.isSessionLoaded(child.id), false, 'prefetch only warms roots');
+});
+
+test('evictIdleSessions losslessly frees oldest idle clean sessions while protecting active/dirty/watched ones', async () => {
+  const dir = tempDir('evict-lru');
+  const store = new LocalStore(dir);
+  const project = store.addProject(tempDir('p-evict'));
+
+  const make = (title: string, payloadChars: number) => {
+    const s = store.createSession({ projectId: project.id, title, provider: 'claude', model: 'haiku' });
+    s.messages.push(
+      { id: `${title}-u`, role: 'user', content: `hello ${title}`, timestamp: 10 },
+      { id: `${title}-a`, role: 'assistant', content: 'x'.repeat(payloadChars), timestamp: 11 }
+    );
+    return s;
+  };
+
+  const sOldest = make('oldest', 4000);
+  const sSecond = make('second', 4000);
+  const sWatched = make('watched', 4000);
+  const sWatchedChild = store.createSession({ projectId: project.id, parentId: sWatched.id, title: 'child', provider: 'claude', model: 'haiku' });
+  sWatchedChild.messages.push({ id: 'wc-1', role: 'assistant', content: 'y'.repeat(4000), timestamp: 12 });
+  const sRunning = make('running', 4000);
+  const sDirty = make('dirty', 4000);
+  const sMutated = make('mutated', 4000);
+  store.saveNow();
+
+  // Reopen from disk so all are fileBacked and loaded cleanly.
+  const reopened = new LocalStore(dir);
+  const busy = new Set<string>([sRunning.id]);
+  reopened.setSessionBusyCheck((id) => busy.has(id));
+
+  for (const id of [sOldest.id, sSecond.id, sWatched.id, sWatchedChild.id, sRunning.id, sDirty.id, sMutated.id]) {
+    reopened.getSession(id);
+  }
+  const t0 = 1_000_000;
+  reopened.touchSessions([sOldest.id], t0);
+  reopened.touchSessions([sSecond.id], t0 + 1000);
+  reopened.touchSessions([sWatched.id, sWatchedChild.id, sRunning.id, sDirty.id, sMutated.id], t0 + 2000);
+
+  // Mark one explicitly dirty, and mutate another directly in memory without marking dirty.
+  reopened.markSessionDirty(sDirty.id);
+  reopened.getSession(sMutated.id)!.messages.push({ id: 'unsaved', role: 'user', content: 'unsaved turn', timestamp: 99 });
+
+  // Before minIdleMs elapses, nothing evicts.
+  const tooEarly = reopened.evictIdleSessions({
+    protectedIds: reopened.collectSubtreeIds([sWatched.id]),
+    maxLoadedSessions: 2,
+    minIdleMs: 60_000,
+    nowMs: t0 + 30_000,
+  });
+  assert.deepEqual(tooEarly.evictedIds, []);
+
+  // After minIdleMs elapses, only sOldest and sSecond are eligible; watched, watched-child, running, dirty, mutated stay loaded.
+  const res = reopened.evictIdleSessions({
+    protectedIds: reopened.collectSubtreeIds([sWatched.id]),
+    maxLoadedSessions: 2,
+    minIdleMs: 60_000,
+    nowMs: t0 + 120_000,
+  });
+  assert.deepEqual(res.evictedIds, [sOldest.id, sSecond.id]);
+  assert.ok(res.freedBytes >= 8000);
+  assert.equal(reopened.isSessionLoaded(sOldest.id), false);
+  assert.equal(reopened.isSessionLoaded(sSecond.id), false);
+  assert.equal(reopened.isSessionLoaded(sWatched.id), true);
+  assert.equal(reopened.isSessionLoaded(sWatchedChild.id), true);
+  assert.equal(reopened.isSessionLoaded(sRunning.id), true);
+  assert.equal(reopened.isSessionLoaded(sDirty.id), true);
+  assert.equal(reopened.isSessionLoaded(sMutated.id), true);
+
+  // Header metadata stays intact, and saving after eviction does NOT clobber evicted files on disk.
+  const oldestSummary = reopened.getSessionSummary(sOldest.id)!;
+  assert.equal(oldestSummary.messageCount, 2);
+  assert.equal(oldestSummary.messagesLoaded, false);
+  reopened.saveNow();
+
+  // Transparent reload restores full exact messages losslessly.
+  const reloaded = reopened.getSession(sOldest.id)!;
+  assert.equal(reopened.isSessionLoaded(sOldest.id), true);
+  assert.equal(reloaded.messages.length, 2);
+  assert.equal(reloaded.messages[1]!.content.length, 4000);
+
+  // Byte-budget eviction evicts even when count <= maxLoadedSessions.
+  reopened.touchSessions([sOldest.id], t0);
+  const byBytes = reopened.evictIdleSessions({
+    protectedIds: reopened.collectSubtreeIds([sWatched.id]),
+    maxLoadedSessions: 100,
+    maxLoadedBytes: 1000,
+    minIdleMs: 60_000,
+    nowMs: t0 + 200_000,
+  });
+  assert.ok(byBytes.evictedIds.includes(sOldest.id));
+  assert.equal(reopened.isSessionLoaded(sOldest.id), false);
 });

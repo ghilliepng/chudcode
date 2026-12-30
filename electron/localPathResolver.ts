@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { isUncPath } from './mainSecurity';
+import { isUncPath, isUnsafeFileUrl } from './mainSecurity';
+import { normalizeLocalPathInput } from '../shared/imagePath';
 
 /**
  * Finds the file a chat message means by a relative path or bare file name (`preview_v2.png`,
@@ -60,12 +61,19 @@ const WALK_SKIP = new Set([
 
 const ABS_RE = /^[a-zA-Z]:[\\/]/;
 
-/** Strips file://, #L12, :12:3 and ./ from a link; '' when nothing is left. */
+/** Strips file://, #L12, :12:3 and ./ from a link; '' when nothing is left or unsafe file:// URL. */
 export function cleanLinkPath(raw: string): string {
-  let s = (raw || '')
-    .trim()
-    .replace(/^file:\/\//i, '')
-    .replace(/^\/([a-zA-Z]:)/, '$1');
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (/^file:/i.test(trimmed)) {
+    if (isUnsafeFileUrl(trimmed)) return '';
+    const normFile = normalizeLocalPathInput(trimmed);
+    if (!normFile) return '';
+    let s = normFile.replace(/#L\d+(?:-L\d+)?$/i, '');
+    if (!(s.length <= 3 && /^[a-zA-Z]:/.test(s))) s = s.replace(/:\d+(?::\d+)?$/, '');
+    return s.replace(/^\.[\\/]/, '').trim();
+  }
+  let s = trimmed.replace(/^\/([a-zA-Z]:)/, '$1');
   try {
     s = decodeURIComponent(s);
   } catch {

@@ -39,7 +39,7 @@ export function deepEqual(a: unknown, b: unknown): boolean {
 export function shareMessages(prevMessages: ChatMessage[], nextMessages: ChatMessage[]): ChatMessage[] {
   if (prevMessages === nextMessages) return prevMessages;
   if (!Array.isArray(prevMessages) || !Array.isArray(nextMessages)) return nextMessages;
-  if (prevMessages.length === 0) return nextMessages;
+  if (prevMessages.length === 0) return nextMessages.length === 0 ? prevMessages : nextMessages;
   let same = prevMessages.length === nextMessages.length;
   let byId: Map<string, ChatMessage> | null = null;
   const out: ChatMessage[] = new Array(nextMessages.length);
@@ -69,13 +69,31 @@ export function shareMessages(prevMessages: ChatMessage[], nextMessages: ChatMes
  * with unchanged messages (and the whole messages array, when possible) taken from `prev`.
  */
 export function shareSession(prev: Session | undefined | null, next: Session): Session {
-  if (!prev || prev === next || prev.id !== next.id) return next;
+  const isStaleSummary = next.messagesStale === true;
+  const cleanNext = isStaleSummary
+    ? (() => {
+        const copy = { ...next };
+        delete copy.messagesStale;
+        return copy;
+      })()
+    : next;
+  if (!prev || prev === next || prev.id !== cleanNext.id) return cleanNext;
+  // Never downgrade a fully-loaded session with an out-of-order partial Phase-1 tail slice.
+  if (cleanNext.messagesPartial && prev.messagesLoaded !== false && !prev.messagesPartial) {
+    return prev;
+  }
   // A metadata-only summary (rename / collapse / config change on an unloaded session in main)
-  // must never wipe messages that are already loaded in the renderer.
+  // preserves already-loaded messages in the renderer, UNLESS main flagged `messagesStale` because
+  // it stripped live transcript updates from an unwatched background session (so reopening reloads).
   const effectiveNext =
-    next.messagesLoaded === false && prev.messagesLoaded !== false
-      ? { ...next, messages: prev.messages, messagesLoaded: prev.messagesLoaded }
-      : next;
+    cleanNext.messagesLoaded === false && prev.messagesLoaded !== false && !isStaleSummary
+      ? {
+          ...cleanNext,
+          messages: prev.messages,
+          messagesLoaded: prev.messagesLoaded,
+          ...(prev.messagesPartial ? { messagesPartial: true } : {}),
+        }
+      : cleanNext;
   const messages = shareMessages(prev.messages, effectiveNext.messages);
   if (messages === prev.messages) {
     const pk = Object.keys(prev);

@@ -83,6 +83,7 @@ import { DOTS_VIEW_TITLE } from '../shared/dotsUi';
 
 export interface DotsServiceDeps {
   getMainWindow: () => BrowserWindow | null;
+  getBackgroundColor?: () => string;
   onStateChange: (state: DotsState) => void;
   log?: (msg: string) => void;
 }
@@ -479,6 +480,13 @@ export class DotsService {
         backgroundThrottling: false,
       },
     });
+
+    // Paint the backing surface dark before attaching so it never flashes Chromium's default #FFFFFF.
+    try {
+      view.setBackgroundColor(this.deps.getBackgroundColor?.() || '#0e0a0a');
+    } catch {
+      // ignore if unsupported
+    }
 
     win.contentView.addChildView(view);
     this.attachedWindow = win;
@@ -1717,6 +1725,16 @@ export class DotsService {
     this.widgetActive = false;
     this.closeView();
     this.state = { ...this.state, mounted: false, visible: false, loading: false, hydrating: false, audible: false, onDotsPage: false };
+  }
+
+  /** Keeps the attached WebContentsView surface dark across theme changes. */
+  syncBackgroundColor(): void {
+    if (!this.view || this.view.webContents.isDestroyed()) return;
+    try {
+      this.view.setBackgroundColor(this.deps.getBackgroundColor?.() || '#0e0a0a');
+    } catch {
+      // ignore if unsupported
+    }
   }
 
   /** Closes the view and with it any call in it. The partition, and so the sign-in, stays. */

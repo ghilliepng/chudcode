@@ -7,7 +7,10 @@ import {
   ThumbnailService,
   dprBucket,
   isOpaqueBitmap,
+  readImageInfo,
+  readJpegInfo,
   readPngInfo,
+  readWebpInfo,
   thumbTargetSize,
   type ThumbEncoder,
 } from '../../electron/imageThumbs';
@@ -163,4 +166,65 @@ test('pruning drops copies unused for 60 days and old leftovers, keeps recent on
   assert.equal(fs.existsSync(oldTmp), false);
   assert.equal(fs.existsSync(newTmp), true, 'may still be being written');
   assert.equal(await new ThumbnailService({ dir: path.join(dir, 'nope') }).prune(now), 0);
+});
+
+function fakeJpeg(width: number, height: number): Buffer {
+  // SOI + APP0 (length 4) + SOF0 (length 11, precision 8, height, width, 3 components)
+  const sof = Buffer.alloc(13);
+  sof[0] = 0xff;
+  sof[1] = 0xc0;
+  sof.writeUInt16BE(11, 2);
+  sof[4] = 8;
+  sof.writeUInt16BE(height, 5);
+  sof.writeUInt16BE(width, 7);
+  sof[9] = 3;
+  return Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00]), sof]);
+}
+
+function fakeWebpVp8x(width: number, height: number, animated: boolean): Buffer {
+  const buf = Buffer.alloc(30);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(22, 4);
+  buf.write('WEBP', 8, 'ascii');
+  buf.write('VP8X', 12, 'ascii');
+  buf.writeUInt32LE(10, 16);
+  buf[20] = animated ? 0x02 : 0x00;
+  const w1 = width - 1;
+  const h1 = height - 1;
+  buf[24] = w1 & 0xff;
+  buf[25] = (w1 >> 8) & 0xff;
+  buf[26] = (w1 >> 16) & 0xff;
+  buf[27] = h1 & 0xff;
+  buf[28] = (h1 >> 8) & 0xff;
+  buf[29] = (h1 >> 16) & 0xff;
+  return buf;
+}
+
+test('large static JPEG and WebP are shrunk; animated WebP is skipped', async () => {
+  assert.deepEqual(readJpegInfo(fakeJpeg(4096, 4096)), { width: 4096, height: 4096, animated: false });
+  assert.equal(readJpegInfo(Buffer.alloc(2048, 7)), null);
+  assert.deepEqual(readWebpInfo(fakeWebpVp8x(2560, 1440, false)), { width: 2560, height: 1440, animated: false });
+  assert.deepEqual(readWebpInfo(fakeWebpVp8x(2560, 1440, true)), { width: 2560, height: 1440, animated: true });
+  assert.deepEqual(readImageInfo(fakeJpeg(4096, 2048)), { width: 4096, height: 2048, animated: false });
+
+  const dir = tempDir('thumbs-jpg-webp');
+  const bigJpg = path.join(dir, 'render.jpg');
+  const bigWebp = path.join(dir, 'sheet.webp');
+  const animWebp = path.join(dir, 'anim.webp');
+  fs.writeFileSync(bigJpg, fakeJpeg(4096, 4096));
+  fs.writeFileSync(bigWebp, fakeWebpVp8x(2560, 1440, false));
+  fs.writeFileSync(animWebp, fakeWebpVp8x(2560, 1440, true));
+
+  const { calls, encoder } = countingEncoder('jpg');
+  const svc = new ThumbnailService({ dir: path.join(dir, 'cache'), encoder, yieldMs: 0 });
+  const gotJpg = await svc.getThumbnail(bigJpg, 'inline', 1);
+  assert.notEqual(gotJpg, bigJpg);
+  assert.equal(fs.readFileSync(gotJpg, 'utf8'), 'thumb 440x440');
+
+  const gotWebp = await svc.getThumbnail(bigWebp, 'inline', 1);
+  assert.notEqual(gotWebp, bigWebp);
+  assert.equal(fs.readFileSync(gotWebp, 'utf8'), 'thumb 760x428');
+
+  assert.equal(await svc.getThumbnail(animWebp, 'inline', 1), animWebp);
+  assert.deepEqual(calls, ['440x440', '760x428']);
 });

@@ -26,7 +26,9 @@ import {
   SearchIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { scheduleAfterPaint } from "../../utils/afterPaint";
+import { isWindowHidden, subscribeWindowVisibility } from "../../utils/windowVisibility";
 
 import { useUsage } from "../usage/chudUsage";
 import {
@@ -153,7 +155,21 @@ function projectKeyOf(project: EnvironmentProject): string {
   return `${project.environmentId}:${project.id}`;
 }
 
-export function RoadmapPage() {
+function sameLoadMetrics(a: LoadWindow | null, b: LoadWindow | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    Math.round(a.cpuPct) === Math.round(b.cpuPct) &&
+    Math.round(a.ram.typicalGB * 10) === Math.round(b.ram.typicalGB * 10) &&
+    Math.round(a.ram.peakGB * 10) === Math.round(b.ram.peakGB * 10) &&
+    a.ram.totalGB === b.ram.totalGB &&
+    (a.gpu ? Math.round(a.gpu.pct) : -1) === (b.gpu ? Math.round(b.gpu.pct) : -1) &&
+    (a.gpu ? Math.round(a.gpu.vram.typicalGB * 10) : -1) ===
+      (b.gpu ? Math.round(b.gpu.vram.typicalGB * 10) : -1)
+  );
+}
+
+export const RoadmapPage = memo(function RoadmapPage() {
   const gt = useGT();
   const m = useMessages();
   const host = useRoadmapHost();
@@ -202,10 +218,10 @@ export function RoadmapPage() {
     const read = () =>
       window.commandDeck.roadmapHostStatus().then(
         (status) => {
-          if (live) setLoad(status.load);
+          if (live) setLoad((prev) => (sameLoadMetrics(prev, status.load) ? prev : status.load));
         },
         () => {
-          if (live) setLoad(null);
+          if (live) setLoad((prev) => (prev === null ? prev : null));
         },
       );
     void read();
@@ -236,7 +252,6 @@ export function RoadmapPage() {
   };
   const [planStatuses, setPlanStatuses] = useState<readonly RoadmapPlanStatus[]>([]);
   const [syncing, setSyncing] = useState(false);
-  const [syncTick, setSyncTick] = useState(0);
 
   // The saved key is kept even while its project is missing: projects arrive after the page at startup.
   const [savedProjectKey, setSavedProjectKey] = useState<string>(readSelectedProjectKey);
@@ -317,19 +332,23 @@ export function RoadmapPage() {
     }
     if (changed) showDocs(docs);
   };
-  const loadRoadmapsImpl = async (_signature: string, _tick: number) => {
+  const loadRoadmapsImpl = async () => {
     if (liveProjects.length === 0) return;
     await readRoadmaps(liveProjects);
     const keys = new Set(liveProjects.map(projectKeyOf));
     const kept = Object.entries(shownDocs.current).filter(([key]) => keys.has(key));
     if (kept.length < Object.keys(shownDocs.current).length) showDocs(Object.fromEntries(kept));
-    setSyncing(false);
+    setSyncing((prev) => (prev ? false : prev));
   };
   const loadRoadmapsRef = useRef(loadRoadmapsImpl);
   loadRoadmapsRef.current = loadRoadmapsImpl;
+  const triggerRoadmapReload = useCallback((showSpinner = false) => {
+    if (showSpinner) setSyncing(true);
+    void loadRoadmapsRef.current();
+  }, []);
   useEffect(() => {
-    void Promise.resolve().then(() => loadRoadmapsRef.current(projectsSignature, syncTick));
-  }, [projectsSignature, syncTick]);
+    void Promise.resolve().then(() => loadRoadmapsRef.current());
+  }, [projectsSignature]);
 
   // A change to ROADMAP.json shows at once; the 5 s poll below covers a folder that can't be watched.
   const onRoadmapChanged = useRef<(projectId: string) => void>(() => {});
@@ -506,7 +525,7 @@ export function RoadmapPage() {
         type: "error",
         title: gt`Save failed or roadmap changed. Refreshing the latest version.`,
       });
-      setSyncTick((t) => t + 1);
+      triggerRoadmapReload();
       return false;
     } finally {
       savingRef.current = false;
@@ -514,16 +533,35 @@ export function RoadmapPage() {
     }
   };
   useEffect(() => {
-    const resync = () => {
-      if (!document.hidden && !savingRef.current) setSyncTick((t) => t + 1);
+    let cancelDeferred: (() => void) | null = null;
+    let lastResyncAt = 0;
+    const runResync = () => {
+      if (isWindowHidden() || savingRef.current) return;
+      const now = Date.now();
+      if (now - lastResyncAt < 250) return;
+      lastResyncAt = now;
+      void loadRoadmapsRef.current();
     };
-    const id = setInterval(resync, 5000);
-    window.addEventListener("focus", resync);
-    document.addEventListener("visibilitychange", resync);
+    const onReturn = () => {
+      if (isWindowHidden() || savingRef.current) {
+        cancelDeferred?.();
+        cancelDeferred = null;
+        return;
+      }
+      cancelDeferred?.();
+      cancelDeferred = scheduleAfterPaint(() => {
+        cancelDeferred = null;
+        runResync();
+      }, 80);
+    };
+    const id = setInterval(runResync, 5000);
+    window.addEventListener("focus", onReturn);
+    const unsubVis = subscribeWindowVisibility(onReturn);
     return () => {
       clearInterval(id);
-      window.removeEventListener("focus", resync);
-      document.removeEventListener("visibilitychange", resync);
+      cancelDeferred?.();
+      window.removeEventListener("focus", onReturn);
+      unsubVis();
     };
   }, []);
 
@@ -548,22 +586,51 @@ export function RoadmapPage() {
       ? [effectiveDraftVerifier]
       : []),
   ];
-  const burndownState = readBurndownProfilesState();
-  const activeProfile =
-    burndownState.profiles.find((p) => p.id === burndownState.activeProfileId) ??
-    burndownState.profiles[0]!;
-  const timeline = buildBurndownTimeline(usage.pools, now, usage.daily, activeProfile);
-  const rankedPace = rankSeriesForNextTask(timeline.visibleSeries);
-  const hasLivePace = timeline.allSeries.length > 0;
-  const paceDeltaMap = buildModelPaceDeltaMap(timeline.allSeries);
+  const { timeline, rankedPace, hasLivePace, paceDeltaMap } = useMemo(() => {
+    const burndownState = readBurndownProfilesState();
+    const activeProfile =
+      burndownState.profiles.find((p) => p.id === burndownState.activeProfileId) ??
+      burndownState.profiles[0]!;
+    const nextTimeline = buildBurndownTimeline(usage.pools, now, usage.daily, activeProfile);
+    const nextRanked = rankSeriesForNextTask(nextTimeline.visibleSeries);
+    const nextHasLivePace = nextTimeline.allSeries.length > 0;
+    const nextDeltaMap = buildModelPaceDeltaMap(nextTimeline.allSeries);
+    return {
+      timeline: nextTimeline,
+      rankedPace: nextRanked,
+      hasLivePace: nextHasLivePace,
+      paceDeltaMap: nextDeltaMap,
+    };
+  }, [usage.pools, usage.daily, now]);
 
-  const activeProject =
-    selectedProjectKey === "all"
-      ? null
-      : (liveProjects.find((p) => projectKeyOf(p) === selectedProjectKey) ?? null);
+  const stablePaceDeltaRef = useRef<Readonly<Record<RoadmapModelKey, number>>>(paceDeltaMap);
+  const stablePaceDeltaMap = useMemo(() => {
+    const prev = stablePaceDeltaRef.current;
+    const prevKeys = Object.keys(prev) as RoadmapModelKey[];
+    const nextKeys = Object.keys(paceDeltaMap) as RoadmapModelKey[];
+    if (
+      prevKeys.length === nextKeys.length &&
+      nextKeys.every((k) => prev[k] === paceDeltaMap[k])
+    ) {
+      return prev;
+    }
+    stablePaceDeltaRef.current = paceDeltaMap;
+    return paceDeltaMap;
+  }, [paceDeltaMap]);
+
+  const activeProject = useMemo(
+    () =>
+      selectedProjectKey === "all"
+        ? null
+        : (liveProjects.find((p) => projectKeyOf(p) === selectedProjectKey) ?? null),
+    [selectedProjectKey, liveProjects],
+  );
   const activeDoc = activeProject ? (docsByProject[projectKeyOf(activeProject)] ?? null) : null;
 
-  const visibleProjects = activeProject ? [activeProject] : liveProjects;
+  const visibleProjects = useMemo(
+    () => (activeProject ? [activeProject] : liveProjects),
+    [activeProject, liveProjects],
+  );
   const playtestProject =
     liveProjects.find((p) => projectKeyOf(p) === playtestProjectKey) ??
     activeProject ??
@@ -816,28 +883,55 @@ export function RoadmapPage() {
     await writeProjectDocument(project, nextDoc);
   };
 
-  const shellMap = new Map(threadShells.map((s) => [s.environmentId + ":" + s.id, s]));
-  const activity = (p: EnvironmentProject, t: RoadmapTask) => {
-    const find = (id?: string | null) => workerActivity(shellMap.get(p.environmentId + ":" + id));
-    const worker = find(t.linkedThreadId);
-    return worker === "active" || !t.reviewThreadId ? worker : find(t.reviewThreadId);
-  };
+  const shellMap = useMemo(
+    () => new Map(threadShells.map((s) => [s.environmentId + ":" + s.id, s])),
+    [threadShells],
+  );
+  const activity = useCallback(
+    (p: EnvironmentProject, t: RoadmapTask) => {
+      const find = (id?: string | null) => workerActivity(shellMap.get(p.environmentId + ":" + id));
+      const worker = find(t.linkedThreadId);
+      return worker === "active" || !t.reviewThreadId ? worker : find(t.reviewThreadId);
+    },
+    [shellMap],
+  );
   /** What a task's own chat is doing, for "Start now" and "Queue again" (a finished reviewer doesn't count). */
-  const chatActivity = (p: EnvironmentProject, t: RoadmapTask) =>
-    activity(p, t) === "active"
-      ? "active"
-      : workerActivity(shellMap.get(p.environmentId + ":" + t.linkedThreadId));
-  const jobs = (p: EnvironmentProject) =>
-    docsByProject[projectKeyOf(p)]?.milestones.flatMap((ms) => ms.tasks) ?? [];
-  const busy = liveProjects.flatMap((p) => jobs(p).filter((t) => activity(p, t) === "active"));
+  const chatActivity = useCallback(
+    (p: EnvironmentProject, t: RoadmapTask) =>
+      activity(p, t) === "active"
+        ? "active"
+        : workerActivity(shellMap.get(p.environmentId + ":" + t.linkedThreadId)),
+    [activity, shellMap],
+  );
+  const jobs = useCallback(
+    (p: EnvironmentProject) =>
+      docsByProject[projectKeyOf(p)]?.milestones.flatMap((ms) => ms.tasks) ?? [],
+    [docsByProject],
+  );
+  const busyRef = useRef<readonly RoadmapTask[]>([]);
+  const busy = useMemo(() => {
+    const next = liveProjects.flatMap((p) => jobs(p).filter((t) => activity(p, t) === "active"));
+    const prev = busyRef.current;
+    if (prev.length === next.length && prev.every((t, i) => t === next[i])) {
+      return prev;
+    }
+    busyRef.current = next;
+    return next;
+  }, [liveProjects, jobs, activity]);
   const loadAt = load?.at ?? now;
-  const pcLoad: PcLoad = {
-    load,
-    limits: pcSettings.limits,
-    running: busy.map((t) => runningWork(t, loadAt)),
-    now: loadAt,
-  };
-  const activePcMode = resolveActivePcMode(pcSettings, new Date(now));
+  const pcLoad: PcLoad = useMemo(
+    () => ({
+      load,
+      limits: pcSettings.limits,
+      running: busy.map((t) => runningWork(t, loadAt)),
+      now: loadAt,
+    }),
+    [load, pcSettings.limits, busy, loadAt],
+  );
+  const activePcMode = useMemo(
+    () => resolveActivePcMode(pcSettings, new Date(now)),
+    [pcSettings, now],
+  );
 
   const handleKickOff = async (
     project: EnvironmentProject,
@@ -948,25 +1042,36 @@ export function RoadmapPage() {
       }
     } finally {
       setLaunchingId(null);
-      setSyncTick((t) => t + 1);
+      triggerRoadmapReload();
     }
   };
 
-  const planUpdates: PlanUpdates = {
-    statuses: planStatuses,
-    launching: launchingId !== null,
-    canStart: (project, task) => startable(task, chatActivity(project, task)) !== null,
-    startAnyway: (project, task) => {
-      if (launchingId !== null) return;
-      const ref = { projectId: project.id, taskId: task.id };
-      void window.commandDeck.roadmapPlanRelease(ref).then(async (res) => {
-        if (!res.ok) toastManager.add({ type: "error", title: res.error });
-        // A queued task starts by itself now; any other one the user wants started here.
-        else if (!scheduled(task, Date.now())) await startNow(project, task);
-      });
-    },
-    tryAgain: (project) => void window.commandDeck.roadmapPlanRetry(project.id),
-  };
+  const planActionsRef = useRef({
+    chatActivity,
+    startNow,
+    launchingId,
+  });
+  planActionsRef.current = { chatActivity, startNow, launchingId };
+  const isLaunching = launchingId !== null;
+  const planUpdates = useMemo<PlanUpdates>(
+    () => ({
+      statuses: planStatuses,
+      launching: isLaunching,
+      canStart: (project, task) =>
+        startable(task, planActionsRef.current.chatActivity(project, task)) !== null,
+      startAnyway: (project, task) => {
+        if (planActionsRef.current.launchingId !== null) return;
+        const ref = { projectId: project.id, taskId: task.id };
+        void window.commandDeck.roadmapPlanRelease(ref).then(async (res) => {
+          if (!res.ok) toastManager.add({ type: "error", title: res.error });
+          // A queued task starts by itself now; any other one the user wants started here.
+          else if (!scheduled(task, Date.now())) await planActionsRef.current.startNow(project, task);
+        });
+      },
+      tryAgain: (project) => void window.commandDeck.roadmapPlanRetry(project.id),
+    }),
+    [planStatuses, isLaunching],
+  );
 
   /** Back into the queue in one step, for a task whose chat was stopped, archived or deleted. */
   const queueAgain = async (project: EnvironmentProject, task: RoadmapTask) => {
@@ -1103,52 +1208,109 @@ export function RoadmapPage() {
     await decideStarts(project, [...sorted], true);
   };
 
-  const openTaskInspector = (project: EnvironmentProject, task: RoadmapTask) => {
+  const openTaskInspector = useCallback((project: EnvironmentProject, task: RoadmapTask) => {
     setView("tasks");
     setInspectorRef({ projectKey: projectKeyOf(project), taskId: task.id });
-  };
+  }, []);
 
-  const matchesTaskFilter = (task: RoadmapTask, projectName: string, milestoneTitle: string) => {
-    const phase = phaseOf(task);
-    const category = inferTaskCategory(task, milestoneTitle);
-    if (modelFilter !== "all" && task.model !== modelFilter) return false;
-    if (statusFilter === "decisions") {
-      if (openDecisions(task).length === 0 || task.status === "done") return false;
-    } else if (statusFilter === "active") {
-      if (
-        (task.status === "done" && !busy.includes(task)) ||
-        phase === "deferred" ||
-        phase === "rejected"
-      ) {
+  // Only tie filter identity to pcLoad/activePcMode when the budget filter is actually enabled.
+  const budgetFilterLoad = fitsBudgetOnly ? pcLoad : null;
+  const budgetFilterMode = fitsBudgetOnly ? activePcMode : null;
+  const matchesTaskFilter = useCallback(
+    (task: RoadmapTask, projectName: string, milestoneTitle: string) => {
+      const phase = phaseOf(task);
+      const category = inferTaskCategory(task, milestoneTitle);
+      if (modelFilter !== "all" && task.model !== modelFilter) return false;
+      if (statusFilter === "decisions") {
+        if (openDecisions(task).length === 0 || task.status === "done") return false;
+      } else if (statusFilter === "active") {
+        if (
+          (task.status === "done" && !busy.includes(task)) ||
+          phase === "deferred" ||
+          phase === "rejected"
+        ) {
+          return false;
+        }
+      } else if (statusFilter === "approved") {
+        if (phase !== "approved") return false;
+      } else if (statusFilter === "deferred") {
+        if (phase !== "deferred") return false;
+      } else if (statusFilter === "rejected") {
+        if (phase !== "rejected") return false;
+      } else if (statusFilter === "todo") {
+        if (task.status !== "todo" || phase === "deferred" || phase === "rejected") return false;
+      } else if (statusFilter !== "all" && task.status !== statusFilter) {
         return false;
       }
-    } else if (statusFilter === "approved") {
-      if (phase !== "approved") return false;
-    } else if (statusFilter === "deferred") {
-      if (phase !== "deferred") return false;
-    } else if (statusFilter === "rejected") {
-      if (phase !== "rejected") return false;
-    } else if (statusFilter === "todo") {
-      if (task.status !== "todo" || phase === "deferred" || phase === "rejected") return false;
-    } else if (statusFilter !== "all" && task.status !== statusFilter) {
-      return false;
-    }
-    if (fitsBudgetOnly && task.status !== "in-progress") {
-      const admission = evaluateTaskAdmission({
-        taskProfile: task.resourceProfile,
-        pcLoad,
-        activeMode: activePcMode,
-      });
-      if (!admission.allowed) return false;
-    }
-    const q = searchQuery.trim().toLowerCase();
-    if (q) {
-      const hay =
-        `${task.id} ${task.title} ${task.summary} ${task.prompt ?? ""} ${category} ${task.acceptance.join(" ")} ${projectName} ${milestoneTitle}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  };
+      if (budgetFilterLoad && budgetFilterMode && task.status !== "in-progress") {
+        const admission = evaluateTaskAdmission({
+          taskProfile: task.resourceProfile,
+          pcLoad: budgetFilterLoad,
+          activeMode: budgetFilterMode,
+        });
+        if (!admission.allowed) return false;
+      }
+      const q = searchQuery.trim().toLowerCase();
+      if (q) {
+        const hay =
+          `${task.id} ${task.title} ${task.summary} ${task.prompt ?? ""} ${category} ${task.acceptance.join(" ")} ${projectName} ${milestoneTitle}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    },
+    [modelFilter, statusFilter, busy, budgetFilterLoad, budgetFilterMode, searchQuery],
+  );
+
+  // Stable ref-backed callbacks so React.memo(TaskDependencyMap) and MapTaskNode skip unrelated rerenders.
+  const mapCallbacksRef = useRef({
+    decideStarts,
+    startNow,
+    queueAgain,
+    syncDecisionsToPm,
+  });
+  mapCallbacksRef.current = { decideStarts, startNow, queueAgain, syncDecisionsToPm };
+
+  const handleMapToggleCheck = useCallback((checkKey: string) => {
+    setSelectedTasks((prev) => {
+      const next = new Set(prev);
+      if (next.has(checkKey)) next.delete(checkKey);
+      else next.add(checkKey);
+      return next;
+    });
+  }, []);
+  const handleMapDecideStart = useCallback(
+    (project: EnvironmentProject, task: RoadmapTask, approve: boolean) => {
+      void mapCallbacksRef.current.decideStarts(project, [task], approve);
+    },
+    [],
+  );
+  const handleMapStartNow = useCallback((project: EnvironmentProject, task: RoadmapTask) => {
+    void mapCallbacksRef.current.startNow(project, task);
+  }, []);
+  const handleMapQueueAgain = useCallback((project: EnvironmentProject, task: RoadmapTask) => {
+    void mapCallbacksRef.current.queueAgain(project, task);
+  }, []);
+  const handleMapQuickQueueLane = useCallback(
+    (project: EnvironmentProject, tasks: RoadmapTask[]) => {
+      void mapCallbacksRef.current.decideStarts(project, tasks, true);
+    },
+    [],
+  );
+  const handleMapAskPmCategory = useCallback((project: EnvironmentProject, category: string) => {
+    setSelectedProjectKey(projectKeyOf(project));
+    setShowPmPane(true);
+    setPendingPmPrompt(
+      `Review the "${category}" category in ${project.title}'s ROADMAP.json: check dependencies, split any large items into smaller tasks, and flag open design choices in decisions[].`,
+    );
+  }, []);
+  const handleMapSyncToPm = useCallback(
+    (project: EnvironmentProject, doc: ProjectRoadmapDocument) => {
+      mapCallbacksRef.current.syncDecisionsToPm(project, doc);
+    },
+    [],
+  );
+  const handleClearPendingPmPrompt = useCallback(() => setPendingPmPrompt(null), []);
+  const handlePmSyncRoadmaps = useCallback(() => triggerRoadmapReload(false), [triggerRoadmapReload]);
 
   const pendingDecisionEntries: PendingDecisionEntry[] = visibleProjects.flatMap((project) => {
     const doc = docsByProject[projectKeyOf(project)];
@@ -1705,7 +1867,7 @@ export function RoadmapPage() {
               size="icon-xs"
               variant="ghost"
               disabled={syncing}
-              onClick={() => setSyncTick((t) => t + 1)}
+              onClick={() => triggerRoadmapReload(true)}
               aria-label={gt`Reload ROADMAP.json files`}
             >
               <RefreshCwIcon className={cn("size-3.5", syncing && "animate-spin")} />
@@ -2435,35 +2597,20 @@ export function RoadmapPage() {
                       busyTasks={busy}
                       now={now}
                       saving={saving}
-                      launching={launchingId !== null}
-                      paceDeltaMap={paceDeltaMap}
+                      launching={isLaunching}
+                      paceDeltaMap={stablePaceDeltaMap}
                       hasLivePace={hasLivePace}
                       paceOnly={queuePrefs.paceOnly}
                       preferredModel={queuePrefs.preferredModel}
                       onSelectTask={openTaskInspector}
-                      onToggleCheck={(checkKey) =>
-                        setSelectedTasks((prev) => {
-                          const next = new Set(prev);
-                          if (next.has(checkKey)) next.delete(checkKey);
-                          else next.add(checkKey);
-                          return next;
-                        })
-                      }
-                      onDecideStart={(project, task, approve) =>
-                        void decideStarts(project, [task], approve)
-                      }
+                      onToggleCheck={handleMapToggleCheck}
+                      onDecideStart={handleMapDecideStart}
                       activityOf={chatActivity}
-                      onStartNow={(project, task) => void startNow(project, task)}
-                      onQueueAgain={(project, task) => void queueAgain(project, task)}
-                      onQuickQueueLane={(project, tasks) => void decideStarts(project, tasks, true)}
-                      onAskPmCategory={(project, category) => {
-                        setSelectedProjectKey(projectKeyOf(project));
-                        setShowPmPane(true);
-                        setPendingPmPrompt(
-                          `Review the "${category}" category in ${project.title}'s ROADMAP.json: check dependencies, split any large items into smaller tasks, and flag open design choices in decisions[].`,
-                        );
-                      }}
-                      onSyncToPm={syncDecisionsToPm}
+                      onStartNow={handleMapStartNow}
+                      onQueueAgain={handleMapQueueAgain}
+                      onQuickQueueLane={handleMapQuickQueueLane}
+                      onAskPmCategory={handleMapAskPmCategory}
+                      onSyncToPm={handleMapSyncToPm}
                     />
                   </>
                 ) : null}
@@ -2484,8 +2631,8 @@ export function RoadmapPage() {
               }}
               pendingPrompt={pendingPmPrompt}
               availableModels={availableModelsInfo.models}
-              onClearPendingPrompt={() => setPendingPmPrompt(null)}
-              onSyncRoadmaps={() => setSyncTick((t) => t + 1)}
+              onClearPendingPrompt={handleClearPendingPmPrompt}
+              onSyncRoadmaps={handlePmSyncRoadmaps}
             />
           ) : null}
         </div>
@@ -2591,4 +2738,4 @@ export function RoadmapPage() {
     </div>
     </PlanUpdatesProvider>
   );
-}
+});

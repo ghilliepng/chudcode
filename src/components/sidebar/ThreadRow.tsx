@@ -111,6 +111,7 @@ export interface ThreadRowProps {
   isDragging: boolean;
   dropIndicator?: 'before' | 'after' | null;
   onSelect: (id: string) => void;
+  onPreload?: (id: string) => void;
   onOpenSplit?: (id: string) => void;
   onSettle: (id: string) => void;
   onUnsettle: (id: string) => void;
@@ -162,6 +163,7 @@ export const ThreadRow: React.FC<ThreadRowProps> = React.memo(function ThreadRow
   isDragging,
   dropIndicator,
   onSelect,
+  onPreload,
   onOpenSplit,
   onSettle,
   onUnsettle,
@@ -323,6 +325,9 @@ export const ThreadRow: React.FC<ThreadRowProps> = React.memo(function ThreadRow
         <div
           role="button"
           tabIndex={0}
+          onPointerDown={(e) => {
+            if (e.button === 0 && !isRenaming) onPreload?.(session.id);
+          }}
           onClick={handleRowClick}
           onDoubleClick={handleTitleDoubleClick}
           onContextMenu={(e) => onContextMenu(e, session, section)}
@@ -457,6 +462,9 @@ export const ThreadRow: React.FC<ThreadRowProps> = React.memo(function ThreadRow
       <div
         role="button"
         tabIndex={0}
+        onPointerDown={(e) => {
+          if (e.button === 0 && !isRenaming) onPreload?.(session.id);
+        }}
         onClick={handleRowClick}
         onDoubleClick={handleTitleDoubleClick}
         onContextMenu={(e) => onContextMenu(e, session, section)}

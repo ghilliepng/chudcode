@@ -39,7 +39,9 @@ export interface PngInfo {
   animated: boolean;
 }
 
-/** Size (and APNG-ness) from a PNG's first bytes; null when it isn't a PNG. */
+/**
+ * Size (and animation) from a PNG's first bytes; null when it isn't a PNG.
+ */
 export function readPngInfo(head: Buffer): PngInfo | null {
   if (head.length < 24 || head.readUInt32BE(0) !== 0x89504e47 || head.readUInt32BE(4) !== 0x0d0a1a0a) return null;
   if (head.toString('ascii', 12, 16) !== 'IHDR') return null;
@@ -58,6 +60,82 @@ export function readPngInfo(head: Buffer): PngInfo | null {
     off += 12 + head.readUInt32BE(off);
   }
   return { width, height, animated };
+}
+
+/** Size from a JPEG's SOF marker in its first bytes; null when invalid or SOF is past the head window. */
+export function readJpegInfo(head: Buffer): PngInfo | null {
+  if (head.length < 11 || head[0] !== 0xff || head[1] !== 0xd8) return null;
+  let off = 2;
+  while (off + 4 <= head.length) {
+    while (off < head.length && head[off] !== 0xff) off++;
+    while (off < head.length && head[off] === 0xff) off++;
+    if (off >= head.length) return null;
+    const marker = head[off++];
+    // Standalone markers without length
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
+      if (marker === 0xd9) return null;
+      continue;
+    }
+    if (marker === 0xda) return null; // Start of Scan before SOF
+    if (off + 2 > head.length) return null;
+    const segLen = head.readUInt16BE(off);
+    if (segLen < 2) return null;
+    // Start Of Frame markers (baseline, progressive, lossless, differential)
+    if (
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      if (off + 7 > head.length) return null;
+      const height = head.readUInt16BE(off + 3);
+      const width = head.readUInt16BE(off + 5);
+      if (width === 0 || height === 0) return null;
+      return { width, height, animated: false };
+    }
+    off += segLen;
+  }
+  return null;
+}
+
+/** Size (and animation bit) from a WebP RIFF header; null when it isn't a valid WebP. */
+export function readWebpInfo(head: Buffer): PngInfo | null {
+  if (
+    head.length < 30 ||
+    head.toString('ascii', 0, 4) !== 'RIFF' ||
+    head.toString('ascii', 8, 12) !== 'WEBP'
+  ) {
+    return null;
+  }
+  const chunk = head.toString('ascii', 12, 16);
+  if (chunk === 'VP8 ') {
+    // Lossy keyframe header: start code 0x9d 0x01 0x2a at byte 23
+    if (head[23] !== 0x9d || head[24] !== 0x01 || head[25] !== 0x2a) return null;
+    const width = head.readUInt16LE(26) & 0x3fff;
+    const height = head.readUInt16LE(28) & 0x3fff;
+    if (width === 0 || height === 0) return null;
+    return { width, height, animated: false };
+  }
+  if (chunk === 'VP8L') {
+    if (head[20] !== 0x2f) return null;
+    const bits = head.readUInt32LE(21);
+    const width = (bits & 0x3fff) + 1;
+    const height = ((bits >> 14) & 0x3fff) + 1;
+    return { width, height, animated: false };
+  }
+  if (chunk === 'VP8X') {
+    const flags = head[20];
+    const animated = (flags & 0x02) !== 0;
+    const width = 1 + (head[24] | (head[25] << 8) | (head[26] << 16));
+    const height = 1 + (head[27] | (head[28] << 8) | (head[29] << 16));
+    return { width, height, animated };
+  }
+  return null;
+}
+
+/** Size (and animation flag) from a PNG, JPEG or WebP header; null for anything else. */
+export function readImageInfo(head: Buffer): PngInfo | null {
+  return readPngInfo(head) || readJpegInfo(head) || readWebpInfo(head);
 }
 
 /** Screen DPI scale rounded up to a half step (1, 1.5, 2 ... 3), so copies are shared across close values. */
@@ -154,7 +232,7 @@ export class ThumbnailService {
 
   /**
    * Path of the image to show for `srcPath` drawn as `kind`: a cached or new smaller copy, or
-   * `srcPath` itself when it is small, not a still PNG, or can't be shrunk. Never throws.
+   * `srcPath` itself when it is small, animated, unsupported, or can't be shrunk. Never throws.
    */
   async getThumbnail(srcPath: string, kind: ThumbKind, dpr: number): Promise<string> {
     this.schedulePrune();
@@ -164,7 +242,14 @@ export class ThumbnailService {
     } catch {
       return srcPath;
     }
-    if (!st.isFile() || st.size === 0 || st.size > MAX_SOURCE_BYTES || !/\.png$/i.test(srcPath)) return srcPath;
+    if (
+      !st.isFile() ||
+      st.size === 0 ||
+      st.size > MAX_SOURCE_BYTES ||
+      !/\.(?:png|jpe?g|webp)$/i.test(srcPath)
+    ) {
+      return srcPath;
+    }
 
     const bucket = dprBucket(dpr);
     const key = crypto
@@ -188,7 +273,7 @@ export class ThumbnailService {
         return cached;
       }
     }
-    const info = readPngInfo(await readHead(srcPath));
+    const info = readImageInfo(await readHead(srcPath));
     if (!info || info.animated || info.width * info.height > MAX_SOURCE_PIXELS) return srcPath;
     const target = thumbTargetSize(info.width, info.height, kind, dpr);
     if (!target) return srcPath;

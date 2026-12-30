@@ -465,7 +465,7 @@ export const UsageDashboardModal: React.FC<Props> = ({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto px-8 py-6">
+        <div className="flex-1 overflow-y-auto composited-scroll px-8 py-6">
           {loading && !data ? (
             <div className="h-full flex flex-col items-center justify-center gap-3 text-slate-400">
               <Loader2 className="w-6 h-6 animate-spin" style={{ color: 'var(--accent)' }} />

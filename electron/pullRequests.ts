@@ -63,6 +63,7 @@ const GIT_TIMEOUT_MS = 20_000;
 const GH_TIMEOUT_MS = 45_000;
 const DEFAULT_CACHE_TTL_MS = 30_000;
 const REPO_CAPABILITIES_TTL_MS = 5 * 60_000;
+const REPO_INSPECTION_TTL_MS = 5 * 60_000;
 const INITIAL_BACKOFF_MS = 30_000;
 const MAX_BACKOFF_MS = 300_000;
 const MAX_UNKNOWN_PROBES_PER_REPO = 5;
@@ -176,7 +177,7 @@ const defaultRunGit = async (cwd: string, args: string[]): Promise<CommandOutput
     windowsHide: true,
     timeout: GIT_TIMEOUT_MS,
     maxBuffer: 4 * 1024 * 1024,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
   });
   return { stdout: String(res.stdout || ''), stderr: String(res.stderr || '') };
 };
@@ -338,8 +339,17 @@ interface PrMergeQueueCacheEntry {
   status: PullRequestMergeQueueStatus | null;
 }
 
+interface RepoInspectionCacheEntry {
+  fetchedAtMs: number;
+  status: ProjectPullRequestSourceStatus['status'];
+  repoSlug?: string;
+  remoteUrl?: string;
+  error?: string;
+}
+
 export class PullRequestsService {
   private readonly repoCache = new Map<string, RepoCacheEntry>();
+  private readonly repoInspectionCache = new Map<string, RepoInspectionCacheEntry>();
   private readonly repoCapabilitiesCache = new Map<string, RepoCapabilitiesCacheEntry>();
   private readonly prMergeQueueCache = new Map<string, PrMergeQueueCacheEntry>();
   private readonly inFlightBySlug = new Map<string, Promise<RepoCacheEntry>>();
@@ -483,7 +493,7 @@ export class PullRequestsService {
     return work;
   }
 
-  private async inspectProjectRepo(project: Project): Promise<ProjectRepoInspection> {
+  private async inspectProjectRepo(project: Project, force = false): Promise<ProjectRepoInspection> {
     const projectName = getProjectDisplayName(project);
     if (!project.path || !this.pathExists(project.path)) {
       return {
@@ -494,57 +504,68 @@ export class PullRequestsService {
       };
     }
 
-    try {
-      await this.runGit(project.path, ['rev-parse', '--git-dir']);
-    } catch {
+    const cacheKey = project.path.toLowerCase();
+    const nowMs = this.now();
+    const cached = this.repoInspectionCache.get(cacheKey);
+    if (!force && cached && nowMs - cached.fetchedAtMs < REPO_INSPECTION_TTL_MS) {
       return {
         project,
         projectName,
+        status: cached.status,
+        ...(cached.repoSlug ? { repoSlug: cached.repoSlug } : {}),
+        ...(cached.remoteUrl ? { remoteUrl: cached.remoteUrl } : {}),
+        ...(cached.error ? { error: cached.error } : {}),
+      };
+    }
+
+    const storeAndReturn = (
+      entry: Omit<RepoInspectionCacheEntry, 'fetchedAtMs'>
+    ): ProjectRepoInspection => {
+      this.repoInspectionCache.set(cacheKey, { fetchedAtMs: this.now(), ...entry });
+      return { project, projectName, ...entry };
+    };
+
+    try {
+      await this.runGit(project.path, ['rev-parse', '--git-dir']);
+    } catch {
+      return storeAndReturn({
         status: 'no_git',
         error: 'Folder is not a Git repository.',
-      };
+      });
     }
 
     let remoteRaw = '';
     try {
       remoteRaw = (await this.runGit(project.path, ['remote', 'get-url', 'origin'])).stdout.trim();
     } catch {
-      return {
-        project,
-        projectName,
+      return storeAndReturn({
         status: 'no_remote',
         error: 'No `origin` remote configured.',
-      };
+      });
     }
 
     const remoteUrl = sanitizeRemoteUrl(remoteRaw.split(/\r?\n/)[0] || '');
     if (!remoteUrl) {
-      return {
-        project,
-        projectName,
+      return storeAndReturn({
         status: 'no_remote',
         error: 'No `origin` remote URL configured.',
-      };
+      });
     }
 
     const repoSlug = parseGitHubRepoSlug(remoteUrl);
     if (!repoSlug) {
-      return {
-        project,
-        projectName,
+      return storeAndReturn({
         status: 'not_github',
         remoteUrl,
         error: 'Remote `origin` is not a GitHub repository.',
-      };
+      });
     }
 
-    return {
-      project,
-      projectName,
+    return storeAndReturn({
       status: 'ready',
       repoSlug,
       remoteUrl,
-    };
+    });
   }
 
   private async fetchRepoPullRequests(
@@ -929,7 +950,7 @@ export class PullRequestsService {
     const allSessions = [...this.deps.getSessions()];
     const sessionsById = new Map(allSessions.map((s) => [s.id, s]));
 
-    const inspections = await Promise.all(allProjects.map((p) => this.inspectProjectRepo(p)));
+    const inspections = await Promise.all(allProjects.map((p) => this.inspectProjectRepo(p, force)));
 
     // Group ready projects by normalized GitHub repoSlug to detect duplicate repo mappings and
     // avoid double-querying GitHub for the same repository.

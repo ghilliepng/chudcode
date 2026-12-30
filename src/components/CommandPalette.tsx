@@ -36,6 +36,57 @@ export interface PaletteItem {
   onSelect: (opts: { split?: boolean }) => void;
 }
 
+interface IndexedPaletteItem {
+  item: PaletteItem;
+  haystack: string;
+}
+
+const PaletteRow = React.memo<{
+  item: PaletteItem;
+  idx: number;
+  showGroupHeader: boolean;
+  isSelected: boolean;
+  onHoverIdx: (idx: number) => void;
+  onRun: (item: PaletteItem, split: boolean) => void;
+}>(function PaletteRow({ item, idx, showGroupHeader, isSelected, onHoverIdx, onRun }) {
+  return (
+    <React.Fragment>
+      {showGroupHeader && (
+        <div className="px-2.5 pt-2 pb-1 text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
+          {item.group}
+        </div>
+      )}
+      <button
+        type="button"
+        onMouseEnter={() => onHoverIdx(idx)}
+        onClick={(e) => onRun(item, e.shiftKey)}
+        className={`w-full flex items-center justify-between gap-3 px-3 py-2 rounded-lg text-left transition-colors ${
+          isSelected
+            ? 'bg-white/[0.12] text-white'
+            : 'text-slate-300 hover:bg-white/[0.06]'
+        }`}
+      >
+        <span className="flex items-center gap-2.5 min-w-0">
+          <span className="shrink-0">{item.icon}</span>
+          <span className="min-w-0">
+            <span className="block text-[13.5px] font-medium truncate">{item.label}</span>
+            {item.subtitle && (
+              <span className="block text-[11.5px] text-slate-400 truncate">
+                {item.subtitle}
+              </span>
+            )}
+          </span>
+        </span>
+        {item.shortcut && (
+          <span className="text-[11px] font-mono text-slate-500 shrink-0 px-1.5 py-0.5 rounded bg-white/[0.05]">
+            {item.shortcut}
+          </span>
+        )}
+      </button>
+    </React.Fragment>
+  );
+});
+
 interface Props {
   open: boolean;
   onClose: () => void;
@@ -389,29 +440,55 @@ const CommandPaletteInner: React.FC<Props> = ({
     sessions,
   ]);
 
+  const indexedItems = useMemo<IndexedPaletteItem[]>(
+    () =>
+      items.map((item) => ({
+        item,
+        haystack: `${item.label} ${item.subtitle || ''} ${item.group} ${item.shortcut || ''}`.toLowerCase(),
+      })),
+    [items]
+  );
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return items.slice(0, 30);
     const terms = q.split(/\s+/);
-    return items
-      .filter((it) => {
-        const hay = `${it.label} ${it.subtitle || ''} ${it.group} ${it.shortcut || ''}`.toLowerCase();
-        return terms.every((t) => hay.includes(t));
-      })
-      .slice(0, 40);
-  }, [items, query]);
+    const matches: PaletteItem[] = [];
+    for (let i = 0; i < indexedItems.length; i++) {
+      const entry = indexedItems[i];
+      let ok = true;
+      for (let t = 0; t < terms.length; t++) {
+        if (!entry.haystack.includes(terms[t])) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        matches.push(entry.item);
+        if (matches.length >= 40) break;
+      }
+    }
+    return matches;
+  }, [items, indexedItems, query]);
 
   useEffect(() => {
     setSelectedIdx(0);
   }, [query]);
 
-  if (!open) return null;
+  const handleHoverIdx = React.useCallback((idx: number) => {
+    setSelectedIdx((prev) => (prev === idx ? prev : idx));
+  }, []);
 
-  const runItem = (item: PaletteItem | undefined, split = false) => {
-    if (!item) return;
-    onClose();
-    item.onSelect({ split });
-  };
+  const runItem = React.useCallback(
+    (item: PaletteItem | undefined, split = false) => {
+      if (!item) return;
+      onClose();
+      item.onSelect({ split });
+    },
+    [onClose]
+  );
+
+  if (!open) return null;
 
   return (
     <div
@@ -454,7 +531,7 @@ const CommandPaletteInner: React.FC<Props> = ({
           </kbd>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-2 space-y-1">
+        <div className="flex-1 overflow-y-auto composited-scroll p-2 space-y-1">
           {filtered.length === 0 ? (
             <div className="py-10 text-center text-[13.5px] text-slate-500">
               No matching commands or sessions.
@@ -462,42 +539,16 @@ const CommandPaletteInner: React.FC<Props> = ({
           ) : (
             filtered.map((item, idx) => {
               const prevGroup = idx > 0 ? filtered[idx - 1].group : null;
-              const isSelected = idx === selectedIdx;
               return (
-                <React.Fragment key={item.id}>
-                  {item.group !== prevGroup && (
-                    <div className="px-2.5 pt-2 pb-1 text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
-                      {item.group}
-                    </div>
-                  )}
-                  <button
-                    type="button"
-                    onMouseEnter={() => setSelectedIdx(idx)}
-                    onClick={(e) => runItem(item, e.shiftKey)}
-                    className={`w-full flex items-center justify-between gap-3 px-3 py-2 rounded-lg text-left transition-colors ${
-                      isSelected
-                        ? 'bg-white/[0.12] text-white'
-                        : 'text-slate-300 hover:bg-white/[0.06]'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2.5 min-w-0">
-                      <span className="shrink-0">{item.icon}</span>
-                      <span className="min-w-0">
-                        <span className="block text-[13.5px] font-medium truncate">{item.label}</span>
-                        {item.subtitle && (
-                          <span className="block text-[11.5px] text-slate-400 truncate">
-                            {item.subtitle}
-                          </span>
-                        )}
-                      </span>
-                    </span>
-                    {item.shortcut && (
-                      <span className="text-[11px] font-mono text-slate-500 shrink-0 px-1.5 py-0.5 rounded bg-white/[0.05]">
-                        {item.shortcut}
-                      </span>
-                    )}
-                  </button>
-                </React.Fragment>
+                <PaletteRow
+                  key={item.id}
+                  item={item}
+                  idx={idx}
+                  showGroupHeader={item.group !== prevGroup}
+                  isSelected={idx === selectedIdx}
+                  onHoverIdx={handleHoverIdx}
+                  onRun={runItem}
+                />
               );
             })
           )}

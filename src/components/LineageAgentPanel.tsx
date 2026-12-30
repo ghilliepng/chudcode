@@ -147,6 +147,7 @@ export interface LineageAgentPanelProps {
   onClearSession: () => Promise<void>;
   onAnnotateImage: (src: string, name?: string) => void;
   onCompareImage: (src: string, name?: string) => void;
+  onOpenLightbox?: (src: string, caption?: string, filePath?: string) => void;
 }
 
 const NOOP_SELECT_DRAFT = (_projectId: string | null) => {};
@@ -190,6 +191,7 @@ const LineageAgentPanelInner: React.FC<LineageAgentPanelProps> = ({
   onClearSession,
   onAnnotateImage,
   onCompareImage,
+  onOpenLightbox,
 }) => {
   const [widthPx, setWidthPx] = useState<number>(readInitialWidth);
   const [resizing, setResizing] = useState(false);
@@ -462,6 +464,7 @@ const LineageAgentPanelInner: React.FC<LineageAgentPanelProps> = ({
             onClearSession={onClearSession}
             onAnnotateImage={onAnnotateImage}
             onCompareImage={onCompareImage}
+            onOpenLightbox={onOpenLightbox}
             showSubagentActivity
             hideTopBar
             hideBackdrop

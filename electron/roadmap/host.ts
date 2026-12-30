@@ -78,24 +78,58 @@ function sample() {
   );
 }
 let last = sample();
+let nvidiaSmiMissing = false;
+const TELEMETRY_COALESCE_MS = 2000;
+const telemetryInFlight = new Map<string, Promise<Telemetry>>();
+const telemetryCache = new Map<string, { atMs: number; value: Telemetry }>();
 
-export async function telemetry(root: string): Promise<Telemetry> {
+export function telemetry(root: string): Promise<Telemetry> {
+  const key = root.toLowerCase();
+  const cached = telemetryCache.get(key);
+  if (cached && Date.now() - cached.atMs < TELEMETRY_COALESCE_MS) {
+    return Promise.resolve(cached.value);
+  }
+  const pending = telemetryInFlight.get(key);
+  if (pending) return pending;
+  const job = sampleTelemetry(root)
+    .then((value) => {
+      telemetryCache.set(key, { atMs: Date.now(), value });
+      return value;
+    })
+    .finally(() => telemetryInFlight.delete(key));
+  telemetryInFlight.set(key, job);
+  return job;
+}
+
+async function sampleTelemetry(root: string): Promise<Telemetry> {
   const s = sample(),
     cpu = Math.round(100 * (1 - (s.idle - last.idle) / Math.max(1, s.total - last.total)));
   last = s;
-  const disk = await statfs(root);
-  const probe = async (cmd: string, args: string[]) =>
+  const probe = (cmd: string, args: string[], markMissing?: () => void) =>
     run(cmd, args, { windowsHide: true, timeout: 4000 })
       .then((r) => r.stdout)
-      .catch(() => '');
-  const gpu = (await probe('nvidia-smi', ['--query-gpu=utilization.gpu,memory.free', '--format=csv,noheader,nounits']))
+      .catch((err) => {
+        if (markMissing && (err as NodeJS.ErrnoException | null)?.code === 'ENOENT') markMissing();
+        return '';
+      });
+  // Run disk stat, GPU query (skipped permanently after ENOENT), and process list in parallel.
+  const [disk, gpuOut, procOut] = await Promise.all([
+    statfs(root),
+    nvidiaSmiMissing
+      ? Promise.resolve('')
+      : probe('nvidia-smi', ['--query-gpu=utilization.gpu,memory.free', '--format=csv,noheader,nounits'], () => {
+          nvidiaSmiMissing = true;
+        }),
+    process.platform === 'win32'
+      ? probe('tasklist', ['/fo', 'csv', '/nh'])
+      : probe('ps', ['-A', '-o', 'comm=']),
+  ]);
+  const gpu = gpuOut
     .trim()
     .split(/\r?\n/)
     .map((row) => row.split(',').map(Number))
     .filter((row) => row.length === 2 && row.every(Number.isFinite));
-  const processes = (
-    process.platform === 'win32' ? await probe('tasklist', ['/fo', 'csv', '/nh']) : await probe('ps', ['-A', '-o', 'comm='])
-  )
+  const processes = procOut
     .split(/\r?\n/)
     .map((line) => line.split(',')[0]?.replaceAll('"', '') ?? '')
     .filter((n) => /^(unity|unrealeditor|blender|cl|clang|shadercompileworker|dotnet)(\.exe)?$/i.test(n));

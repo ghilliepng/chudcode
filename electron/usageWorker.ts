@@ -123,17 +123,14 @@ function normalizeAntigravityModel(raw: string): string {
   return raw.trim().replace(/-(low|medium|high|xhigh)$/i, '') || 'gemini-4-neon';
 }
 
-function computeCosts(
-  model: string,
-  provider: ProviderId,
+function computeCostsWithPrice(
+  p: ModelPriceEntry | null,
   inputTokens: number,
   outputTokens: number,
   cacheReadTokens: number,
-  cacheWriteTokens: number,
-  pricing: Record<string, ModelPriceEntry>
+  cacheWriteTokens: number
 ) {
-  const lower = model.toLowerCase();
-  if (provider === 'ollama' || lower.endsWith('-free') || lower.includes(':free')) {
+  if (!p) {
     return {
       inputCostUsd: 0,
       outputCostUsd: 0,
@@ -144,7 +141,6 @@ function computeCosts(
       priced: false,
     };
   }
-  const p = resolveModelPrice(model, provider, pricing);
   const inputCostUsd = (inputTokens / 1_000_000) * p.inputPerM;
   const outputCostUsd = (outputTokens / 1_000_000) * p.outputPerM;
   const cacheReadCostUsd = (cacheReadTokens / 1_000_000) * p.cacheReadPerM;
@@ -161,60 +157,221 @@ function computeCosts(
   };
 }
 
-function loadDiskCache(cachePath: string): DiskCacheFile {
+function makePriceResolver(pricing: Record<string, ModelPriceEntry>) {
+  const cache = new Map<string, ModelPriceEntry | null>();
+  return (model: string, provider: ProviderId): ModelPriceEntry | null => {
+    const key = `${provider}\0${model}`;
+    const hit = cache.get(key);
+    if (hit !== undefined) return hit;
+    const lower = model.toLowerCase();
+    const resolved =
+      provider === 'ollama' || lower.endsWith('-free') || lower.includes(':free')
+        ? null
+        : resolveModelPrice(model, provider, pricing);
+    cache.set(key, resolved);
+    return resolved;
+  };
+}
+
+function changesSidecarPath(cachePath: string): string {
+  return `${cachePath}.changes`;
+}
+
+function loadDiskCache(cachePath: string): {
+  cache: DiskCacheFile;
+  hasBaseFile: boolean;
+  changesBytes: number;
+  changesEntries: number;
+} {
+  let cache: DiskCacheFile = { version: CACHE_VERSION, files: {} };
+  let hasBaseFile = false;
   try {
     if (fs.existsSync(cachePath)) {
       const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as DiskCacheFile;
       if (parsed && parsed.version === CACHE_VERSION && parsed.files) {
-        return parsed;
+        cache = parsed;
+        hasBaseFile = true;
       }
     }
   } catch {
     // start fresh
   }
-  return { version: CACHE_VERSION, files: {} };
+  let changesBytes = 0;
+  let changesEntries = 0;
+  const sidecar = changesSidecarPath(cachePath);
+  if (hasBaseFile && fs.existsSync(sidecar)) {
+    try {
+      const raw = fs.readFileSync(sidecar, 'utf8');
+      changesBytes = Buffer.byteLength(raw, 'utf8');
+      for (const line of raw.split('\n')) {
+        if (!line) continue;
+        try {
+          const op = JSON.parse(line) as { k?: string; v?: CachedFileEntry; d?: 1 };
+          if (!op || typeof op.k !== 'string') continue;
+          if (op.d === 1) {
+            delete cache.files[op.k];
+            changesEntries++;
+          } else if (op.v && typeof op.v === 'object') {
+            cache.files[op.k] = op.v;
+            changesEntries++;
+          }
+        } catch {
+          // Ignore a truncated trailing NDJSON line from an interrupted append.
+        }
+      }
+    } catch {
+      // ignore unreadable sidecar
+    }
+  }
+  return { cache, hasBaseFile, changesBytes, changesEntries };
 }
 
 /**
  * The cache stays in memory between runs (this worker is long-lived), so a run no longer re-reads and
- * re-parses a 20+ MB JSON file. It is written back at most every few minutes (the first run writes at once).
+ * re-parses a 30+ MB JSON file. Timed saves append only modified/deleted file entries to a small
+ * `.changes` NDJSON sidecar instead of rewriting the full base file; explicit `flush` (idle stop /
+ * quit) or large sidecars compact atomically back into `usage-cache.json`.
  */
 const CACHE_SAVE_MIN_INTERVAL_MS = 3 * 60_000;
-const memo: { path: string; cache: DiskCacheFile; dirty: boolean; lastSaveAt: number; timer: NodeJS.Timeout | null } = {
+const CHANGES_COMPACT_MAX_BYTES = 4 * 1024 * 1024;
+const CHANGES_COMPACT_MAX_ENTRIES = 150;
+
+interface DedupedCacheEntry {
+  prov: ProviderId;
+  fileEntry: CachedFileEntry;
+  r: CachedMsgRecord;
+}
+
+const memo: {
+  path: string;
+  cache: DiskCacheFile;
+  hasBaseFile: boolean;
+  dirty: boolean;
+  pendingChanged: Set<string>;
+  pendingDeleted: Set<string>;
+  changesBytes: number;
+  changesEntries: number;
+  lastSaveAt: number;
+  timer: NodeJS.Timeout | null;
+  revision: number;
+  dedupedRevision: number;
+  dedupedCutoffBucket: number;
+  dedupedEntries: DedupedCacheEntry[];
+} = {
   path: '',
   cache: { version: CACHE_VERSION, files: {} },
+  hasBaseFile: false,
   dirty: false,
+  pendingChanged: new Set(),
+  pendingDeleted: new Set(),
+  changesBytes: 0,
+  changesEntries: 0,
   lastSaveAt: 0,
   timer: null,
+  revision: 0,
+  dedupedRevision: -1,
+  dedupedCutoffBucket: -1,
+  dedupedEntries: [],
 };
 
 function getDiskCache(cachePath: string): DiskCacheFile {
   if (memo.path !== cachePath) {
+    const loaded = loadDiskCache(cachePath);
     memo.path = cachePath;
-    memo.cache = loadDiskCache(cachePath);
+    memo.cache = loaded.cache;
+    memo.hasBaseFile = loaded.hasBaseFile;
+    memo.changesBytes = loaded.changesBytes;
+    memo.changesEntries = loaded.changesEntries;
     memo.dirty = false;
+    memo.pendingChanged.clear();
+    memo.pendingDeleted.clear();
     memo.lastSaveAt = 0;
+    memo.revision++;
+    memo.dedupedRevision = -1;
+    memo.dedupedEntries = [];
     if (memo.timer) clearTimeout(memo.timer);
     memo.timer = null;
   }
   return memo.cache;
 }
 
-async function flushDiskCache(): Promise<void> {
+async function persistIncrementalOrCompact(forceCompact: boolean): Promise<void> {
   if (memo.timer) clearTimeout(memo.timer);
   memo.timer = null;
-  if (!memo.dirty || !memo.path) return;
+  if (!memo.path) return;
+  const hasPending = memo.dirty || memo.pendingChanged.size > 0 || memo.pendingDeleted.size > 0;
+  if (!hasPending && (!forceCompact || memo.changesEntries === 0)) return;
+
+  const shouldCompact =
+    forceCompact ||
+    !memo.hasBaseFile ||
+    memo.changesBytes >= CHANGES_COMPACT_MAX_BYTES ||
+    memo.changesEntries + memo.pendingChanged.size + memo.pendingDeleted.size >= CHANGES_COMPACT_MAX_ENTRIES;
+
   memo.dirty = false;
   memo.lastSaveAt = Date.now();
-  await saveDiskCache(memo.path, memo.cache);
+
+  if (shouldCompact) {
+    memo.pendingChanged.clear();
+    memo.pendingDeleted.clear();
+    await saveDiskCache(memo.path, memo.cache);
+    memo.hasBaseFile = true;
+    memo.changesBytes = 0;
+    memo.changesEntries = 0;
+    await fsp.rm(changesSidecarPath(memo.path), { force: true }).catch(() => {});
+    return;
+  }
+
+  const lines: string[] = [];
+  for (const k of memo.pendingChanged) {
+    const v = memo.cache.files[k];
+    if (v) lines.push(JSON.stringify({ k, v }));
+  }
+  for (const k of memo.pendingDeleted) {
+    if (!memo.cache.files[k]) lines.push(JSON.stringify({ k, d: 1 }));
+  }
+  memo.pendingChanged.clear();
+  memo.pendingDeleted.clear();
+  if (lines.length === 0) return;
+
+  const chunk = `${lines.join('\n')}\n`;
+  try {
+    await fsp.appendFile(changesSidecarPath(memo.path), chunk, 'utf8');
+    memo.changesBytes += Buffer.byteLength(chunk, 'utf8');
+    memo.changesEntries += lines.length;
+  } catch {
+    // Fall back to full atomic write if sidecar append fails.
+    await saveDiskCache(memo.path, memo.cache);
+    memo.hasBaseFile = true;
+    memo.changesBytes = 0;
+    memo.changesEntries = 0;
+    await fsp.rm(changesSidecarPath(memo.path), { force: true }).catch(() => {});
+  }
 }
 
-function noteDiskCacheChanged(): Promise<void> {
+async function flushDiskCache(): Promise<void> {
+  await persistIncrementalOrCompact(true);
+}
+
+function noteDiskCacheChanged(changedKeys: Iterable<string>, deletedKeys: Iterable<string>): Promise<void> {
   memo.dirty = true;
+  memo.revision++;
+  for (const k of changedKeys) {
+    memo.pendingChanged.add(k);
+    memo.pendingDeleted.delete(k);
+  }
+  for (const k of deletedKeys) {
+    memo.pendingDeleted.add(k);
+    memo.pendingChanged.delete(k);
+  }
   const wait = memo.lastSaveAt + CACHE_SAVE_MIN_INTERVAL_MS - Date.now();
-  if (wait <= 0) return flushDiskCache();
+  if (wait <= 0) {
+    // First write on a brand-new cache (no base file yet) writes the base file immediately;
+    // subsequent periodic writes append only the delta to `.changes`.
+    return persistIncrementalOrCompact(!memo.hasBaseFile);
+  }
   if (!memo.timer) {
-    memo.timer = setTimeout(() => void flushDiskCache(), wait);
+    memo.timer = setTimeout(() => void persistIncrementalOrCompact(false), wait);
     memo.timer.unref?.();
   }
   return Promise.resolve();
@@ -661,8 +818,9 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
     jobs.push({ kind: 'codex', ...f });
   }
 
-  // 4. Process uncached/modified files in parallel batches of 16 (saturates SSD I/O cleanly!)
-  // Few at a time: each read is chunked, but several 300 MB transcripts at once still add up.
+  // 4. Process uncached/modified files in parallel batches of 4 (each read is chunked)
+  const changedFileKeys: string[] = [];
+  const deletedFileKeys: string[] = [];
   const BATCH_SIZE = 4;
   for (let i = 0; i < jobs.length; i += BATCH_SIZE) {
     const batch = jobs.slice(i, i + BATCH_SIZE);
@@ -677,7 +835,9 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
       })
     );
     for (let j = 0; j < batch.length; j++) {
-      diskCache.files[batch[j].filePath] = results[j];
+      const fp = batch[j].filePath;
+      diskCache.files[fp] = results[j];
+      changedFileKeys.push(fp);
       cacheDirty = true;
     }
   }
@@ -686,95 +846,46 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
   for (const key of Object.keys(diskCache.files)) {
     if (!activeFilePaths.has(key)) {
       delete diskCache.files[key];
+      deletedFileKeys.push(key);
       cacheDirty = true;
     }
   }
   if (cacheDirty) {
-    await noteDiskCacheChanged();
+    await noteDiskCacheChanged(changedFileKeys, deletedFileKeys);
   }
 
-  interface UnifiedRec {
-    timestamp: number;
-    provider: ProviderId;
-    model: string;
-    sessionKey: string;
-    projectKey: string;
-    projectName: string;
-    inputTokens: number;
-    outputTokens: number;
-    cacheReadTokens: number;
-    cacheWriteTokens: number;
-    inputCostUsd: number;
-    outputCostUsd: number;
-    cacheReadCostUsd: number;
-    cacheWriteCostUsd: number;
-    cacheSavingsUsd: number;
-    totalCostUsd: number;
-    priced: boolean;
-  }
-
-  const allRecords: UnifiedRec[] = [];
-
-  // Global cross-file deduplication by message.id
-  const globalDeduped = new Map<
-    string,
-    { prov: ProviderId; fileEntry: CachedFileEntry; r: CachedMsgRecord }
-  >();
-  for (const fileEntry of Object.values(diskCache.files)) {
-    const prov: ProviderId = fileEntry.provider || 'claude';
-    for (const r of fileEntry.records) {
-      if (r.ts < cutoff90d) continue;
-      const gKey = `${prov}:${r.mid}`;
-      const prev = globalDeduped.get(gKey);
-      if (!prev || r.outTok > prev.r.outTok) {
-        globalDeduped.set(gKey, { prov, fileEntry, r });
+  // Build (or reuse across unchanged cache revisions) the cross-file deduplicated record list.
+  // Rebuilding uses per-provider Maps keyed by `r.mid` directly (avoiding 190k+ `${prov}:${mid}` strings).
+  const cutoffBucket = Math.floor(cutoff90d / 3_600_000);
+  if (memo.dedupedRevision !== memo.revision || memo.dedupedCutoffBucket !== cutoffBucket) {
+    const byProv = new Map<ProviderId, Map<string, DedupedCacheEntry>>();
+    for (const fileEntry of Object.values(diskCache.files)) {
+      const prov: ProviderId = fileEntry.provider || 'claude';
+      let map = byProv.get(prov);
+      if (!map) {
+        map = new Map();
+        byProv.set(prov, map);
+      }
+      const recs = fileEntry.records;
+      for (let i = 0; i < recs.length; i++) {
+        const r = recs[i];
+        if (r.ts < cutoff90d) continue;
+        const prev = map.get(r.mid);
+        if (!prev || r.outTok > prev.r.outTok) {
+          map.set(r.mid, { prov, fileEntry, r });
+        }
       }
     }
+    const deduped: DedupedCacheEntry[] = [];
+    for (const map of byProv.values()) {
+      for (const entry of map.values()) deduped.push(entry);
+    }
+    memo.dedupedEntries = deduped;
+    memo.dedupedRevision = memo.revision;
+    memo.dedupedCutoffBucket = cutoffBucket;
   }
 
-  for (const { prov, fileEntry, r } of globalDeduped.values()) {
-    const costs = computeCosts(r.model, prov, r.inTok, r.outTok, r.crTok, r.cwTok, pricing);
-    allRecords.push({
-      timestamp: r.ts,
-      provider: prov,
-      model: r.model,
-      sessionKey: `${prov}:${r.sid}`,
-      projectKey: fileEntry.projectKey,
-      projectName: fileEntry.projectName,
-      inputTokens: r.inTok,
-      outputTokens: r.outTok,
-      cacheReadTokens: r.crTok,
-      cacheWriteTokens: r.cwTok,
-      ...costs,
-    });
-  }
-
-  for (const e of selectLiveLedger(liveLedger)) {
-    if (e.timestamp < cutoff90d) continue;
-    const prov: ProviderId = e.provider === 'gemini' ? 'antigravity' : e.provider;
-    const costs = computeCosts(
-      e.model,
-      prov,
-      e.inputTokens,
-      e.outputTokens,
-      e.cacheReadTokens,
-      e.cacheWriteTokens,
-      pricing
-    );
-    allRecords.push({
-      timestamp: e.timestamp,
-      provider: prov,
-      model: e.model,
-      sessionKey: e.sessionKey,
-      projectKey: e.projectKey,
-      projectName: e.projectName,
-      inputTokens: e.inputTokens,
-      outputTokens: e.outputTokens,
-      cacheReadTokens: e.cacheReadTokens,
-      cacheWriteTokens: e.cacheWriteTokens,
-      ...costs,
-    });
-  }
+  const resolvePrice = makePriceResolver(pricing);
 
   const timeframeMs =
     req.timeframe === '24h'
@@ -785,22 +896,136 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
           ? 30 * 24 * 60 * 60 * 1000
           : 90 * 24 * 60 * 60 * 1000;
   const windowStart = now - timeframeMs;
+  const fiveHoursMs = 5 * 60 * 60 * 1000;
+  const recent5hFloor = now - fiveHoursMs;
+  const codexFrom = now - CODEX_EVENT_DAYS * 24 * 60 * 60 * 1000;
+
+  // Precompute time bucket boundaries (DST-safe exact local hours/days) so inner loop does zero
+  // `new Date(ts)` or string-formatting allocations per record.
+  interface BucketSlot extends UsageTimeBucket {
+    sessionSet: Set<string>;
+    startMs: number;
+    endMs: number;
+  }
+  const bucketSlots: BucketSlot[] = [];
+
+  if (req.timeframe === '24h') {
+    const startHour = new Date(now - 23 * 3600 * 1000);
+    startHour.setMinutes(0, 0, 0);
+    for (let h = 0; h < 24; h++) {
+      const startMs = startHour.getTime() + h * 3600 * 1000;
+      const d = new Date(startMs);
+      const key = `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}-${d.getHours()}`;
+      const label = d.toLocaleTimeString('en-US', { hour: 'numeric' });
+      bucketSlots.push({
+        key,
+        label,
+        timestamp: startMs,
+        sessions: 0,
+        totalCostUsd: 0,
+        totalTokens: 0,
+        byProviderCost: { claude: 0, antigravity: 0, gemini: 0, ollama: 0, codex: 0 },
+        byProviderTokens: { claude: 0, antigravity: 0, gemini: 0, ollama: 0, codex: 0 },
+        sessionSet: new Set(),
+        startMs,
+        endMs: startMs + 3600 * 1000,
+      });
+    }
+  } else {
+    const daysCount = req.timeframe === '7d' ? 7 : req.timeframe === '30d' ? 30 : 90;
+    const startDay = new Date(now);
+    startDay.setHours(0, 0, 0, 0);
+    startDay.setDate(startDay.getDate() - (daysCount - 1));
+    for (let i = 0; i < daysCount; i++) {
+      const d = new Date(startDay);
+      d.setDate(startDay.getDate() + i);
+      const dNext = new Date(startDay);
+      dNext.setDate(startDay.getDate() + i + 1);
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+        d.getDate()
+      ).padStart(2, '0')}`;
+      const label = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }).toUpperCase();
+      bucketSlots.push({
+        key,
+        label,
+        timestamp: d.getTime(),
+        sessions: 0,
+        totalCostUsd: 0,
+        totalTokens: 0,
+        byProviderCost: { claude: 0, antigravity: 0, gemini: 0, ollama: 0, codex: 0 },
+        byProviderTokens: { claude: 0, antigravity: 0, gemini: 0, ollama: 0, codex: 0 },
+        sessionSet: new Set(),
+        startMs: d.getTime(),
+        endMs: dNext.getTime(),
+      });
+    }
+  }
+  const firstBucketStart = bucketSlots.length > 0 ? bucketSlots[0].startMs : 0;
+  const lastBucketEnd = bucketSlots.length > 0 ? bucketSlots[bucketSlots.length - 1].endMs : 0;
+
+  const findBucket = (ts: number): BucketSlot | undefined => {
+    if (ts < firstBucketStart || ts >= lastBucketEnd) return undefined;
+    let lo = 0;
+    let hi = bucketSlots.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const slot = bucketSlots[mid];
+      if (ts < slot.startMs) hi = mid - 1;
+      else if (ts >= slot.endMs) lo = mid + 1;
+      else return slot;
+    }
+    return undefined;
+  };
+
+  // Precompute limit-window metadata for Claude and Antigravity so the single pass computes them directly.
+  const nowDate = new Date(now);
+  interface LimitAccum {
+    prov: ProviderId;
+    cfg: ProviderBudgetConfig;
+    winStart: number;
+    nextReset: number;
+    winUsedUsd: number;
+    winUsedTok: number;
+    fableUsedUsd: number;
+    fableUsedTok: number;
+    fableCount: number;
+    allTimestamps: number[];
+    recent5h: Array<{ ts: number; costUsd: number; tok: number }>;
+  }
+  const limitAccumByProv = new Map<ProviderId, LimitAccum>();
+  for (const prov of ['claude', 'antigravity'] as ProviderId[]) {
+    if (req.providerFilter !== 'all' && req.providerFilter !== prov) continue;
+    const cfg = budgets[prov];
+    const configured = getWindowStartAndNextReset(cfg, nowDate);
+    const claudeReset = payload.claudeWeeklyResetAt;
+    const realReset =
+      prov === 'claude' && cfg.windowType === 'weekly' && claudeReset && claudeReset > now ? claudeReset : undefined;
+    const winStart = realReset ? realReset - 7 * 24 * 60 * 60 * 1000 : configured.windowStart;
+    const nextReset = realReset ?? configured.nextReset;
+    limitAccumByProv.set(prov, {
+      prov,
+      cfg,
+      winStart,
+      nextReset,
+      winUsedUsd: 0,
+      winUsedTok: 0,
+      fableUsedUsd: 0,
+      fableUsedTok: 0,
+      fableCount: 0,
+      allTimestamps: [],
+      recent5h: [],
+    });
+  }
+
+  const agyMarks = payload.agyMarks || [];
+  const agyMarkSums = agyMarks.length > 0 ? new Float64Array(agyMarks.length) : null;
+  let agyMinMark = Infinity;
+  for (let i = 0; i < agyMarks.length; i++) {
+    if (agyMarks[i] < agyMinMark) agyMinMark = agyMarks[i];
+  }
+  const codexEvs: [number, number][] = [];
 
   const projMap = new Map<string, string>();
-  for (const r of allRecords) {
-    if (!projMap.has(r.projectKey)) projMap.set(r.projectKey, r.projectName);
-  }
-  const availableProjects = Array.from(projMap.entries())
-    .map(([key, name]) => ({ key, name: payload.projectNames?.[key] || name }))
-    .sort((a, b) => a.name.localeCompare(b.name));
-
-  const filtered = allRecords.filter((r) => {
-    if (r.timestamp < windowStart) return false;
-    if (req.providerFilter !== 'all' && r.provider !== req.providerFilter) return false;
-    if (req.projectFilter !== 'all' && r.projectKey !== req.projectFilter) return false;
-    return true;
-  });
-
   const allSessions = new Set<string>();
   let totalCostUsd = 0;
   let uncachedInput = 0;
@@ -816,104 +1041,140 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
     { model: string; provider: ProviderId; costUsd: number; tokens: number; priced: boolean }
   >();
 
-  const bucketMap = new Map<string, UsageTimeBucket & { sessionSet: Set<string> }>();
-  const bucketKeys: string[] = [];
+  const processRecord = (
+    ts: number,
+    prov: ProviderId,
+    model: string,
+    sessionKey: string,
+    projectKey: string,
+    projectName: string,
+    inTok: number,
+    outTok: number,
+    crTok: number,
+    cwTok: number
+  ) => {
+    if (!projMap.has(projectKey)) projMap.set(projectKey, projectName);
 
-  if (req.timeframe === '24h') {
-    const startHour = new Date(now - 23 * 3600 * 1000);
-    startHour.setMinutes(0, 0, 0);
-    for (let h = 0; h < 24; h++) {
-      const d = new Date(startHour.getTime() + h * 3600 * 1000);
-      const key = `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}-${d.getHours()}`;
-      const label = d.toLocaleTimeString('en-US', { hour: 'numeric' });
-      bucketKeys.push(key);
-      bucketMap.set(key, {
-        key,
-        label,
-        timestamp: d.getTime(),
-        sessions: 0,
-        totalCostUsd: 0,
-        totalTokens: 0,
-        byProviderCost: { claude: 0, antigravity: 0, gemini: 0, ollama: 0, codex: 0 },
-        byProviderTokens: { claude: 0, antigravity: 0, gemini: 0, ollama: 0, codex: 0 },
-        sessionSet: new Set(),
-      });
+    const tok = inTok + outTok + crTok + cwTok;
+    if (prov === 'codex' && ts >= codexFrom) {
+      codexEvs.push([ts, tok]);
     }
-  } else {
-    const daysCount = req.timeframe === '7d' ? 7 : req.timeframe === '30d' ? 30 : 90;
-    const startDay = new Date(now);
-    startDay.setHours(0, 0, 0, 0);
-    startDay.setDate(startDay.getDate() - (daysCount - 1));
-    for (let i = 0; i < daysCount; i++) {
-      const d = new Date(startDay);
-      d.setDate(startDay.getDate() + i);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
-        d.getDate()
-      ).padStart(2, '0')}`;
-      const label = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }).toUpperCase();
-      bucketKeys.push(key);
-      bucketMap.set(key, {
-        key,
-        label,
-        timestamp: d.getTime(),
-        sessions: 0,
-        totalCostUsd: 0,
-        totalTokens: 0,
-        byProviderCost: { claude: 0, antigravity: 0, gemini: 0, ollama: 0, codex: 0 },
-        byProviderTokens: { claude: 0, antigravity: 0, gemini: 0, ollama: 0, codex: 0 },
-        sessionSet: new Set(),
-      });
+
+    const inTimeframe =
+      ts >= windowStart &&
+      (req.providerFilter === 'all' || prov === req.providerFilter) &&
+      (req.projectFilter === 'all' || projectKey === req.projectFilter);
+
+    const lim = limitAccumByProv.get(prov);
+    if (lim) lim.allTimestamps.push(ts);
+
+    const needsLimWin = lim !== undefined && ts >= lim.winStart;
+    const needsLim5h = lim !== undefined && ts >= recent5hFloor;
+    const needsAgyMarks = agyMarkSums !== null && prov === 'antigravity' && ts >= agyMinMark;
+
+    if (!inTimeframe && !needsLimWin && !needsLim5h && !needsAgyMarks) return;
+
+    const costs = computeCostsWithPrice(resolvePrice(model, prov), inTok, outTok, crTok, cwTok);
+
+    if (inTimeframe) {
+      allSessions.add(sessionKey);
+      totalCostUsd += costs.totalCostUsd;
+      uncachedInput += inTok;
+      cachedInput += crTok;
+      cacheWrite += cwTok;
+      output += outTok;
+      cacheSavingsUsd += costs.cacheSavingsUsd;
+      costByType.input += costs.inputCostUsd;
+      costByType.cacheRead += costs.cacheReadCostUsd;
+      costByType.cacheWrite += costs.cacheWriteCostUsd;
+      costByType.output += costs.outputCostUsd;
+
+      let pa = provAgg.get(prov);
+      if (!pa) {
+        pa = { sessions: new Set(), costUsd: 0, tokens: 0 };
+        provAgg.set(prov, pa);
+      }
+      pa.sessions.add(sessionKey);
+      pa.costUsd += costs.totalCostUsd;
+      pa.tokens += tok;
+
+      const mKey = `${prov}:${model}`;
+      let ma = modelAgg.get(mKey);
+      if (!ma) {
+        ma = { model, provider: prov, costUsd: 0, tokens: 0, priced: costs.priced };
+        modelAgg.set(mKey, ma);
+      }
+      ma.costUsd += costs.totalCostUsd;
+      ma.tokens += tok;
+
+      const bucket = findBucket(ts);
+      if (bucket) {
+        bucket.sessionSet.add(sessionKey);
+        bucket.totalCostUsd += costs.totalCostUsd;
+        bucket.totalTokens += tok;
+        bucket.byProviderCost[prov] += costs.totalCostUsd;
+        bucket.byProviderTokens[prov] += tok;
+      }
     }
+
+    if (needsLimWin && lim) {
+      lim.winUsedUsd += costs.totalCostUsd;
+      lim.winUsedTok += tok;
+      if (prov === 'claude' && model.toLowerCase().includes('fable')) {
+        lim.fableUsedUsd += costs.totalCostUsd;
+        lim.fableUsedTok += tok;
+        lim.fableCount++;
+      }
+    }
+    if (needsLim5h && lim) {
+      lim.recent5h.push({ ts, costUsd: costs.totalCostUsd, tok });
+    }
+    if (needsAgyMarks && agyMarkSums) {
+      for (let i = 0; i < agyMarks.length; i++) {
+        if (ts >= agyMarks[i]) agyMarkSums[i] += costs.totalCostUsd;
+      }
+    }
+  };
+
+  // Single streaming pass over cached deduped records (zero intermediate UnifiedRec allocations).
+  const dedupedEntries = memo.dedupedEntries;
+  for (let i = 0; i < dedupedEntries.length; i++) {
+    const { prov, fileEntry, r } = dedupedEntries[i];
+    if (r.ts < cutoff90d) continue;
+    processRecord(
+      r.ts,
+      prov,
+      r.model,
+      `${prov}:${r.sid}`,
+      fileEntry.projectKey,
+      fileEntry.projectName,
+      r.inTok,
+      r.outTok,
+      r.crTok,
+      r.cwTok
+    );
   }
 
-  for (const r of filtered) {
-    const tok = r.inputTokens + r.outputTokens + r.cacheReadTokens + r.cacheWriteTokens;
-    allSessions.add(r.sessionKey);
-    totalCostUsd += r.totalCostUsd;
-    uncachedInput += r.inputTokens;
-    cachedInput += r.cacheReadTokens;
-    cacheWrite += r.cacheWriteTokens;
-    output += r.outputTokens;
-    cacheSavingsUsd += r.cacheSavingsUsd;
-    costByType.input += r.inputCostUsd;
-    costByType.cacheRead += r.cacheReadCostUsd;
-    costByType.cacheWrite += r.cacheWriteCostUsd;
-    costByType.output += r.outputCostUsd;
-
-    const pa = provAgg.get(r.provider) || { sessions: new Set(), costUsd: 0, tokens: 0 };
-    pa.sessions.add(r.sessionKey);
-    pa.costUsd += r.totalCostUsd;
-    pa.tokens += tok;
-    provAgg.set(r.provider, pa);
-
-    const mKey = `${r.provider}:${r.model}`;
-    const ma = modelAgg.get(mKey) || {
-      model: r.model,
-      provider: r.provider,
-      costUsd: 0,
-      tokens: 0,
-      priced: r.priced,
-    };
-    ma.costUsd += r.totalCostUsd;
-    ma.tokens += tok;
-    modelAgg.set(mKey, ma);
-
-    const d = new Date(r.timestamp);
-    const bKey =
-      req.timeframe === '24h'
-        ? `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}-${d.getHours()}`
-        : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
-            d.getDate()
-          ).padStart(2, '0')}`;
-    const bucket = bucketMap.get(bKey);
-    if (bucket) {
-      bucket.sessionSet.add(r.sessionKey);
-      bucket.totalCostUsd += r.totalCostUsd;
-      bucket.totalTokens += tok;
-      bucket.byProviderCost[r.provider] += r.totalCostUsd;
-      bucket.byProviderTokens[r.provider] += tok;
-    }
+  for (const e of selectLiveLedger(liveLedger)) {
+    if (e.timestamp < cutoff90d) continue;
+    const prov: ProviderId = e.provider === 'gemini' ? 'antigravity' : e.provider;
+    processRecord(
+      e.timestamp,
+      prov,
+      e.model,
+      e.sessionKey,
+      e.projectKey,
+      e.projectName,
+      e.inputTokens,
+      e.outputTokens,
+      e.cacheReadTokens,
+      e.cacheWriteTokens
+    );
   }
+
+  const availableProjects = Array.from(projMap.entries())
+    .map(([key, name]) => ({ key, name: payload.projectNames?.[key] || name }))
+    .sort((a, b) => a.name.localeCompare(b.name));
 
   const processedTokens = uncachedInput + cachedInput + cacheWrite + output;
 
@@ -935,19 +1196,16 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
     .filter((p) => (p.provider !== 'ollama' && p.provider !== 'codex') || p.sessions > 0)
     .sort((a, b) => b.costUsd - a.costUsd);
 
-  const series: UsageTimeBucket[] = bucketKeys.map((k) => {
-    const b = bucketMap.get(k)!;
-    return {
-      key: b.key,
-      label: b.label,
-      timestamp: b.timestamp,
-      sessions: b.sessionSet.size,
-      totalCostUsd: b.totalCostUsd,
-      totalTokens: b.totalTokens,
-      byProviderCost: b.byProviderCost,
-      byProviderTokens: b.byProviderTokens,
-    };
-  });
+  const series: UsageTimeBucket[] = bucketSlots.map((b) => ({
+    key: b.key,
+    label: b.label,
+    timestamp: b.timestamp,
+    sessions: b.sessionSet.size,
+    totalCostUsd: b.totalCostUsd,
+    totalTokens: b.totalTokens,
+    byProviderCost: b.byProviderCost,
+    byProviderTokens: b.byProviderTokens,
+  }));
 
   const models: UsageModelBreakdown[] = Array.from(modelAgg.values())
     .map((m) => ({
@@ -960,30 +1218,36 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
   // Limit bars from local spend. Claude's stay marked as estimates until the main process puts Claude
   // Code's own reading on them.
   const limits: UsageLimitBar[] = [];
-  const nowDate = new Date(now);
-  const fiveHoursMs = 5 * 60 * 60 * 1000;
-
   for (const prov of ['claude', 'antigravity'] as ProviderId[]) {
-    if (req.providerFilter !== 'all' && req.providerFilter !== prov) continue;
-    const cfg = budgets[prov];
-    const provRecords = allRecords.filter((r) => r.provider === prov);
+    const lim = limitAccumByProv.get(prov);
+    if (!lim) continue;
+    const { cfg, winStart, nextReset } = lim;
 
-    // True anchored 5-hour session cycle (walks chronologically: each new message after previous 5h cycle ends starts a fresh 5h window)
-    const sortedProv = [...provRecords].sort((a, b) => a.timestamp - b.timestamp);
+    // True anchored 5-hour session cycle using fast native Float64Array numeric sort.
     let cycleStart = 0;
-    for (const r of sortedProv) {
-      if (cycleStart === 0 || r.timestamp >= cycleStart + fiveHoursMs) {
-        cycleStart = r.timestamp;
+    if (lim.allTimestamps.length > 0) {
+      const tsArr = Float64Array.from(lim.allTimestamps);
+      tsArr.sort();
+      for (let i = 0; i < tsArr.length; i++) {
+        const ts = tsArr[i];
+        if (cycleStart === 0 || ts >= cycleStart + fiveHoursMs) {
+          cycleStart = ts;
+        }
       }
     }
     const cycleActive = cycleStart > 0 && cycleStart + fiveHoursMs > now;
-    const recent5h = cycleActive ? sortedProv.filter((r) => r.timestamp >= cycleStart) : [];
+    let sessionUsedUsd = 0;
+    let sessionUsedTok = 0;
+    if (cycleActive) {
+      for (let i = 0; i < lim.recent5h.length; i++) {
+        const item = lim.recent5h[i];
+        if (item.ts >= cycleStart) {
+          sessionUsedUsd += item.costUsd;
+          sessionUsedTok += item.tok;
+        }
+      }
+    }
     const sessionResetInMs = cycleActive ? Math.max(0, cycleStart + fiveHoursMs - now) : 0;
-    const sessionUsedUsd = recent5h.reduce((s, r) => s + r.totalCostUsd, 0);
-    const sessionUsedTok = recent5h.reduce(
-      (s, r) => s + r.inputTokens + r.outputTokens + r.cacheReadTokens + r.cacheWriteTokens,
-      0
-    );
     const sessionCap = cfg.sessionCapUsd || Math.max(15, Math.round(cfg.budgetCapUsd * 0.15));
 
     limits.push({
@@ -1001,21 +1265,7 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
       rateLimitMessage: cfg.rateLimitMessage,
     });
 
-    // Main Weekly or Monthly window
-    const configured = getWindowStartAndNextReset(cfg, nowDate);
-    // Claude's real weekly reset beats the one typed into Settings
-    const claudeReset = payload.claudeWeeklyResetAt;
-    const realReset =
-      prov === 'claude' && cfg.windowType === 'weekly' && claudeReset && claudeReset > now ? claudeReset : undefined;
-    const winStart = realReset ? realReset - 7 * 24 * 60 * 60 * 1000 : configured.windowStart;
-    const nextReset = realReset ?? configured.nextReset;
     const winDur = Math.max(1, nextReset - winStart);
-    const winRecs = provRecords.filter((r) => r.timestamp >= winStart);
-    const winUsedUsd = winRecs.reduce((s, r) => s + r.totalCostUsd, 0);
-    const winUsedTok = winRecs.reduce(
-      (s, r) => s + r.inputTokens + r.outputTokens + r.cacheReadTokens + r.cacheWriteTokens,
-      0
-    );
     const winPaceLeft = Math.max(0, Math.min(100, ((nextReset - now) / winDur) * 100));
 
     limits.push({
@@ -1023,44 +1273,36 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
       provider: prov,
       label: cfg.windowType === 'weekly' ? 'Weekly' : 'Monthly',
       pctLeft: cfg.rateLimitMessage
-        ? Math.min(1, Math.max(0, (1 - winUsedUsd / Math.max(1, cfg.budgetCapUsd)) * 100))
-        : Math.max(0, Math.min(100, (1 - winUsedUsd / Math.max(1, cfg.budgetCapUsd)) * 100)),
+        ? Math.min(1, Math.max(0, (1 - lim.winUsedUsd / Math.max(1, cfg.budgetCapUsd)) * 100))
+        : Math.max(0, Math.min(100, (1 - lim.winUsedUsd / Math.max(1, cfg.budgetCapUsd)) * 100)),
       paceLeftPct: winPaceLeft,
-      usedUsd: winUsedUsd,
+      usedUsd: lim.winUsedUsd,
       capUsd: cfg.budgetCapUsd,
-      usedTokens: winUsedTok,
+      usedTokens: lim.winUsedTok,
       resetInMs: Math.max(0, nextReset - now),
       resetAt: nextReset,
       ...(prov === 'claude' ? { estimated: true } : {}),
       rateLimitMessage: cfg.rateLimitMessage,
     });
 
-    if (prov === 'claude') {
-      const fableRecs = winRecs.filter((r) => r.model.toLowerCase().includes('fable'));
-      // Only synthesize a local Fable estimate when there is actual local Fable usage;
-      // do not assume Fable shares the general weekly reset timestamp.
-      if (fableRecs.length > 0) {
-        const fableUsedUsd = fableRecs.reduce((s, r) => s + r.totalCostUsd, 0);
-        const fableUsedTok = fableRecs.reduce(
-          (s, r) => s + r.inputTokens + r.outputTokens + r.cacheReadTokens + r.cacheWriteTokens,
-          0
-        );
-        const fableCap = cfg.subModelCapUsd || 300;
-        limits.push({
-          id: 'claude:fable',
-          provider: 'claude',
-          label: 'Weekly · Fable',
-          pctLeft: Math.max(0, Math.min(100, (1 - fableUsedUsd / Math.max(1, fableCap)) * 100)),
-          paceLeftPct: 100,
-          usedUsd: fableUsedUsd,
-          capUsd: fableCap,
-          usedTokens: fableUsedTok,
-          resetInMs: 0,
-          estimated: true,
-        });
-      }
+    if (prov === 'claude' && lim.fableCount > 0) {
+      const fableCap = cfg.subModelCapUsd || 300;
+      limits.push({
+        id: 'claude:fable',
+        provider: 'claude',
+        label: 'Weekly · Fable',
+        pctLeft: Math.max(0, Math.min(100, (1 - lim.fableUsedUsd / Math.max(1, fableCap)) * 100)),
+        paceLeftPct: 100,
+        usedUsd: lim.fableUsedUsd,
+        capUsd: fableCap,
+        usedTokens: lim.fableUsedTok,
+        resetInMs: 0,
+        estimated: true,
+      });
     }
   }
+
+  codexEvs.sort((a, b) => a[0] - b[0]);
 
   return {
     timeframe: req.timeframe,
@@ -1080,12 +1322,10 @@ async function runAnalytics(payload: WorkerPayload): Promise<UsageAnalyticsRespo
     series,
     models,
     limits,
-    codexTokenEvents: codexEvents(allRecords, now),
-    agyUsedSince: (payload.agyMarks || []).map((at) => ({
+    codexTokenEvents: codexEvs,
+    agyUsedSince: agyMarks.map((at, idx) => ({
       at,
-      usedUsd: allRecords
-        .filter((r) => r.provider === 'antigravity' && r.timestamp >= at)
-        .reduce((sum, r) => sum + r.totalCostUsd, 0),
+      usedUsd: agyMarkSums ? agyMarkSums[idx] : 0,
     })),
   };
 }

@@ -645,7 +645,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
       }`}
     >
       <div
-        className={`overflow-y-auto px-4 py-3 flex flex-col text-[13px] ${
+        className={`overflow-y-auto composited-scroll px-4 py-3 flex flex-col text-[13px] ${
           isResting ? 'min-h-[min(39vh,420px)] justify-between gap-2' : 'space-y-2.5'
         }`}
       >

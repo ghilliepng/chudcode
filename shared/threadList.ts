@@ -343,8 +343,12 @@ export function threadRaisedHandWhileSnoozed(
   ctx: { readonly hasPendingConfirm?: boolean; readonly unreadState?: UnreadBadgeState } = {}
 ): boolean {
   if (ctx.hasPendingConfirm) return true;
-  if (s.status === 'rate_limited') return true;
   const snoozedAt = s.snoozedAt ?? null;
+  if (s.status === 'rate_limited') {
+    // An already-limited thread can be deliberately snoozed; only a new limit wakes it.
+    const limitAt = Math.max(s.autoResume?.limitedAt ?? 0, s.lastRunCompletedAt ?? 0, s.lastMessageAt ?? 0) || s.updatedAt || 0;
+    if (snoozedAt === null || limitAt > snoozedAt) return true;
+  }
   if (ctx.unreadState === 'needs_input') {
     const msgAt = s.lastRunCompletedAt || s.lastMessageAt || s.updatedAt || 0;
     if (snoozedAt === null || msgAt > snoozedAt) return true;
@@ -828,6 +832,8 @@ export interface PartitionThreadListInput {
   readonly descendantConfirmSessionIds?: ReadonlySet<string>;
   readonly descendantRunningSessionIds?: ReadonlySet<string>;
   readonly descendantAttnByParent?: ReadonlyMap<string, 'confirm' | 'needs_input' | 'finished'>;
+  /** Optional precomputed summary from `computeDescendantRunSummary(sessions)` to avoid recomputing it. */
+  readonly descendantRunSummary?: DescendantRunSummary;
   readonly isWorking?: (s: Session) => boolean;
   readonly observedReturnAt?: (s: Session) => number | undefined;
 }
@@ -844,7 +850,7 @@ export interface ThreadListPartition {
 }
 
 export function partitionThreadList(input: PartitionThreadListInput): ThreadListPartition {
-  const descendantRuns = computeDescendantRunSummary(input.sessions);
+  const descendantRuns = input.descendantRunSummary ?? computeDescendantRunSummary(input.sessions);
   const scoped = input.scopedProjectIds && input.scopedProjectIds.size > 0 ? input.scopedProjectIds : null;
 
   // Top-level visible threads (mirrors Sidebar.tsx visibility: skips inline subagents, archived and nested child sessions)

@@ -57,6 +57,12 @@ function formatBytes(bytes: number): string {
 
 /** Code lines rendered at first (one DOM row each); more on request. */
 const CODE_ROWS_CHUNK = 1500;
+/** Single lines longer than this (e.g. minified bundles) skip regex syntax tokenization to avoid freezes. */
+const LONG_LINE_HIGHLIGHT_CAP = 10_000;
+
+function escapePlainHtml(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
 
 export const FileViewerPane: React.FC<Props> = ({
   filePath,
@@ -120,19 +126,29 @@ export const FileViewerPane: React.FC<Props> = ({
     }
   }, [loading, data?.highlightLine, mdRawMode]);
 
-  const codeLines = useMemo(() => {
-    if (!data?.content) return [];
-    const ext = data.ext.replace(/^\./, '').toLowerCase();
-    const highlighted = highlightCode(data.content, ext);
-    return highlighted.split('\n');
-  }, [data?.content, data?.ext]);
+  const rawLines = useMemo(() => (data?.content ? data.content.split('\n') : []), [data?.content]);
 
-  // Code rows are rebuilt only when the file or highlighted line changes, not on every re-render
+  // Code rows are rebuilt only when the visible slice or highlighted line changes; only the
+  // rendered slice is syntax-highlighted (never an entire 15k-line file upfront), and minified
+  // mega-lines fall back to plain escaped text so regex highlighting never stalls the renderer.
   const highlightLine = data?.highlightLine;
   const shownRows = Math.max(rowLimit, highlightLine ? highlightLine + 200 : 0);
+  const visibleHighlightedLines = useMemo(() => {
+    if (rawLines.length === 0) return [];
+    const ext = (data?.ext || '').replace(/^\./, '').toLowerCase();
+    const slice = rawLines.slice(0, shownRows);
+    const hasMegaLine = slice.some((l) => l.length > LONG_LINE_HIGHLIGHT_CAP);
+    if (!hasMegaLine) {
+      return highlightCode(slice.join('\n'), ext).split('\n');
+    }
+    return slice.map((line) =>
+      line.length > LONG_LINE_HIGHLIGHT_CAP ? escapePlainHtml(line) : highlightCode(line, ext)
+    );
+  }, [rawLines, data?.ext, shownRows]);
+
   const codeRows = useMemo(
     () =>
-      codeLines.slice(0, shownRows).map((lineHtml, idx) => {
+      visibleHighlightedLines.map((lineHtml, idx) => {
         const lineNo = idx + 1;
         const isHighlighted = highlightLine === lineNo;
         return (
@@ -153,7 +169,7 @@ export const FileViewerPane: React.FC<Props> = ({
           </div>
         );
       }),
-    [codeLines, highlightLine, shownRows]
+    [visibleHighlightedLines, highlightLine]
   );
 
   const stepVideoFrame = (deltaFrames: number) => {
@@ -349,7 +365,7 @@ export const FileViewerPane: React.FC<Props> = ({
       {/* Body */}
       <div
         className={`flex-1 min-h-0 flex flex-col ${
-          data?.kind === 'model3d' || data?.kind === 'image' ? 'overflow-hidden' : 'overflow-auto'
+          data?.kind === 'model3d' || data?.kind === 'image' ? 'overflow-hidden' : 'overflow-auto composited-scroll'
         }`}
       >
         {loading ? (
@@ -517,18 +533,18 @@ export const FileViewerPane: React.FC<Props> = ({
         ) : (
           <div className="font-mono text-[12.5px] leading-[1.6] py-3">
             {codeRows}
-            {codeLines.length > shownRows && (
+            {rawLines.length > shownRows && (
               <div className="flex justify-center gap-2 py-3 font-sans">
                 <button
                   type="button"
                   onClick={() => setRowLimit(shownRows + CODE_ROWS_CHUNK)}
                   className="px-3 py-1 rounded-full bg-white/[0.07] hover:bg-white/[0.13] border border-white/[0.1] text-[12px] text-slate-300"
                 >
-                  Show {Math.min(CODE_ROWS_CHUNK, codeLines.length - shownRows)} more lines ({codeLines.length - shownRows} left)
+                  Show {Math.min(CODE_ROWS_CHUNK, rawLines.length - shownRows)} more lines ({rawLines.length - shownRows} left)
                 </button>
                 <button
                   type="button"
-                  onClick={() => setRowLimit(codeLines.length)}
+                  onClick={() => setRowLimit(rawLines.length)}
                   className="px-3 py-1 rounded-full bg-white/[0.07] hover:bg-white/[0.13] border border-white/[0.1] text-[12px] text-slate-300"
                 >
                   Show all

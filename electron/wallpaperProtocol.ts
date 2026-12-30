@@ -31,10 +31,16 @@ export function createWallpaperRequestHandler(currentFile: () => string | null):
     } catch {
       return new Response(null, { status: 404 });
     }
+    let isVersioned = false;
+    try {
+      isVersioned = Boolean(new URL(req.url).searchParams.get('v'));
+    } catch {
+      isVersioned = false;
+    }
     const headers: Record<string, string> = {
       'access-control-allow-origin': '*',
       'accept-ranges': 'bytes',
-      'cache-control': 'no-store',
+      'cache-control': isVersioned ? 'private, max-age=3600' : 'no-store',
       'content-type': type,
     };
     // Videos are read in ranges, so seeking doesn't load the whole file.

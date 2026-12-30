@@ -1,4 +1,6 @@
 import { memo, useEffect, useRef } from 'react';
+import { scheduleAfterPaint } from '../utils/afterPaint';
+import { isWindowHidden, subscribeWindowVisibility } from '../utils/windowVisibility';
 
 const MAX_RELOADS = 3;
 const RELOAD_DELAY_MS = 1000;
@@ -32,14 +34,30 @@ export const WallpaperVideo = memo(function WallpaperVideo({ url, opacity, onFai
     let reloadTimer: number | undefined;
     let idle = false;
     let idleTimer: number | undefined;
+    let cancelResume: (() => void) | null = null;
     let disposed = false;
 
-    const syncPlayback = () => {
-      if (idle || document.visibilityState === 'hidden') el.pause();
-      else void el.play().catch(() => {}); // load failures arrive through 'error'
+    const syncPlayback = (deferResume = false) => {
+      cancelResume?.();
+      cancelResume = null;
+      if (idle || isWindowHidden()) {
+        el.pause();
+        return;
+      }
+      if (deferResume) {
+        cancelResume = scheduleAfterPaint(() => {
+          cancelResume = null;
+          if (!disposed && !idle && !isWindowHidden()) {
+            void el.play().catch(() => {}); // load failures arrive through 'error'
+          }
+        }, 40);
+        return;
+      }
+      void el.play().catch(() => {}); // load failures arrive through 'error'
     };
+    const onVisibilityChange = () => syncPlayback(true);
     const checkIdle = async () => {
-      if (document.visibilityState !== 'hidden') {
+      if (!isWindowHidden()) {
         const seconds = await window.commandDeck.getSystemIdleSeconds().catch(() => 0);
         if (disposed) return;
         const nowIdle = seconds >= IDLE_PAUSE_S;
@@ -74,7 +92,7 @@ export const WallpaperVideo = memo(function WallpaperVideo({ url, opacity, onFai
     el.addEventListener('playing', onPlaying);
     el.addEventListener('loadedmetadata', onMetadata);
     el.addEventListener('error', onError);
-    document.addEventListener('visibilitychange', syncPlayback);
+    const unsubVis = subscribeWindowVisibility(onVisibilityChange);
     el.muted = true;
     el.src = url;
     syncPlayback();
@@ -82,9 +100,10 @@ export const WallpaperVideo = memo(function WallpaperVideo({ url, opacity, onFai
 
     return () => {
       disposed = true;
+      cancelResume?.();
       window.clearTimeout(idleTimer);
       window.clearTimeout(reloadTimer);
-      document.removeEventListener('visibilitychange', syncPlayback);
+      unsubVis();
       el.removeEventListener('playing', onPlaying);
       el.removeEventListener('loadedmetadata', onMetadata);
       el.removeEventListener('error', onError);

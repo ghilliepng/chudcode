@@ -79,6 +79,46 @@ function stripLegacySettings(settings: Record<string, unknown>): void {
 
 const STORAGE_VERSION = 2;
 
+export const FAST_LOAD_MAX_MESSAGES = 44;
+export const FAST_LOAD_MIN_MESSAGES = 8;
+export const FAST_LOAD_MAX_TOOLS = 900;
+
+/**
+ * Slices a bounded recent tail of a large session for instant Phase-1 rendering on cold open.
+ * Small/medium sessions pass through untouched (`partial: false`). Large sessions snap back to a
+ * user-message boundary when possible so the top rendered turn is never split in half.
+ */
+export function sliceRecentTailMessages(
+  messages: ChatMessage[],
+  opts?: { maxMessages?: number; minMessages?: number; maxTools?: number }
+): { messages: ChatMessage[]; partial: boolean } {
+  if (!Array.isArray(messages) || messages.length === 0) return { messages: messages || [], partial: false };
+  const maxMessages = opts?.maxMessages ?? FAST_LOAD_MAX_MESSAGES;
+  const minMessages = opts?.minMessages ?? FAST_LOAD_MIN_MESSAGES;
+  const maxTools = opts?.maxTools ?? FAST_LOAD_MAX_TOOLS;
+  let totalTools = 0;
+  for (let i = 0; i < messages.length; i++) totalTools += messages[i]?.tools?.length || 0;
+  if (messages.length <= maxMessages && totalTools <= maxTools) {
+    return { messages, partial: false };
+  }
+  let count = 0;
+  let tools = 0;
+  let start = messages.length;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    const mTools = m?.tools?.length || 0;
+    if (count >= minMessages && (count >= maxMessages || tools + mTools > maxTools)) break;
+    start = i;
+    count++;
+    tools += mTools;
+  }
+  if (start > 0 && messages[start]?.role !== 'user' && messages[start - 1]?.role === 'user') {
+    start--;
+  }
+  if (start <= 0) return { messages, partial: false };
+  return { messages: messages.slice(start), partial: true };
+}
+
 function safeSessionFilename(sessionId: string): string {
   const safe = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
   if (safe === sessionId && safe.length > 0 && safe.length <= 128) return `${safe}.json`;
@@ -203,9 +243,54 @@ interface PersistedStateV2 extends AppStateSnapshot {
   deletedImportIds?: string[];
 }
 
+/** Fast approximate character/byte weight of a loaded session's messages when file size isn't cached. */
+function estimateMessagesApproxBytes(msgs: ChatMessage[] | undefined): number {
+  if (!Array.isArray(msgs) || msgs.length === 0) return 0;
+  let total = 0;
+  for (const m of msgs) {
+    if (!m) continue;
+    total += 256 + (m.content?.length || 0) + (m.thinking?.length || 0);
+    if (Array.isArray(m.tools)) {
+      for (const t of m.tools) {
+        total += 128 + (t?.inputPreview?.length || 0) + (t?.outputPreview?.length || 0);
+      }
+    }
+    if (Array.isArray(m.blocks)) {
+      for (const b of m.blocks) {
+        if (b && 'text' in b && typeof b.text === 'string') total += b.text.length;
+      }
+    }
+  }
+  return total;
+}
+
+export interface EvictIdleSessionsOptions {
+  /** Session IDs that must not be evicted (e.g. watched roots and their subtrees). */
+  protectedIds?: ReadonlySet<string>;
+  /** Maximum number of non-empty loaded sessions to retain in memory (default 16). */
+  maxLoadedSessions?: number;
+  /** Maximum approximate serialized byte footprint of retained sessions (default 48 MB). */
+  maxLoadedBytes?: number;
+  /** Minimum idle time since last access before a session can be evicted (default 2 min). */
+  minIdleMs?: number;
+  /** Clock override for deterministic tests. */
+  nowMs?: number;
+}
+
+export interface EvictIdleSessionsResult {
+  evictedIds: string[];
+  freedBytes: number;
+  retainedCount: number;
+  retainedBytes: number;
+}
+
+const DEFAULT_MAX_LOADED_SESSIONS = 16;
+const DEFAULT_MAX_LOADED_BYTES = 48 * 1024 * 1024;
+const DEFAULT_EVICT_MIN_IDLE_MS = 2 * 60_000;
+
 /** Outcome of reading `sessions/<id>.json`. Only unparseable JSON counts as corruption. */
 type SessionFileRead =
-  | { kind: 'ok'; messages: ChatMessage[] }
+  | { kind: 'ok'; messages: ChatMessage[]; rawLength: number }
   | { kind: 'missing' }
   | { kind: 'corrupt' }
   | { kind: 'ioerror'; error: unknown };
@@ -249,6 +334,12 @@ export class LocalStore {
   private sessionBusyCheck: ((sessionId: string) => boolean) | null = null;
   /** Session IDs whose `messages` are currently loaded in memory (others stay on disk until accessed). */
   private loadedMessageSessions = new Set<string>();
+  /** Last access timestamp (ms) for LRU eviction of idle loaded sessions. */
+  private sessionLastAccessedAt = new Map<string, number>();
+  /** Approximate serialized byte size of loaded sessions (updated on disk read/write). */
+  private sessionLoadedBytes = new Map<string, number>();
+  /** Deduplicates concurrent async disk reads for the same session. */
+  private loadingSessionPromises = new Map<string, Promise<Session>>();
   /** Session IDs explicitly marked dirty for per-session file persistence. */
   private dirtySessionIds = new Set<string>();
   /** Last saved messages signature per session ID so untouched sessions are never rewritten. */
@@ -336,12 +427,14 @@ export class LocalStore {
     const tmp = `${target}.tmp`;
     let fd: number | null = null;
     try {
+      const text = JSON.stringify(messages);
       fd = fs.openSync(tmp, 'w');
-      writeAllSync(fd, JSON.stringify(messages));
+      writeAllSync(fd, text);
       fs.closeSync(fd);
       fd = null;
       fs.renameSync(tmp, target);
       this.fileBackedSessions.add(sessionId);
+      this.sessionLoadedBytes.set(sessionId, text.length);
     } catch (err) {
       if (fd !== null) {
         try {
@@ -395,6 +488,7 @@ export class LocalStore {
         const t1 = performance.now();
         fs.renameSync(tmp, target);
         this.fileBackedSessions.add(sessionId);
+        this.sessionLoadedBytes.set(sessionId, text.length);
         busy += performance.now() - t1;
       } else {
         fs.rmSync(tmp, { force: true });
@@ -471,6 +565,8 @@ export class LocalStore {
           // If writing the sidecar failed, keep messages in memory so nothing is lost.
           console.error(`[store] migrating session ${s.id} failed:`, err);
           this.loadedMessageSessions.add(s.id);
+    this.sessionLastAccessedAt.set(s.id, Date.now());
+    this.sessionLoadedBytes.delete(s.id);
           this.dirtySessionIds.add(s.id);
           s.messagesLoaded = true;
         }
@@ -481,6 +577,8 @@ export class LocalStore {
         s.messagesLoaded = false;
       } else {
         this.loadedMessageSessions.add(s.id);
+    this.sessionLastAccessedAt.set(s.id, Date.now());
+    this.sessionLoadedBytes.delete(s.id);
         this.unverifiedEmptySessions.add(s.id);
         s.messagesLoaded = true;
       }
@@ -698,7 +796,7 @@ export class LocalStore {
       if (!(err instanceof SyntaxError)) return { kind: 'ioerror', error: err };
       parsed = undefined;
     }
-    if (Array.isArray(parsed)) return { kind: 'ok', messages: parsed as ChatMessage[] };
+    if (Array.isArray(parsed)) return { kind: 'ok', messages: parsed as ChatMessage[], rawLength: raw.length };
     // Corrupt: keep the bytes somewhere before anything can overwrite them.
     const kept = `${file}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
     try {
@@ -722,6 +820,7 @@ export class LocalStore {
     if (!session || !session.id) return session;
     if (this.loadedMessageSessions.has(session.id)) {
       if (session.messagesLoaded === false) session.messagesLoaded = true;
+      this.sessionLastAccessedAt.set(session.id, Date.now());
       return session;
     }
     // Messages may already be in memory (pushed onto the snapshot, or added after a failed read):
@@ -735,9 +834,11 @@ export class LocalStore {
       return session;
     }
     this.loadedMessageSessions.add(session.id);
+    this.sessionLastAccessedAt.set(session.id, Date.now());
     this.unverifiedEmptySessions.delete(session.id);
     if (read.kind === 'ok') {
       this.fileBackedSessions.add(session.id);
+      this.sessionLoadedBytes.set(session.id, read.rawLength);
       const msgs = mergeSessionMessages(read.messages, pending);
       const externalized = externalizeMessageImages(this.dataDir, msgs);
       session.messages = msgs;
@@ -758,6 +859,99 @@ export class LocalStore {
     if (pending.length > 0) this.dirtySessionIds.add(session.id);
     else this.savedMessageSig.set(session.id, sessionMessagesSignature(session));
     return session;
+  }
+
+  /** Async counterpart to `readSessionFile` so cold opens never stall the main thread on disk I/O. */
+  private async readSessionFileAsync(sessionId: string): Promise<SessionFileRead> {
+    const file = this.sessionFilePath(sessionId);
+    let raw: string;
+    try {
+      raw = await fs.promises.readFile(file, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { kind: 'missing' };
+      console.error(`[store] session file ${file} could not be read (will retry):`, err);
+      return { kind: 'ioerror', error: err };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) return { kind: 'ioerror', error: err };
+      parsed = undefined;
+    }
+    if (Array.isArray(parsed)) return { kind: 'ok', messages: parsed as ChatMessage[], rawLength: raw.length };
+    const kept = `${file}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+    try {
+      await fs.promises.rename(file, kept);
+    } catch {
+      try {
+        await fs.promises.copyFile(file, kept);
+        await fs.promises.rm(file, { force: true });
+      } catch (err) {
+        console.error(`[store] session file ${file} is unreadable and could not be moved aside:`, err);
+        return { kind: 'ioerror', error: err };
+      }
+    }
+    console.error(`[store] session file ${file} was not valid JSON; kept it as ${kept}`);
+    return { kind: 'corrupt' };
+  }
+
+  /** Non-blocking counterpart to `ensureSessionMessages`, with in-flight read deduplication. */
+  async ensureSessionMessagesAsync(session: Session): Promise<Session> {
+    if (!session || !session.id) return session;
+    if (this.loadedMessageSessions.has(session.id)) {
+      if (session.messagesLoaded === false) session.messagesLoaded = true;
+      this.sessionLastAccessedAt.set(session.id, Date.now());
+      return session;
+    }
+    const existing = this.loadingSessionPromises.get(session.id);
+    if (existing) return existing;
+    const p = (async () => {
+      const read = await this.readSessionFileAsync(session.id);
+      // An intervening synchronous load/send may have already populated this session.
+      if (this.loadedMessageSessions.has(session.id)) {
+        if (session.messagesLoaded === false) session.messagesLoaded = true;
+        this.sessionLastAccessedAt.set(session.id, Date.now());
+        return session;
+      }
+      const pending = Array.isArray(session.messages) ? session.messages : [];
+      if (read.kind === 'ioerror') {
+        session.messagesLoaded = false;
+        if (pending.length > 0) this.retrySaveLater(session.id);
+        return session;
+      }
+      this.loadedMessageSessions.add(session.id);
+      this.sessionLastAccessedAt.set(session.id, Date.now());
+      this.unverifiedEmptySessions.delete(session.id);
+      if (read.kind === 'ok') {
+        this.fileBackedSessions.add(session.id);
+        this.sessionLoadedBytes.set(session.id, read.rawLength);
+        const msgs = mergeSessionMessages(read.messages, pending);
+        const externalized = externalizeMessageImages(this.dataDir, msgs);
+        session.messages = msgs;
+        session.messagesLoaded = true;
+        syncSessionMetadata(session);
+        if (externalized || pending.length > 0) {
+          this.dirtySessionIds.add(session.id);
+          this.scheduleSave();
+        } else {
+          this.savedMessageSig.set(session.id, sessionMessagesSignature(session));
+        }
+        return session;
+      }
+      session.messages = pending;
+      session.messagesLoaded = true;
+      syncSessionMetadata(session);
+      if (pending.length > 0) this.dirtySessionIds.add(session.id);
+      else this.savedMessageSig.set(session.id, sessionMessagesSignature(session));
+      return session;
+    })().finally(() => {
+      if (this.loadingSessionPromises.get(session.id) === p) {
+        this.loadingSessionPromises.delete(session.id);
+      }
+    });
+    this.loadingSessionPromises.set(session.id, p);
+    return p;
   }
 
   private retryTimer: NodeJS.Timeout | null = null;
@@ -781,18 +975,130 @@ export class LocalStore {
   markSessionDirty(sessionId: string): void {
     if (!sessionId) return;
     this.dirtySessionIds.add(sessionId);
+    this.sessionLastAccessedAt.set(sessionId, Date.now());
   }
 
-  /** Builds a lightweight session header (messages stripped) for disk index or renderer startup. */
-  private toSessionSummary(s: Session, includeMessagesLoadedFlag: boolean): Session {
+  /** Updates the LRU access timestamp for one or more sessions without loading them from disk. */
+  touchSessions(sessionIds: Iterable<string>, nowMs = Date.now()): void {
+    for (const id of sessionIds) {
+      if (id && this.loadedMessageSessions.has(id)) {
+        this.sessionLastAccessedAt.set(id, nowMs);
+      }
+    }
+  }
+
+  /** Expands a set of session IDs to include all of their descendants (header-only, no disk reads). */
+  collectSubtreeIds(rootIds: Iterable<string>): Set<string> {
+    const out = new Set<string>();
+    for (const id of rootIds) if (id) out.add(id);
+    if (out.size === 0) return out;
+    let added = true;
+    while (added) {
+      added = false;
+      for (const s of this.state.sessions) {
+        if (s && s.parentId && out.has(s.parentId) && !out.has(s.id)) {
+          out.add(s.id);
+          added = true;
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Losslessly evicts idle, clean, file-backed session message arrays from main-process RAM once the
+   * loaded set exceeds `maxLoadedSessions` or `maxLoadedBytes`. Evicted sessions keep all header
+   * metadata and reload transparently from `sessions/<id>.json` on next access.
+   */
+  evictIdleSessions(opts?: EvictIdleSessionsOptions): EvictIdleSessionsResult {
+    const maxLoadedSessions = opts?.maxLoadedSessions ?? DEFAULT_MAX_LOADED_SESSIONS;
+    const maxLoadedBytes = opts?.maxLoadedBytes ?? DEFAULT_MAX_LOADED_BYTES;
+    const minIdleMs = opts?.minIdleMs ?? DEFAULT_EVICT_MIN_IDLE_MS;
+    const nowMs = opts?.nowMs ?? Date.now();
+
+    const loadedNonEmpty: Array<{ session: Session; bytes: number }> = [];
+    let retainedBytes = 0;
+    for (const s of this.state.sessions) {
+      if (!s || !s.id || !this.loadedMessageSessions.has(s.id)) continue;
+      if (!Array.isArray(s.messages) || s.messages.length === 0) continue;
+      const bytes = this.sessionLoadedBytes.get(s.id) ?? estimateMessagesApproxBytes(s.messages);
+      loadedNonEmpty.push({ session: s, bytes });
+      retainedBytes += bytes;
+    }
+    let retainedCount = loadedNonEmpty.length;
+    if (this.writing || (retainedCount <= maxLoadedSessions && retainedBytes <= maxLoadedBytes)) {
+      return { evictedIds: [], freedBytes: 0, retainedCount, retainedBytes };
+    }
+
+    // Protect caller-pinned IDs plus every running/busy session and its ancestors & descendants.
+    const protectedSet = new Set<string>(opts?.protectedIds ?? []);
+    const byId = new Map<string, Session>();
+    for (const s of this.state.sessions) if (s?.id) byId.set(s.id, s);
+    const activeSeeds: string[] = [];
+    for (const s of this.state.sessions) {
+      if (!s?.id) continue;
+      if (s.status === 'running' || this.sessionBusyCheck?.(s.id)) {
+        activeSeeds.push(s.id);
+        let cur: Session | undefined = s;
+        let depth = 0;
+        while (cur?.parentId && depth++ < 32) {
+          protectedSet.add(cur.parentId);
+          cur = byId.get(cur.parentId);
+        }
+      }
+    }
+    for (const id of this.collectSubtreeIds(activeSeeds)) protectedSet.add(id);
+
+    const candidates: Array<{ session: Session; bytes: number; lastAccessedAt: number }> = [];
+    for (const { session: s, bytes } of loadedNonEmpty) {
+      if (protectedSet.has(s.id)) continue;
+      if (!this.fileBackedSessions.has(s.id)) continue;
+      if (this.unverifiedEmptySessions.has(s.id)) continue;
+      if (this.dirtySessionIds.has(s.id)) continue;
+      if (this.loadingSessionPromises.has(s.id)) continue;
+      // Signature check guarantees zero direct in-memory mutations since the last verified save.
+      if (this.savedMessageSig.get(s.id) !== sessionMessagesSignature(s)) continue;
+      const lastAccessedAt = this.sessionLastAccessedAt.get(s.id) ?? 0;
+      if (nowMs - lastAccessedAt < minIdleMs) continue;
+      candidates.push({ session: s, bytes, lastAccessedAt });
+    }
+
+    // Oldest-accessed first; tie-break by largest footprint so heavy idle chats free RAM first.
+    candidates.sort((a, b) => a.lastAccessedAt - b.lastAccessedAt || b.bytes - a.bytes);
+
+    const evictedIds: string[] = [];
+    let freedBytes = 0;
+    for (const c of candidates) {
+      if (retainedCount <= maxLoadedSessions && retainedBytes <= maxLoadedBytes) break;
+      const s = c.session;
+      syncSessionMetadata(s);
+      s.messages = [];
+      s.messagesLoaded = false;
+      this.loadedMessageSessions.delete(s.id);
+      this.savedMessageSig.delete(s.id);
+      this.sessionLastAccessedAt.delete(s.id);
+      this.sessionLoadedBytes.delete(s.id);
+      retainedCount--;
+      retainedBytes -= c.bytes;
+      freedBytes += c.bytes;
+      evictedIds.push(s.id);
+    }
+
+    return { evictedIds, freedBytes, retainedCount, retainedBytes };
+  }
+
+  /** Builds a lightweight session header (messages stripped) for disk index or renderer summaries. */
+  toSessionSummary(s: Session, includeMessagesLoadedFlag: boolean): Session {
     if (!s || typeof s !== 'object') return s;
-    if (this.loadedMessageSessions.has(s.id)) {
+    if (this.loadedMessageSessions.has(s.id) || (Array.isArray(s.messages) && s.messages.length > 0)) {
       syncSessionMetadata(s);
     }
     const summary: Session = {
       ...s,
       messages: [],
     };
+    delete summary.messagesStale;
+    delete summary.messagesPartial;
     if (includeMessagesLoadedFlag) {
       // Only a loaded session can be reported as loaded-and-empty; anything else the renderer loads.
       summary.messagesLoaded = s.messageCount === 0 && this.loadedMessageSessions.has(s.id);
@@ -1129,6 +1435,101 @@ export class LocalStore {
     return out;
   }
 
+  /** Collects a session and all descendant session objects without loading their message files yet. */
+  private collectSubtreeSummaries(sessionId: string): Session[] {
+    const root = this.getSessionSummary(sessionId);
+    if (!root) return [];
+    const out: Session[] = [root];
+    const seen = new Set<string>([root.id]);
+    let added = true;
+    while (added) {
+      added = false;
+      for (const s of this.state.sessions) {
+        if (s && s.parentId && seen.has(s.parentId) && !seen.has(s.id)) {
+          seen.add(s.id);
+          out.push(s);
+          added = true;
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Fast Phase-1 cold open: asynchronously loads ONLY the root session and, when huge, returns a
+   * recent tail slice (`messagesPartial: true`) so the renderer shows the latest messages right
+   * away while Phase 2 hydrates the full root history and descendant subagents in the background.
+   */
+  async getSessionFastAsync(sessionId: string): Promise<{ sessions: Session[]; complete: boolean }> {
+    const subtree = this.collectSubtreeSummaries(sessionId);
+    if (subtree.length === 0) return { sessions: [], complete: true };
+    const root = await this.ensureSessionMessagesAsync(subtree[0]!);
+    if (root.messagesLoaded === false) return { sessions: [root], complete: true };
+    const hasUnloadedDescendant = subtree.slice(1).some((s) => !this.loadedMessageSessions.has(s.id));
+    const tail = sliceRecentTailMessages(root.messages);
+    if (!tail.partial && !hasUnloadedDescendant) {
+      return { sessions: subtree, complete: true };
+    }
+    const fastRoot: Session = tail.partial
+      ? { ...root, messages: tail.messages, messagesLoaded: true, messagesPartial: true }
+      : root;
+    return { sessions: [fastRoot], complete: false };
+  }
+
+  /** Async version of `getSessionWithDescendants` with bounded disk concurrency and event-loop yields. */
+  async getSessionWithDescendantsAsync(sessionId: string, concurrency = 4): Promise<Session[]> {
+    const subtree = this.collectSubtreeSummaries(sessionId);
+    if (subtree.length === 0) return [];
+    await this.ensureSessionMessagesAsync(subtree[0]!);
+    const descendants = subtree.slice(1).filter((s) => !this.loadedMessageSessions.has(s.id));
+    const batchSize = Math.max(1, concurrency);
+    for (let i = 0; i < descendants.length; i += batchSize) {
+      const batch = descendants.slice(i, i + batchSize);
+      await Promise.all(batch.map((s) => this.ensureSessionMessagesAsync(s)));
+      if (i + batchSize < descendants.length) {
+        await new Promise<void>((r) => setImmediate(r));
+      }
+    }
+    return subtree;
+  }
+
+  /**
+   * Bounded cold-start prefetch: warms the top N most recently active root sessions into main-process
+   * memory asynchronously right after startup so the user's first click hits RAM (0 ms disk/parse).
+   */
+  async prefetchRecentSessions(opts?: { maxSessions?: number; maxTotalBytes?: number }): Promise<number> {
+    const maxSessions = opts?.maxSessions ?? 5;
+    const maxTotalBytes = opts?.maxTotalBytes ?? 24 * 1024 * 1024;
+    if (maxSessions <= 0 || maxTotalBytes <= 0) return 0;
+    const candidates = this.state.sessions
+      .filter((s) => s && !s.parentId && !s.archived && !this.loadedMessageSessions.has(s.id))
+      .sort(
+        (a, b) =>
+          Math.max(b.lastMessageAt || 0, b.updatedAt || 0, b.createdAt || 0) -
+          Math.max(a.lastMessageAt || 0, a.updatedAt || 0, a.createdAt || 0)
+      );
+    let loaded = 0;
+    let totalBytes = 0;
+    for (const s of candidates) {
+      if (loaded >= maxSessions) break;
+      if (this.loadedMessageSessions.has(s.id)) continue;
+      let size = 0;
+      try {
+        const st = await fs.promises.stat(this.sessionFilePath(s.id));
+        if (!st.isFile()) continue;
+        size = st.size;
+      } catch {
+        continue;
+      }
+      if (size > maxTotalBytes || (loaded > 0 && totalBytes + size > maxTotalBytes)) continue;
+      await this.ensureSessionMessagesAsync(s);
+      totalBytes += size;
+      loaded++;
+      await new Promise<void>((r) => setImmediate(r));
+    }
+    return loaded;
+  }
+
   getSettings(): AppSettings {
     return this.state.settings;
   }
@@ -1279,6 +1680,8 @@ export class LocalStore {
   private forgetSession(s: Session, tombstone: boolean): void {
     const id = s.id;
     this.loadedMessageSessions.delete(id);
+    this.sessionLastAccessedAt.delete(id);
+    this.sessionLoadedBytes.delete(id);
     this.dirtySessionIds.delete(id);
     this.savedMessageSig.delete(id);
     this.unverifiedEmptySessions.delete(id);
@@ -1393,6 +1796,7 @@ export class LocalStore {
     };
     this.state.sessions.unshift(session);
     this.loadedMessageSessions.add(session.id);
+    this.sessionLastAccessedAt.set(session.id, now);
     this.savedMessageSig.set(session.id, sessionMessagesSignature(session));
     this.scheduleSave();
     return session;
@@ -1441,6 +1845,8 @@ export class LocalStore {
     const s = this.getSessionSummary(sessionId);
     if (!s) return null;
     this.loadedMessageSessions.add(s.id);
+    this.sessionLastAccessedAt.set(s.id, Date.now());
+    this.sessionLoadedBytes.delete(s.id);
     // An explicit clear: the file may go, whatever this run knows about it.
     this.fileBackedSessions.add(s.id);
     this.unverifiedEmptySessions.delete(s.id);
@@ -1657,6 +2063,8 @@ export class LocalStore {
       // A name the user gave it survives re-imports
       if (titleRenamed) Object.assign(existing, { title, titleRenamed });
       this.loadedMessageSessions.add(existing.id);
+      this.sessionLastAccessedAt.set(existing.id, Date.now());
+      this.sessionLoadedBytes.delete(existing.id);
       this.unverifiedEmptySessions.delete(existing.id);
       this.dirtySessionIds.add(existing.id);
       return { session: existing, created: false };
@@ -1667,6 +2075,7 @@ export class LocalStore {
     this.deletedSessionIds.delete(session.id);
     this.state.sessions.push(session);
     this.loadedMessageSessions.add(session.id);
+    this.sessionLastAccessedAt.set(session.id, Date.now());
     this.dirtySessionIds.add(session.id);
     return { session, created: true };
   }
