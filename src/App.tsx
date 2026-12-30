@@ -64,6 +64,8 @@ import { LineageAgentPanel } from './components/LineageAgentPanel';
 import { InlineTitleInput } from './components/InlineTitleInput';
 import { NewProjectModal } from './components/NewProjectModal';
 import { RenameProjectModal } from './components/RenameProjectModal';
+import { LaunchExecutableDialog } from './components/LaunchExecutableDialog';
+import { requestExecutableLaunch } from './utils/launchExecutableRequest';
 import { GitActionConfirmModal, type GitActionConfirmTarget } from './components/GitActionConfirmModal';
 import type { GitActionMode, GitPrLookupResult, ProjectGitWorkflowMode } from '../shared/gitActions';
 import { getProjectDisplayName } from '../shared/projectName';
@@ -2129,6 +2131,8 @@ export default function App() {
   const handleOpenFilePath = useCallback((rawPath: string, projPath?: string) => {
     const trimmed = rawPath.trim();
     if (!trimmed) return;
+    // A local .exe asks "Launch program?" right away instead of opening the file preview pane.
+    if (requestExecutableLaunch(trimmed)) return;
     const stripLine = (p: string) =>
       p
         .replace(/^file:\/\//i, '')
@@ -4262,6 +4266,9 @@ export default function App() {
           </div>
         )}
     </div>
+
+    {/* Top-layer Yes/No confirmation for clicked local .exe links (never launches without Yes) */}
+    <LaunchExecutableDialog />
 
     {/* Top-layer click-to-zoom Image Lightbox (outside inert workspace shell, above all floating widgets) */}
     {lightboxTarget && (

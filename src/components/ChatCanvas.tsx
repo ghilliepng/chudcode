@@ -109,6 +109,7 @@ import { dictation, useDictationActive } from '../voice/dictation';
 import { ThemeBackdrop } from './ThemeBackdrop';
 import { localFileUrl, peekLocalImageThumb, useLocalImageThumb } from '../utils/localImageThumbs';
 import { useNearViewport } from '../utils/viewportGate';
+import { requestExecutableLaunch } from '../utils/launchExecutableRequest';
 import { reuseArray } from '../utils/sessionShare';
 import { useLatestCallback, useStableArray, useStableHandler } from '../utils/reactHooks';
 import {
@@ -1856,7 +1857,9 @@ const MessageBlock = React.memo<{
                 key={file.path}
                 type="button"
                 onClick={() => {
-                  if (onOpenFilePath && /\.exe$/i.test(file.path)) {
+                  if (requestExecutableLaunch(file.path)) {
+                    // Local .exe: the Yes/No launch dialog opened; nothing else to do.
+                  } else if (onOpenFilePath && /\.exe$/i.test(file.path)) {
                     onOpenFilePath(file.path);
                   } else {
                     void window.commandDeck.openPathInExplorer(file.path);
