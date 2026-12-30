@@ -1832,7 +1832,8 @@ const MessageBlock = React.memo<{
   msg: ChatMessage;
   onZoomImage: (src: string, caption?: string, filePath?: string) => void;
   onSelectSession?: (id: string) => void;
-}>(function MessageBlock({ msg, onZoomImage, onSelectSession }) {
+  onOpenFilePath?: (filePath: string) => void;
+}>(function MessageBlock({ msg, onZoomImage, onSelectSession, onOpenFilePath }) {
   if (msg.role === 'user') {
     const synthetic = parseSyntheticUserMessage(msg);
     if (synthetic && !msg.images?.length && !msg.attachments?.length) {
@@ -1854,7 +1855,13 @@ const MessageBlock = React.memo<{
               <button
                 key={file.path}
                 type="button"
-                onClick={() => void window.commandDeck.openPathInExplorer(file.path)}
+                onClick={() => {
+                  if (onOpenFilePath && /\.exe$/i.test(file.path)) {
+                    onOpenFilePath(file.path);
+                  } else {
+                    void window.commandDeck.openPathInExplorer(file.path);
+                  }
+                }}
                 title={file.path}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.07] hover:bg-white/[0.13] border border-white/[0.1] text-[11.5px] text-slate-200 transition-colors"
               >
@@ -2109,7 +2116,12 @@ const ChatTranscript = React.memo<{
         const inner =
           entry.kind === 'single' ? (
             <ErrorBoundary label="chat message">
-              <MessageBlock msg={entry.msg} onZoomImage={onZoomImage} onSelectSession={onSelectSession} />
+              <MessageBlock
+                msg={entry.msg}
+                onZoomImage={onZoomImage}
+                onSelectSession={onSelectSession}
+                onOpenFilePath={onOpenFilePath}
+              />
             </ErrorBoundary>
           ) : (
             <ErrorBoundary label="assistant turn">

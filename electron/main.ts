@@ -130,6 +130,10 @@ import {
 } from './sessionCoalescer';
 import { createHousekeeping, HOUSEKEEPING_TICK_MS } from './housekeeping';
 import {
+  launchValidatedExecutable,
+  validateExecutableLaunchPath,
+} from './launchExecutable';
+import {
   DANGEROUS_OPEN_EXTS,
   SAFE_OPEN_EXTS,
   appPermissionAllowed,
@@ -160,6 +164,7 @@ import type {
   CreateSessionRequest,
   FilePreviewResult,
   HandoffRequest,
+  LaunchExecutableResult,
   ProjectDirEntry,
   ProviderId,
   SendMessageRequest,
@@ -2146,6 +2151,25 @@ function registerIpcHandlers(): void {
     if (!cleaned || isUncPath(cleaned)) return;
     shell.showItemInFolder(path.resolve(cleaned));
   });
+  handle('shell:launch-executable', async (_e, targetPath: string): Promise<LaunchExecutableResult> => {
+    const validation = validateExecutableLaunchPath(targetPath, {
+      isAllowedPath: isAllowedLocalReadPath,
+    });
+    if (!validation.ok) {
+      logEvent(
+        'shell:launch-executable',
+        `rejected ${typeof targetPath === 'string' ? targetPath.slice(0, 260) : String(targetPath)} (${validation.error})`
+      );
+      return { ok: false, error: validation.error };
+    }
+    const result = await launchValidatedExecutable(validation.resolvedPath);
+    if (result.ok) {
+      logEvent('shell:launch-executable', `launched ${result.path} at ${result.launchedAt}`);
+    } else {
+      logEvent('shell:launch-executable', `failed ${validation.resolvedPath} (${result.error || 'unknown error'})`);
+    }
+    return result;
+  });
   handle('shell:open-external', async (_e, rawUrl: string) => {
     const clean = safeExternalUrl(typeof rawUrl === 'string' ? rawUrl : '');
     if (clean) {
@@ -2297,7 +2321,7 @@ function registerIpcHandlers(): void {
           ? [{ name: d.name, path: entry, isDirectory: d.isDirectory() }] : [];
       });
       return { ok: true, path: resolved, name, ext: '', kind: 'directory', size: 0,
-        directoryEntries, directoryTruncated: entries.length > 200 };
+        directoryEntries, directoryTruncated: entries.length > 200, canOpenInDefaultApp: true };
     }
     if (!stat.isFile()) {
       return {
@@ -2308,6 +2332,25 @@ function registerIpcHandlers(): void {
         kind: 'binary',
         size: 0,
         error: 'Target is not a regular file.',
+      };
+    }
+
+    const trickyName = /[:]/.test(path.basename(resolved)) || /[. ]$/.test(resolved);
+    const canOpenInDefaultApp =
+      !trickyName &&
+      !DANGEROUS_OPEN_EXTS.has(ext) &&
+      SAFE_OPEN_EXTS.has(ext) &&
+      isAllowedLocalReadPath(resolved);
+
+    if (ext === '.exe') {
+      return {
+        ok: true,
+        path: resolved,
+        name,
+        ext,
+        kind: 'binary',
+        size: stat.size,
+        canOpenInDefaultApp: false,
       };
     }
 
@@ -2349,6 +2392,7 @@ function registerIpcHandlers(): void {
           modelBase64: buf.toString('base64'),
           convertedFromBlend: true,
           size: stat.size,
+          canOpenInDefaultApp,
         };
       } catch (err) {
         return {
@@ -2386,6 +2430,7 @@ function registerIpcHandlers(): void {
           modelFormat: modelExts[ext],
           modelBase64: buf.toString('base64'),
           size: stat.size,
+          canOpenInDefaultApp,
         };
       } catch (err) {
         return {
@@ -2402,7 +2447,7 @@ function registerIpcHandlers(): void {
 
     if (imageExts.has(ext)) {
       const dataUrl = readImageAsDataUrl(resolved) || undefined;
-      return { ok: Boolean(dataUrl), path: resolved, name, ext, kind: 'image', dataUrl, size: stat.size };
+      return { ok: Boolean(dataUrl), path: resolved, name, ext, kind: 'image', dataUrl, size: stat.size, canOpenInDefaultApp };
     }
     if (videoExts.has(ext)) {
       const videoMime: Record<string, string> = {
@@ -2429,6 +2474,7 @@ function registerIpcHandlers(): void {
         kind: 'video',
         fileUrl: mediaUrl,
         size: stat.size,
+        canOpenInDefaultApp,
       };
     }
 
@@ -2448,7 +2494,7 @@ function registerIpcHandlers(): void {
         }
       }
       if (isBinary) {
-        return { ok: true, path: resolved, name, ext, kind: 'binary', size: stat.size };
+        return { ok: true, path: resolved, name, ext, kind: 'binary', size: stat.size, canOpenInDefaultApp };
       }
       const content = buf.toString('utf8');
       const truncatedNote =
@@ -2465,6 +2511,7 @@ function registerIpcHandlers(): void {
         size: stat.size,
         lineCount,
         highlightLine,
+        canOpenInDefaultApp,
       };
     } catch (err) {
       return {

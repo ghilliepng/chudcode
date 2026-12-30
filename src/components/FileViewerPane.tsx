@@ -1,5 +1,6 @@
 import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Box,
   Camera,
   Check,
@@ -11,6 +12,7 @@ import {
   FileCode2,
   FileText,
   Folder,
+  FolderOpen,
   Film,
   GitCompare,
   Image as ImageIcon,
@@ -18,6 +20,7 @@ import {
   MoveHorizontal,
   Paperclip,
   Pencil,
+  Play,
   SkipBack,
   SkipForward,
   X,
@@ -83,9 +86,15 @@ export const FileViewerPane: React.FC<Props> = ({
   const htmlPreviewRef = useRef<{ reload?: () => void } | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [confirmingLaunch, setConfirmingLaunch] = useState(false);
+  const [launching, setLaunching] = useState(false);
+  const [launchError, setLaunchError] = useState<string | null>(null);
+  const [launchedAt, setLaunchedAt] = useState<string | null>(null);
   const [playbackRate, setPlaybackRate] = useState(1);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const highlightRowRef = useRef<HTMLDivElement | null>(null);
+  const activeFilePathRef = useRef(filePath);
+  activeFilePathRef.current = filePath;
   // A big file is one DOM row per line; show the first chunk and grow on request (a line to jump to is always included).
   const [rowLimit, setRowLimit] = useState(CODE_ROWS_CHUNK);
   useEffect(() => setRowLimit(CODE_ROWS_CHUNK), [filePath]);
@@ -94,6 +103,10 @@ export const FileViewerPane: React.FC<Props> = ({
     let active = true;
     setLoading(true);
     setMdRawMode(false);
+    setConfirmingLaunch(false);
+    setLaunching(false);
+    setLaunchError(null);
+    setLaunchedAt(null);
     window.commandDeck
       .readFilePreview(filePath, projectPath)
       .then((res) => {
@@ -194,6 +207,43 @@ export const FileViewerPane: React.FC<Props> = ({
       onAnnotateImage(dataUrl, `${displayName}-frame.png`);
     } catch {
       // ignore if browser blocks cross-origin video frame export
+    }
+  };
+
+  const isWindows =
+    typeof navigator === 'undefined'
+      ? true
+      : /win/i.test(navigator.platform || navigator.userAgent);
+  const isWindowsExe = Boolean(
+    isWindows &&
+      data?.ok &&
+      data.kind === 'binary' &&
+      (data.ext || '').toLowerCase() === '.exe'
+  );
+  const opensInDefaultApp = Boolean(data?.ok && data.canOpenInDefaultApp);
+
+  const handleConfirmLaunch = async () => {
+    if (launching || !data?.ok || !isWindowsExe) return;
+    const requestedFor = filePath;
+    setLaunching(true);
+    setLaunchError(null);
+    try {
+      const res = await window.commandDeck.launchExecutable(data.path);
+      if (activeFilePathRef.current !== requestedFor) return;
+      setConfirmingLaunch(false);
+      if (res.ok) {
+        setLaunchedAt(res.launchedAt || new Date().toISOString());
+      } else {
+        setLaunchError(res.error || 'Could not launch executable.');
+      }
+    } catch (err) {
+      if (activeFilePathRef.current !== requestedFor) return;
+      setConfirmingLaunch(false);
+      setLaunchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (activeFilePathRef.current === requestedFor) {
+        setLaunching(false);
+      }
     }
   };
 
@@ -342,14 +392,25 @@ export const FileViewerPane: React.FC<Props> = ({
             {copiedPath ? 'Copied' : 'Path'}
           </button>
 
-          <button
-            type="button"
-            onClick={() => void window.commandDeck.openPathInExplorer(data?.path || filePath)}
-            className="p-1.5 rounded-md hover:bg-white/[0.1] text-slate-300 hover:text-white transition-colors"
-            title="Open in default external app"
-          >
-            <ExternalLink className="w-3.5 h-3.5" />
-          </button>
+          {opensInDefaultApp ? (
+            <button
+              type="button"
+              onClick={() => void window.commandDeck.openPathInExplorer(data?.path || filePath)}
+              className="p-1.5 rounded-md hover:bg-white/[0.1] text-slate-300 hover:text-white transition-colors"
+              title={data?.kind === 'directory' ? 'Open folder in Explorer' : 'Open in default external app'}
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void window.commandDeck.revealInExplorer(data?.path || filePath)}
+              className="p-1.5 rounded-md hover:bg-white/[0.1] text-slate-300 hover:text-white transition-colors"
+              title="Show in folder"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+            </button>
+          )}
 
           <button
             type="button"
@@ -385,10 +446,10 @@ export const FileViewerPane: React.FC<Props> = ({
             </div>
             <button
               type="button"
-              onClick={() => void window.commandDeck.openPathInExplorer(data?.path || filePath)}
+              onClick={() => void window.commandDeck.revealInExplorer(data?.path || filePath)}
               className="px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[12.5px] text-white"
             >
-              Open externally
+              Show in folder
             </button>
           </div>
         ) : data.kind === 'directory' ? (
@@ -515,21 +576,148 @@ export const FileViewerPane: React.FC<Props> = ({
             </div>
           </div>
         ) : data.kind === 'binary' ? (
-          <div className="p-8 text-center space-y-3">
-            <FileCode2 className="w-8 h-8 mx-auto text-slate-500" />
-            <div className="text-[14px] text-slate-200 font-medium">{data.name}</div>
-            <div className="text-[12.5px] text-slate-400">
-              Binary file ({formatBytes(data.size)}) — cannot preview as text.
+          isWindowsExe ? (
+            <div className="p-8 text-center space-y-4 max-w-xl mx-auto">
+              <FileCode2 className="w-8 h-8 mx-auto text-slate-400" />
+              <div className="space-y-1">
+                <div className="text-[14.5px] text-slate-100 font-medium">{data.name}</div>
+                <div className="text-[12.5px] text-slate-400">
+                  Windows executable ({formatBytes(data.size)}) — cannot preview as text.
+                </div>
+              </div>
+
+              <div className="text-left rounded-lg bg-black/35 border border-white/[0.1] px-3.5 py-2.5 space-y-1">
+                <div className="text-[10.5px] uppercase tracking-wider text-slate-400">
+                  Resolved local path
+                </div>
+                <div className="text-[12px] font-mono text-slate-100 break-all select-all">
+                  {data.path}
+                </div>
+              </div>
+
+              <div className="text-[12px] text-slate-400">
+                Launching will run this program directly on this PC.
+              </div>
+
+              {confirmingLaunch ? (
+                <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 p-4 text-left space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                    <div className="space-y-1 min-w-0">
+                      <div className="text-[13px] font-semibold text-amber-100">
+                        Confirm executable launch
+                      </div>
+                      <div className="text-[12px] text-amber-200/85">
+                        Run this program on this PC now?
+                      </div>
+                      <div className="text-[11.5px] font-mono text-amber-50 bg-black/30 rounded-md px-2.5 py-1.5 break-all select-text">
+                        {data.path}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={launching}
+                      onClick={() => setConfirmingLaunch(false)}
+                      className="px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[12.5px] text-slate-200 disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={launching}
+                      onClick={() => void handleConfirmLaunch()}
+                      style={{ backgroundColor: 'var(--accent)' }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-60"
+                    >
+                      {launching ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Play className="w-3.5 h-3.5" />
+                      )}
+                      <span>{launching ? 'Launching...' : 'Confirm & Launch'}</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center justify-center flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLaunchError(null);
+                      setConfirmingLaunch(true);
+                    }}
+                    style={{ backgroundColor: 'var(--accent)' }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-primary-foreground hover:opacity-90"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    <span>Launch executable</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void window.commandDeck.revealInExplorer(data.path)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[12.5px] text-slate-200"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span>Show in folder</span>
+                  </button>
+                </div>
+              )}
+
+              {launchedAt && (
+                <div className="rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-3 py-2 text-[12px] text-emerald-200">
+                  Launched <span className="font-medium text-emerald-100">{data.name}</span> at{' '}
+                  {new Date(launchedAt).toLocaleTimeString()}.
+                </div>
+              )}
+
+              {launchError && (
+                <div className="rounded-lg border border-rose-400/30 bg-rose-500/10 px-3.5 py-2.5 text-left text-[12px] text-rose-200 space-y-1">
+                  <div className="font-semibold text-rose-100">Could not launch executable</div>
+                  <div className="break-words">{launchError}</div>
+                </div>
+              )}
             </div>
-            <button
-              type="button"
-              onClick={() => void window.commandDeck.openPathInExplorer(data.path)}
-              style={{ backgroundColor: 'var(--accent)' }}
-              className="px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-primary-foreground hover:opacity-90"
-            >
-              Open in Default App
-            </button>
-          </div>
+          ) : (
+            <div className="p-8 text-center space-y-3">
+              <FileCode2 className="w-8 h-8 mx-auto text-slate-500" />
+              <div className="text-[14px] text-slate-200 font-medium">{data.name}</div>
+              <div className="text-[12.5px] text-slate-400">
+                Binary file ({formatBytes(data.size)}) — cannot preview as text.
+              </div>
+              <div className="flex items-center justify-center flex-wrap gap-2">
+                {opensInDefaultApp ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void window.commandDeck.openPathInExplorer(data.path)}
+                      style={{ backgroundColor: 'var(--accent)' }}
+                      className="px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-primary-foreground hover:opacity-90"
+                    >
+                      Open in Default App
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void window.commandDeck.revealInExplorer(data.path)}
+                      className="px-3.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[12.5px] text-slate-200"
+                    >
+                      Show in folder
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void window.commandDeck.revealInExplorer(data.path)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[12.5px] text-white"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span>Show in folder</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )
         ) : (
           <div className="font-mono text-[12.5px] leading-[1.6] py-3">
             {codeRows}

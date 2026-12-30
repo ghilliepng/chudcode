@@ -177,6 +177,15 @@ export interface FilePreviewResult {
   size: number;
   lineCount?: number;
   highlightLine?: number;
+  /** True when `openPathInExplorer` will open this target in its default app rather than revealing it in Explorer. */
+  canOpenInDefaultApp?: boolean;
+  error?: string;
+}
+
+export interface LaunchExecutableResult {
+  ok: boolean;
+  path?: string;
+  launchedAt?: string;
   error?: string;
 }
 
@@ -1523,6 +1532,7 @@ export interface CommandDeckAPI {
   connectSyncNow: () => Promise<RemoteControlStatus>;
   openPathInExplorer: (targetPath: string) => Promise<void>;
   revealInExplorer: (absPath: string) => Promise<void>;
+  launchExecutable: (targetPath: string) => Promise<LaunchExecutableResult>;
   openExternalUrl: (url: string) => Promise<void>;
   readFilePreview: (filePath: string, projectPath?: string) => Promise<FilePreviewResult>;
   registerBrowserGuest: (webContentsId: number | null) => Promise<void>;

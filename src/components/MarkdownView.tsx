@@ -10,7 +10,7 @@ import { observeNearViewport, useNearViewport } from '../utils/viewportGate';
 import { resolveLocalImagePath } from '../../shared/imagePath';
 
 const FILE_EXT_RE =
-  /\.(?:tsx?|jsx?|mjs|cjs|json|css|scss|html?|md|mdx|py|cs|rs|go|java|cpp|c|h|hpp|yaml|yml|toml|sh|ps1|bat|sql|xml|svg|png|jpe?g|webp|gif|bmp|mp4|webm|mov|mkv|mp3|wav|ogg|flac|glb|gltf|fbx|obj|stl|vrm|blend|txt|log|env|config|lock|shader|hlsl|unity|prefab|asset|mat|asmdef)(?::\d+(?::\d+)?|#L\d+(?:-L\d+)?)?$/i;
+  /\.(?:tsx?|jsx?|mjs|cjs|json|css|scss|html?|md|mdx|py|cs|rs|go|java|cpp|c|h|hpp|yaml|yml|toml|sh|ps1|bat|sql|xml|svg|png|jpe?g|webp|gif|bmp|mp4|webm|mov|mkv|mp3|wav|ogg|flac|glb|gltf|fbx|obj|stl|vrm|blend|txt|log|env|config|lock|shader|hlsl|unity|prefab|asset|mat|asmdef|exe)(?::\d+(?::\d+)?|#L\d+(?:-L\d+)?)?$/i;
 
 function looksLikeFilePath(text: string): boolean {
   const s = text.trim();

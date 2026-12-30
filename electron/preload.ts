@@ -142,6 +142,7 @@ const api: CommandDeckAPI = {
   connectSyncNow: () => ipcRenderer.invoke('remote:connect-sync'),
   openPathInExplorer: (targetPath: string) => ipcRenderer.invoke('shell:open-path', targetPath),
   revealInExplorer: (absPath: string) => ipcRenderer.invoke('shell:reveal-in-explorer', absPath),
+  launchExecutable: (targetPath: string) => ipcRenderer.invoke('shell:launch-executable', targetPath),
   openExternalUrl: (url: string) => ipcRenderer.invoke('shell:open-external', url),
   readFilePreview: (filePath: string, projectPath?: string) =>
     ipcRenderer.invoke('files:read-preview', filePath, projectPath),
