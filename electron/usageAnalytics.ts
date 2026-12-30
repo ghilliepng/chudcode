@@ -4,7 +4,13 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { CLAUDE_USAGE_STALE_MAX_MS, getClaudeUsage } from '../src/services/claudeUsage';
+import {
+  CLAUDE_USAGE_STALE_MAX_MS,
+  NoClaudePlanLimitsError,
+  getClaudeUsage,
+  mergeClaudeWindows,
+} from '../src/services/claudeUsage';
+import { readLatestClaudeLimitsFromLog } from './limitLog';
 import { codexWindowTokens } from '../shared/codex';
 import { getExplicitProjectDisplayName, getProjectDisplayName } from '../shared/projectName';
 import {
@@ -51,6 +57,8 @@ const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 interface OfficialClaudeUsageSnapshot {
   fetchedAt: number;
   windows: ClaudeLimitWindow[];
+  /** True when the last update came from a partial event (e.g. rate_limit_event) rather than full get_usage. */
+  partial?: boolean;
 }
 
 interface PersistedUsageSummaryCache {
@@ -59,6 +67,8 @@ interface PersistedUsageSummaryCache {
   summary?: UsageAnalyticsResponse;
   geminiHistory?: GeminiManualEntry[];
   claude?: OfficialClaudeUsageSnapshot;
+  /** Set when Claude limits were explicitly cleared (sign-out / account switch / no plan limits). */
+  claudeClearedAt?: number;
 }
 
 const SUMMARY_CACHE_VERSION = 1;
@@ -101,6 +111,7 @@ export class UsageAnalyticsService {
   private inflight: Map<string, Promise<UsageAnalyticsResponse>> = new Map();
   private geminiHistory: GeminiManualEntry[] = [];
   private claudeCache: OfficialClaudeUsageSnapshot | null = null;
+  private claudeClearedAt = 0;
   private claudeInflight: Promise<OfficialClaudeUsageSnapshot | null> | null = null;
   private claudeLastAttemptAt = 0;
   private summaryCache: { cachedAt: number; data: UsageAnalyticsResponse } | null = null;
@@ -119,28 +130,74 @@ export class UsageAnalyticsService {
 
   private loadPersistedCache(): void {
     try {
-      if (!fs.existsSync(this.summaryCachePath)) return;
-      const parsed = JSON.parse(
-        fs.readFileSync(this.summaryCachePath, 'utf8')
-      ) as PersistedUsageSummaryCache;
-      if (!parsed || parsed.version !== SUMMARY_CACHE_VERSION) return;
-      if (Array.isArray(parsed.geminiHistory)) {
-        this.geminiHistory = parsed.geminiHistory
-          .filter((e) => e && typeof e.at === 'number')
-          .slice(-MAX_GEMINI_HISTORY);
-      }
-      if (parsed.claude) {
-        this.claudeCache = parsed.claude;
-      }
-      if (parsed.summary && Array.isArray(parsed.summary.limits)) {
-        this.summaryCache = {
-          cachedAt: parsed.cachedAt || Date.now(),
-          data: parsed.summary,
-        };
+      if (fs.existsSync(this.summaryCachePath)) {
+        const parsed = JSON.parse(
+          fs.readFileSync(this.summaryCachePath, 'utf8')
+        ) as PersistedUsageSummaryCache;
+        if (parsed && parsed.version === SUMMARY_CACHE_VERSION) {
+          if (Array.isArray(parsed.geminiHistory)) {
+            this.geminiHistory = parsed.geminiHistory
+              .filter((e) => e && typeof e.at === 'number')
+              .slice(-MAX_GEMINI_HISTORY);
+          }
+          if (typeof parsed.claudeClearedAt === 'number' && Number.isFinite(parsed.claudeClearedAt)) {
+            this.claudeClearedAt = parsed.claudeClearedAt;
+          }
+          if (parsed.claude && Array.isArray(parsed.claude.windows)) {
+            this.claudeCache = parsed.claude;
+          }
+          if (parsed.summary && Array.isArray(parsed.summary.limits)) {
+            this.summaryCache = {
+              cachedAt: parsed.cachedAt || Date.now(),
+              data: parsed.summary,
+            };
+          }
+        }
       }
     } catch {
       // ignore corrupted cache
     }
+
+    // Recover any newer live Claude limit readings from limit-log.jsonl (e.g. rate_limit_event
+    // records written while `get_usage` was unavailable), ignoring entries from before an explicit
+    // sign-out or account switch (`claudeClearedAt`).
+    const now = Date.now();
+    const fromLog = readLatestClaudeLimitsFromLog(this.store.getDataDir(), now, {
+      notBeforeMs: this.claudeClearedAt || undefined,
+    });
+    if (fromLog && fromLog.limits.length > 0) {
+      const logAt = Date.parse(fromLog.fetchedAt) || now;
+      const merged = mergeClaudeWindows(this.claudeCache?.windows, fromLog.limits, now, {
+        replaceAll: false,
+        defaultSource: 'log',
+      });
+      if (merged.length > 0) {
+        const newestAt = Math.max(this.claudeCache?.fetchedAt ?? 0, logAt);
+        this.claudeCache = {
+          fetchedAt: newestAt,
+          windows: merged,
+          partial: this.claudeCache ? this.claudeCache.partial : true,
+        };
+      }
+    }
+
+    if (this.summaryCache && this.claudeCache) {
+      this.applyOfficialClaudeLimits(this.summaryCache.data, this.claudeCache);
+    }
+  }
+
+  /** Returns the currently cached non-expired Claude reading (for seeding claudeUsage on startup). */
+  getClaudeCachedSnapshot(now = Date.now()): ClaudeUsageSnapshot | null {
+    if (!this.claudeCache || !this.claudeCache.windows.length) return null;
+    const active = this.claudeCache.windows.filter((w) => !w.resetsAt || Date.parse(w.resetsAt) > now);
+    if (active.length === 0) return null;
+    const newestAt = active.reduce((max, w) => Math.max(max, w.observedAt ?? this.claudeCache!.fetchedAt), 0) || this.claudeCache.fetchedAt;
+    return {
+      ok: true,
+      source: now - newestAt <= CLAUDE_USAGE_STALE_MAX_MS ? 'live' : 'cached',
+      fetchedAt: new Date(newestAt).toISOString(),
+      limits: active,
+    };
   }
 
   /** When a provider's quota was last read live from its account (not estimated); survives restarts. */
@@ -156,6 +213,7 @@ export class UsageAnalyticsService {
       summary: this.summaryCache?.data,
       geminiHistory: this.geminiHistory.length ? this.geminiHistory : undefined,
       claude: this.claudeCache || undefined,
+      claudeClearedAt: this.claudeClearedAt || undefined,
     };
     const tmp = `${this.summaryCachePath}.tmp`;
     void fsp
@@ -173,8 +231,6 @@ export class UsageAnalyticsService {
     return {
       ...data,
       limits: data.limits.map((bar) => {
-        // Claude's own reading is too old to pass for the current one
-        const expired = bar.provider === 'claude' && !bar.estimated && now - (bar.checkedAt ?? 0) > CLAUDE_USAGE_STALE_MAX_MS;
         const resetAt =
           typeof bar.resetAt === 'number' && bar.resetAt > 0
             ? bar.resetAt
@@ -183,9 +239,24 @@ export class UsageAnalyticsService {
               : 0;
         const resetInMs =
           resetAt > 0 ? Math.max(0, resetAt - now) : Math.max(0, (bar.resetInMs || 0) - elapsedMs);
+        const hasFutureReset = resetAt > now;
+        // Claude's own reading:
+        // - without checkedAt (legacy/unverified), or past its reset window, or aged without a future reset -> estimated
+        // - aged past CLAUDE_USAGE_STALE_MAX_MS while its quota reset window is still active -> keep real data, mark stale
+        let claudePatch: { estimated?: boolean; stale?: boolean } | null = null;
+        if (bar.provider === 'claude' && !bar.estimated) {
+          const checkedAt = bar.checkedAt ?? 0;
+          const rolledOver = resetAt > 0 && resetAt <= now;
+          const aged = now - checkedAt > CLAUDE_USAGE_STALE_MAX_MS;
+          if (!checkedAt || rolledOver || (aged && !hasFutureReset)) {
+            claudePatch = { estimated: true, stale: undefined };
+          } else if (aged) {
+            claudePatch = { stale: true };
+          }
+        }
         return {
           ...bar,
-          ...(expired ? { estimated: true } : {}),
+          ...(claudePatch ? claudePatch : {}),
           resetAt: resetAt > 0 ? resetAt : undefined,
           resetInMs,
         };
@@ -337,13 +408,35 @@ export class UsageAnalyticsService {
     this.claudeInflight = (async () => {
       try {
         const snapshot = await getClaudeUsage();
-        // A 'cached' one is an older reading this service already has
+        const at = Date.parse(snapshot.fetchedAt) || Date.now();
         if (snapshot.source === 'live') {
-          this.claudeCache = { fetchedAt: Date.now(), windows: snapshot.limits };
+          this.claudeClearedAt = 0;
+          this.claudeCache = {
+            fetchedAt: at,
+            windows: mergeClaudeWindows(this.claudeCache?.windows, snapshot.limits, at, {
+              replaceAll: true,
+              defaultSource: 'usage',
+            }),
+            partial: false,
+          };
+        } else if (snapshot.limits.length > 0 && (!this.claudeCache || at > this.claudeCache.fetchedAt)) {
+          this.claudeCache = {
+            fetchedAt: at,
+            windows: mergeClaudeWindows(this.claudeCache?.windows, snapshot.limits, Date.now(), {
+              replaceAll: false,
+            }),
+            partial: true,
+          };
         }
         return this.claudeCache;
-      } catch {
-        this.claudeUnavailable();
+      } catch (err) {
+        // Only a definite "no plan limits / signed out" wipes the cached reading; transient
+        // get_usage failures (e.g. rate_limits: null) keep active non-expired windows labeled stale.
+        if (err instanceof NoClaudePlanLimitsError) {
+          this.claudeUnavailable();
+        } else {
+          this.markClaudeStale();
+        }
         return null;
       } finally {
         this.claudeInflight = null;
@@ -391,10 +484,32 @@ export class UsageAnalyticsService {
     if (this.summaryCache) this.updateDefaultSummaryAndEmit(this.summaryCache.data);
   }
 
-  /** Accepts a live Claude usage reading (from background polling) and pushes updated bars. */
-  updateClaudeLive(snapshot: ClaudeUsageSnapshot): void {
+  /**
+   * Accepts a live Claude usage reading (from background polling or a stream `rate_limit_event`)
+   * and pushes updated bars. Partial updates (e.g. `rate_limit_event`) merge into existing
+   * non-expired windows so model-scoped buckets like Fable are preserved.
+   */
+  updateClaudeLive(snapshot: ClaudeUsageSnapshot, opts?: { partial?: boolean }): void {
     if (snapshot.source !== 'live' || !snapshot.limits.length) return;
-    this.claudeCache = { fetchedAt: Date.now(), windows: snapshot.limits };
+    const now = Date.now();
+    const fetchedAt = Date.parse(snapshot.fetchedAt) || now;
+    const partial = opts?.partial === true;
+    const stampedLimits = snapshot.limits.map((w) => ({
+      ...w,
+      observedAt: w.observedAt ?? fetchedAt,
+      source: w.source ?? (partial ? ('event' as const) : ('usage' as const)),
+    }));
+    const merged = mergeClaudeWindows(this.claudeCache?.windows, stampedLimits, now, {
+      replaceAll: !partial,
+      defaultSource: partial ? 'event' : 'usage',
+    });
+    if (!merged.length) return;
+    this.claudeClearedAt = 0;
+    this.claudeCache = {
+      fetchedAt: Math.max(fetchedAt, partial ? (this.claudeCache?.fetchedAt ?? 0) : 0),
+      windows: merged,
+      partial,
+    };
     if (this.summaryCache) {
       this.updateDefaultSummaryAndEmit(this.summaryCache.data);
     } else {
@@ -402,12 +517,33 @@ export class UsageAnalyticsService {
     }
   }
 
-  /** Claude Code can't report limits and no recent reading is left: stop showing percentages. */
+  /**
+   * Transient `get_usage` failure (e.g. CLI returned `rate_limits: null` or timed out): keep valid
+   * non-expired windows in `claudeCache` and re-emit so bars past the live freshness window are
+   * clearly marked `stale` instead of wiped to blank.
+   */
+  markClaudeStale(): void {
+    if (!this.summaryCache) return;
+    const adjusted = this.cloneWithAdjustedResets(this.summaryCache.data, this.summaryCache.cachedAt);
+    this.emit?.({
+      type: 'usage-updated',
+      usageSummary: adjusted,
+    });
+  }
+
+  /** Definite invalidation (account switched, signed out, or login has no plan limits): wipe cached percentages. */
   claudeUnavailable(): void {
     this.claudeCache = null;
+    this.claudeClearedAt = Date.now();
     const bars = this.summaryCache?.data.limits.filter((b) => b.provider === 'claude' && !b.estimated) ?? [];
-    if (!this.summaryCache || bars.length === 0) return;
-    for (const bar of bars) bar.estimated = true;
+    if (!this.summaryCache || bars.length === 0) {
+      this.savePersistedCache();
+      return;
+    }
+    for (const bar of bars) {
+      bar.estimated = true;
+      delete bar.stale;
+    }
     this.updateDefaultSummaryAndEmit(this.summaryCache.data);
   }
 
@@ -416,9 +552,11 @@ export class UsageAnalyticsService {
     live: OfficialClaudeUsageSnapshot
   ): void {
     const now = Date.now();
-    if (now - live.fetchedAt > CLAUDE_USAGE_STALE_MAX_MS) return;
     const matchedWindowIds = new Set<string>();
     let hasClaudeBars = false;
+    const checkedSourceFor = (src?: ClaudeLimitWindow['source']): UsageLimitBar['checkedSource'] =>
+      src === 'event' ? 'claude_event' : src === 'log' ? 'claude_log' : 'claude_usage';
+
     for (const bar of res.limits) {
       if (bar.provider !== 'claude') continue;
       hasClaudeBars = true;
@@ -433,14 +571,22 @@ export class UsageAnalyticsService {
       const win = live.windows.find((w) => w.id === windowId);
       if (!win) continue;
       matchedWindowIds.add(win.id);
+      const observedAt = win.observedAt ?? live.fetchedAt;
       const resetMs = win.resetsAt ? Date.parse(win.resetsAt) : NaN;
       // The window rolled over since this reading was taken
-      if (resetMs <= now) continue;
-      const resetInMs = Number.isFinite(resetMs) ? resetMs - now : 0;
+      if (Number.isFinite(resetMs) && resetMs <= now) continue;
+      const hasFutureReset = Number.isFinite(resetMs) && resetMs > now;
+      const isOld = now - observedAt > CLAUDE_USAGE_STALE_MAX_MS;
+      // Without an active future reset, an aged reading can't be trusted
+      if (isOld && !hasFutureReset) continue;
+      const resetInMs = hasFutureReset ? resetMs - now : 0;
       const durationMs = (windowId === 'five_hour' ? 5 : 7 * 24) * 60 * 60 * 1000;
       bar.pctLeft = win.leftPct;
       delete bar.estimated;
-      bar.checkedAt = live.fetchedAt;
+      if (isOld) bar.stale = true;
+      else delete bar.stale;
+      bar.checkedAt = observedAt;
+      bar.checkedSource = checkedSourceFor(win.source);
       bar.resetInMs = resetInMs;
       bar.resetAt = resetInMs > 0 ? resetMs : undefined;
       bar.paceLeftPct = resetInMs > 0 ? Math.min(100, (resetInMs / durationMs) * 100) : 100;
@@ -448,19 +594,24 @@ export class UsageAnalyticsService {
 
     if (!hasClaudeBars) return;
 
-    if (!matchedWindowIds.has('seven_day_fable')) {
+    // Only drop synthetic claude:fable when a FULL get_usage response explicitly omitted Fable
+    if (!live.partial && !matchedWindowIds.has('seven_day_fable')) {
       res.limits = res.limits.filter(
         (b) => !(b.provider === 'claude' && b.id === 'claude:fable' && (b.usedTokens || 0) === 0)
       );
     }
 
-    // Insert any live model-scoped weekly windows (e.g. seven_day_fable) not yet present in res.limits
+    // Insert any live/stale model-scoped weekly windows (e.g. seven_day_fable) not yet present in res.limits
     const additions: UsageLimitBar[] = [];
     for (const win of live.windows) {
       if (!win.id.startsWith('seven_day_') || matchedWindowIds.has(win.id)) continue;
+      const observedAt = win.observedAt ?? live.fetchedAt;
       const resetMs = win.resetsAt ? Date.parse(win.resetsAt) : NaN;
-      if (resetMs <= now) continue;
-      const resetInMs = Number.isFinite(resetMs) ? resetMs - now : 0;
+      if (Number.isFinite(resetMs) && resetMs <= now) continue;
+      const hasFutureReset = Number.isFinite(resetMs) && resetMs > now;
+      const isOld = now - observedAt > CLAUDE_USAGE_STALE_MAX_MS;
+      if (isOld && !hasFutureReset) continue;
+      const resetInMs = hasFutureReset ? resetMs - now : 0;
       const durationMs = SEVEN_DAYS_MS;
       additions.push({
         id: `claude:${win.id}`,
@@ -471,7 +622,9 @@ export class UsageAnalyticsService {
         usedUsd: 0,
         capUsd: 0,
         usedTokens: 0,
-        checkedAt: live.fetchedAt,
+        checkedAt: observedAt,
+        checkedSource: checkedSourceFor(win.source),
+        ...(isOld ? { stale: true } : {}),
         resetInMs,
         resetAt: resetInMs > 0 ? resetMs : undefined,
       });

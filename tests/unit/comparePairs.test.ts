@@ -15,7 +15,7 @@ test('folders named as inline code with a trailing slash get an image grid', () 
 });
 
 test('explicit dotted screenshot directory links are collected; exact image links are not folders', () => {
-  const folder = 'C:/Users/Cam/Spindle/.claude/worktrees/load-the-game-faster-7b4e07/.shots/';
+  const folder = 'C:/Users/Developer/DemoApp/.claude/worktrees/perf-pass-7b4e07/.shots/';
   const html = marked.parse('[before and after](' + folder + ') [shot](' + folder + 'poker-zoom_before.png) [relative](.shots/)', { async: false }) as string;
   assert.deepEqual(collectLinkedFolders(html), [folder, '.shots']);
   assert.deepEqual(collectFolderMentions('See `.shots/`'), ['.shots/']);

@@ -343,6 +343,12 @@ export interface Session {
   startedBy?: string;
   /** Started by the Roadmap dashboard for this task. */
   roadmapTask?: RoadmapTaskLink;
+  /**
+   * Set when this sub-session was started via `start_session` with `initiation: "task_review"`
+   * for an already-authorized roadmap task: enforces read-only review constraints (no file edits,
+   * no nested session starts, no permission escalation) while keeping the parent worker active.
+   */
+  readOnlyReviewTaskId?: string;
   /** True once detach_session moved this side session to top level. */
   detached?: boolean;
   /** First spawn forks this Claude conversation (start_session context "fork" / hand_off_to_session). */
@@ -842,6 +848,8 @@ export interface AppSettings {
   raidenControlEnabled?: boolean;
   /** Owner-selected permission defaults only for threads newly created through local control (legacy key name). */
   raidenPreferredPermissions?: boolean;
+  /** Separate explicit owner opt-in allowing the authenticated ChatGPT Dot local bridge to start specific existing dashboard roadmap tasks via the normal start path (default off). */
+  raidenRoadmapTaskStartEnabled?: boolean;
   ollamaBaseUrl?: string;
   /** Local Qwen backend: 'ollama' (default) or an OpenAI-compatible server such as Unsloth Studio. */
   localQwenBackend?: 'ollama' | 'openai';
@@ -1236,18 +1244,27 @@ export interface UsageLimitBar {
    * dollar cap that fits no particular plan, so don't show it as quota.
    */
   estimated?: boolean;
+  /**
+   * Real provider reading older than the live freshness window whose reset boundary hasn't passed yet.
+   * Shown with a stale/cached label rather than wiped to blank while live polling can't answer.
+   */
+  stale?: boolean;
   /** Epoch ms of the provider reading behind this bar (absent = never checked). */
   checkedAt?: number;
-  /** Where the reading behind checkedAt came from ('agy' = `agy usage`, 'codex' = Codex `account/rateLimits/read`). */
-  checkedSource?: 'agy' | 'manual' | 'codex';
+  /** Where the reading behind checkedAt came from. */
+  checkedSource?: 'agy' | 'manual' | 'codex' | 'claude_usage' | 'claude_event' | 'claude_log';
 }
 
 export interface ClaudeLimitWindow {
-  id: string; // 'five_hour' | 'seven_day' | 'thirty_day' (whichever the API exposes)
+  id: string; // 'five_hour' | 'seven_day' | 'thirty_day' | 'seven_day_fable' (whichever the API exposes)
   label: string;
   leftPct: number; // 0..100
   usedPct: number; // 0..100
   resetsAt?: string; // ISO timestamp
+  /** Epoch ms when this specific window was last observed (falls back to snapshot fetchedAt). */
+  observedAt?: number;
+  /** Where this specific window reading came from. */
+  source?: 'usage' | 'event' | 'log';
 }
 
 export interface ClaudeUsageSnapshot {

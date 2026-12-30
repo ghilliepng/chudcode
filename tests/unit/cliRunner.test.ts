@@ -4,7 +4,16 @@ import { describe, test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { CHUD_DISPLAY_NOTE, CliRunner, resolveCliLaunch, safeCliValue, type CliLaunch } from '../../electron/cliRunner';
+import {
+  CHUD_CLAUDE_SYSTEM_PROMPT,
+  CHUD_DISPLAY_NOTE,
+  CliRunner,
+  antigravityStandingNoteText,
+  resolveCliLaunch,
+  safeCliValue,
+  type CliLaunch,
+} from '../../electron/cliRunner';
+import { DOT_SESSION_POLICY } from '../../shared/dotMessage';
 import { LocalStore } from '../../electron/store';
 import type { Session } from '../../shared/types';
 import { tempDir } from '../helpers/tmp';
@@ -160,11 +169,27 @@ describe('CLI argv', () => {
     }
   });
 
-  test('Claude is told how Chud Code shows images and before/after pairs, once', () => {
-    const args = build({});
-    assert.equal(args.filter((a) => a === '--append-system-prompt').length, 1);
-    assert.equal(flag(args, '--append-system-prompt'), CHUD_DISPLAY_NOTE);
+  test('Claude gets display note and authenticated Dot session policy in --append-system-prompt across fresh, resumed, and forked runs', () => {
+    for (const over of [{}, { cliSessionId: 'resumed-123' }, { forkFromCliSessionId: 'forked-456' }]) {
+      const args = build(over);
+      assert.equal(args.filter((a) => a === '--append-system-prompt').length, 1);
+      assert.equal(flag(args, '--append-system-prompt'), CHUD_CLAUDE_SYSTEM_PROMPT);
+    }
+    assert.ok(CHUD_CLAUDE_SYSTEM_PROMPT.includes(CHUD_DISPLAY_NOTE));
+    assert.ok(CHUD_CLAUDE_SYSTEM_PROMPT.includes(DOT_SESSION_POLICY));
     assert.match(CHUD_DISPLAY_NOTE, /_before.*_after/);
+  });
+
+  test('Antigravity standing note establishes Dot session policy once (with or without Gaming Mode heavy notes)', () => {
+    const plain = antigravityStandingNoteText();
+    assert.match(plain, /^\[Note from Chud Code:/);
+    assert.ok(plain.includes(DOT_SESSION_POLICY));
+    assert.doesNotMatch(plain, /chud-heavy/);
+
+    const withHeavy = antigravityStandingNoteText(['Soak.ps1']);
+    assert.ok(withHeavy.includes(DOT_SESSION_POLICY));
+    assert.match(withHeavy, /chud-heavy run --kind build -- /);
+    assert.match(withHeavy, /Soak\.ps1/);
   });
 
   test('Claude permission modes map one-to-one, anything else falls back to auto', () => {
@@ -180,7 +205,8 @@ describe('CLI argv', () => {
       const args = build({ permissionMode: mode as Session['permissionMode'] });
       assert.equal(flag(args, '--permission-mode'), expected, String(mode));
       assert.equal(args.filter((a) => a === '--permission-mode').length, 1);
-      assert.ok(!args.some((a) => /dangerously|bypass/i.test(a)));
+      const nonPromptArgs = args.filter((_, i) => args[i - 1] !== '--append-system-prompt');
+      assert.ok(!nonPromptArgs.some((a) => /dangerously|bypass/i.test(a)));
     }
   });
 

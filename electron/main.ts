@@ -100,7 +100,7 @@ import {
 import { listClaudeMcpServers, sanitizeGeminiMcpShare } from './claudeMcpServers';
 import { isValidImportSource } from './providerImporter';
 import { ProviderConnectionService } from './providerConnections';
-import { isProviderDisconnected } from '../shared/providerAvailability';
+import { isPrimaryProviderConfirmed, isProviderDisconnected } from '../shared/providerAvailability';
 import {
   discoverLocalConnectors,
   importClaudeChats,
@@ -116,7 +116,17 @@ import { ContextInspectorService, findClaudeExecutable } from './contextInspecto
 import { ClaudeAccountsService, parseClaudeAccountAction } from './claudeAccounts';
 import { ClaudePlanService, runClaudeAuthStatus } from './claudePlan';
 import { MAIN_CLAUDE_ACCOUNT } from '../shared/claudeAccounts';
-import { getClaudeUsage, peekClaudeUsage, refreshClaudeUsage, setClaudeUsageProbe, setLiveClaudeUsageProvider, resetClaudeUsageCache } from '../src/services/claudeUsage';
+import {
+  NoClaudePlanLimitsError,
+  getClaudeUsage,
+  peekClaudeUsage,
+  recordClaudeRateLimitEvent,
+  refreshClaudeUsage,
+  resetClaudeUsageCache,
+  seedClaudeUsage,
+  setClaudeUsageProbe,
+  setLiveClaudeUsageProvider,
+} from '../src/services/claudeUsage';
 import { liveClaudeRoadmapQuota } from './roadmap/quota';
 import { LimitLog } from './limitLog';
 import { initCrashLogger, logEvent, watchWindow } from './crashLogger';
@@ -474,7 +484,14 @@ const providerConnections: ProviderConnectionService = new ProviderConnectionSer
         ? analytics.lastLiveReadingAt(provider)
         : undefined,
   hasSignedInClaudeProfile: (force) => claudeAccounts.hasSignedInAddedAccount(force),
-  onChange: (providerStatuses) => broadcast({ type: 'provider-status', providerStatuses }),
+  onChange: (providerStatuses) => {
+    broadcast({ type: 'provider-status', providerStatuses });
+    const claudeConn = providerStatuses.find((s) => s.provider === 'claude')?.connection;
+    if (claudeConn?.state === 'signed_out') {
+      resetClaudeUsageCache();
+      analytics.claudeUnavailable();
+    }
+  },
   onConnected: (provider) => {
     if (provider === 'antigravity') void analytics.refreshGeminiLive(0).catch(() => {});
     if (provider === 'claude') {
@@ -500,8 +517,16 @@ function refreshCodexUsage(): void {
 }
 // Imports leave sessions alone while a turn runs in them.
 store.setSessionBusyCheck((sessionId) => runner.isSessionBusy(sessionId));
-// Claude limits come from an idle live Claude process when one exists, else from a short-lived one (below)
+// Claude limits come from an idle live Claude process when one exists, else from a short-lived one (below),
+// supplemented by live `rate_limit_event` stream messages from active main-account Claude turns.
 setLiveClaudeUsageProvider(() => runner.requestLiveClaudeUsage());
+seedClaudeUsage(analytics.getClaudeCachedSnapshot());
+runner.setMainClaudeRateLimitHandler((info) => {
+  const snapshot = recordClaudeRateLimitEvent(info);
+  if (!snapshot) return;
+  analytics.updateClaudeLive(snapshot, { partial: true });
+  providerConnections.noteLiveReading('claude');
+});
 // Added Claude accounts: each its own Claude Code config folder, signed in through the CLI itself.
 const claudeAccounts = new ClaudeAccountsService({
   dataDir: store.getDataDir(),
@@ -536,10 +561,18 @@ const limitLog = new LimitLog(() => store.getDataDir());
 const logClaudeLimits = (): void => {
   getClaudeUsage().then(
     (snapshot) => {
-      limitLog.poll(snapshot);
-      analytics.updateClaudeLive(snapshot);
+      if (snapshot.source === 'live') {
+        limitLog.poll(snapshot);
+        analytics.updateClaudeLive(snapshot);
+        providerConnections.noteLiveReading('claude');
+      } else {
+        analytics.markClaudeStale();
+      }
     },
-    () => analytics.claudeUnavailable() // signed out, or the CLI can't report limits: nothing to record
+    (err) => {
+      if (err instanceof NoClaudePlanLimitsError) analytics.claudeUnavailable();
+      else analytics.markClaudeStale();
+    }
   );
 };
 /** A new reading right now (the user asked for one), also pushed to the bars. */
@@ -547,6 +580,7 @@ const refreshClaudeLimits = async () => {
   const snapshot = await refreshClaudeUsage();
   limitLog.poll(snapshot);
   analytics.updateClaudeLive(snapshot);
+  providerConnections.noteLiveReading('claude');
   return snapshot;
 };
 const claudePlan = new ClaudePlanService({
@@ -556,7 +590,12 @@ const claudePlan = new ClaudePlanService({
   onAccountChanged: () => {
     resetClaudeUsageCache();
     analytics.claudeUnavailable();
-    void providerConnections.refreshProvider('claude', true).catch(() => {});
+    void providerConnections
+      .refreshProvider('claude', true)
+      .then((statuses) => {
+        if (isPrimaryProviderConfirmed(statuses, 'claude')) logClaudeLimits();
+      })
+      .catch(() => {});
   },
 });
 // Claude-desktop-compatible session tools (ccd_session / ccd_session_mgmt), served in-process.
@@ -592,6 +631,7 @@ roadmap = new RoadmapService({
   stateDir: store.getDataDir(),
   policyPath: process.env.CHUD_ROADMAP_CONFIG?.trim() || undefined,
   liveQuota: () => liveClaudeRoadmapQuota(peekClaudeUsage()),
+  isProviderDisconnected: (provider) => isProviderDisconnected(providerConnections.current(), provider),
   gamingMode: () => store.getSettings().gamingMode === true,
   gateTurn: (key, label) => heavyJobs.gateTurn(key, label),
   log: (line) => logEvent('roadmap', line),
@@ -655,6 +695,10 @@ remoteServer = new RemoteControlService(store, runner, broadcast, undefined, ana
 const raidenBridge = new RaidenBridge({
   dataDir: store.getDataDir(),
   enabled: () => store.getSettings().raidenControlEnabled === true && store.getSettings().raidenPreferredPermissions === true,
+  roadmapTaskStartEnabled: () =>
+    store.getSettings().raidenControlEnabled === true &&
+    store.getSettings().raidenPreferredPermissions === true &&
+    store.getSettings().raidenRoadmapTaskStartEnabled === true,
   projects: () => store.getSnapshot().projects,
   sessions: () => store.getSnapshot().sessions,
   getSession: (id) => store.getSessionSummary(id),
@@ -672,6 +716,10 @@ const raidenBridge = new RaidenBridge({
       provider === 'claude' ? modelCatalog.get().claude.map(m => m.id) : modelCatalog.get().gemini.map(m => m.id)),
     ...store.getSnapshot().sessions.filter(s => s.provider === provider).map(s => s.model),
   ])],
+  isProviderDisconnected: (provider) => isProviderDisconnected(providerConnections.current(), provider),
+  listRoadmapTasks: (projectId) => roadmap!.listTasksForExternal(projectId),
+  getRoadmapTask: (projectId, taskId) => roadmap!.getTaskForExternal(projectId, taskId),
+  startRoadmapTask: (req) => roadmap!.startTaskForExternal(req),
   log: (msg) => logEvent('raiden', msg),
 });
 
@@ -1939,6 +1987,12 @@ function registerIpcHandlers(): void {
     delete safePatch.defaultClaudeAccountId;
     if ('raidenPreferredPermissions' in safePatch && typeof safePatch.raidenPreferredPermissions !== 'boolean') delete safePatch.raidenPreferredPermissions;
     if ('raidenControlEnabled' in safePatch && typeof safePatch.raidenControlEnabled !== 'boolean') delete safePatch.raidenControlEnabled;
+    if ('raidenRoadmapTaskStartEnabled' in safePatch && typeof safePatch.raidenRoadmapTaskStartEnabled !== 'boolean') {
+      delete safePatch.raidenRoadmapTaskStartEnabled;
+    }
+    if (safePatch.raidenControlEnabled === false || safePatch.raidenPreferredPermissions === false) {
+      safePatch.raidenRoadmapTaskStartEnabled = false;
+    }
     if ('projectGroups' in safePatch) safePatch.projectGroups = sanitizeProjectGroups(safePatch.projectGroups);
     if ('idleCompactTest' in safePatch) safePatch.idleCompactTest = sanitizeIdleCompactTest(safePatch.idleCompactTest);
     if ('claudeAppLabel' in safePatch && typeof safePatch.claudeAppLabel !== 'boolean') delete safePatch.claudeAppLabel;

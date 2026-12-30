@@ -20,6 +20,10 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Project as ChudProject, Session, StreamEventPayload } from '../../shared/types';
 import type {
+  ExternalRoadmapStartRequest,
+  ExternalRoadmapStartResult,
+  ExternalRoadmapStartStatus,
+  ExternalRoadmapTaskSummary,
   RoadmapAnswerRequest,
   RoadmapHostStatus,
   RoadmapKickoffRequest,
@@ -28,12 +32,15 @@ import type {
   RoadmapReadResult,
   RoadmapStartNowRequest,
   RoadmapStartNowResult,
+  RoadmapStartsSettings,
   RoadmapTaskRef,
   RoadmapWriteRequest,
   RoadmapWriteResult,
 } from '../../shared/roadmapIpc';
 import {
   NO_VERIFIER,
+  holdReason,
+  isValidRoadmapEffortForModel,
   openDecisions,
   phaseOf,
   resetForNewChat,
@@ -42,7 +49,9 @@ import {
   startWarnings,
   transition,
   type Job,
+  type RoadmapProviderId,
 } from '../../shared/roadmap';
+import { DEFAULT_LOAD_LIMITS } from '../../shared/roadmapLoad';
 import { sessionActivityWithDescendants } from '../../shared/roadmapSession';
 import type { RoadmapTaskLink } from '../../shared/roadmapTaskChat';
 import { applyAnswer, type RawRoadmap } from './answer';
@@ -52,8 +61,10 @@ import {
   readLedger,
   registerConflictRepairApproval,
   registerStarts,
+  revokeStartTicket,
+  ticketMatches,
 } from './approvals';
-import { git, telemetry, type Telemetry } from './host';
+import { admission, git, telemetry, type Config, type Telemetry } from './host';
 import { LoadSampler } from './loadSampler';
 import { PlanSync, type PlanSyncDeps } from './planSync';
 import { publishWithGh, pullRequestStateWithGh, type PublishRequest, type PullRequestState } from './pullRequest';
@@ -71,7 +82,15 @@ const LOCK_STALE_MS = 90_000;
 const ANSWER_ATTEMPTS = 6;
 const ALREADY_RUNNING = 'This task already has a chat working on it.';
 
-type RoadmapDoc = { updatedAt?: string; milestones: { tasks: Job[] }[] };
+type RoadmapDoc = { version?: number; updatedAt?: string; queuePaused?: boolean; milestones: { tasks: Job[] }[] };
+const DEFAULT_EXTERNAL_QUOTA: Record<string, number> = {
+  astra: 100,
+  gemini: 100,
+  'gemini-helium': 100,
+  'claude-fable': 100,
+  'claude-opus': 100,
+  'claude-sonnet': 100,
+};
 const tasksOf = (doc: RoadmapDoc): Job[] => doc.milestones.flatMap((m) => m.tasks);
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -128,6 +147,8 @@ export interface RoadmapServiceDeps {
   policyPath?: string;
   /** Already-observed live provider remaining usage; never starts a model turn. */
   liveQuota?: () => Readonly<Record<string, number>>;
+  /** True when the given provider is currently disconnected/unavailable in Chud Code. */
+  isProviderDisconnected?: (provider: RoadmapProviderId) => boolean;
   /** Gaming Mode is on: tasks are judged as light work, because their heavy commands queue (heavyJobs.ts). */
   gamingMode?: () => boolean;
   /** A regression gate's turn as a build; null while it waits. */
@@ -480,6 +501,505 @@ export class RoadmapService {
     if (after && phaseOf(after) === 'blocked') return { ok: false, error: after.note ?? 'The chat could not be started' };
     const why = this.plan.holdText(req.projectId, t.id) ?? after?.queueReason ?? failed ?? 'the scheduler could not reach this project';
     return { ok: false, error: `Not started yet: ${why}. It is first in the queue and starts as soon as that clears.` };
+  }
+
+  /** Safe read-only task list for owner-enabled ChatGPT Dot local control (no tokens, paths, or prompts). */
+  async listTasksForExternal(
+    projectId: string
+  ): Promise<{ ok: true; hasRoadmap: boolean; tasks: ExternalRoadmapTaskSummary[] } | { ok: false; error: string }> {
+    const root = this.projectRoot(projectId);
+    if (!root) return { ok: false, error: 'Unknown project.' };
+    const raw = await readRoadmap(path.join(root, ROADMAP_FILE));
+    if (raw === null) return { ok: true, hasRoadmap: false, tasks: [] };
+    let doc: RoadmapDoc;
+    try {
+      doc = JSON.parse(raw) as RoadmapDoc;
+    } catch {
+      return { ok: false, error: 'ROADMAP.json is not valid JSON.' };
+    }
+    if (doc.version !== 1 || !Array.isArray(doc.milestones)) {
+      return { ok: false, error: 'Invalid ROADMAP.json format.' };
+    }
+    const tasks = tasksOf(doc).map((t): ExternalRoadmapTaskSummary => ({
+      id: t.id,
+      title: t.title,
+      phase: phaseOf(t),
+      status: t.status,
+      model: t.model,
+      effort: t.effort,
+      verifier: t.verifier,
+      resourceProfile: t.resourceProfile,
+      dependsOn: Array.isArray(t.dependsOn) ? [...t.dependsOn] : [],
+      openDecisions: openDecisions(t).length,
+      hasAcceptance: Array.isArray(t.acceptance) && t.acceptance.length > 0,
+      linkedThreadId: t.linkedThreadId ?? null,
+      hasPullRequest: Boolean(t.pullRequest?.url),
+      queueReason: t.queueReason ?? null,
+    }));
+    return { ok: true, hasRoadmap: true, tasks };
+  }
+
+  async getTaskForExternal(
+    projectId: string,
+    taskId: string
+  ): Promise<{ ok: true; task: ExternalRoadmapTaskSummary } | { ok: false; status: number; error: string }> {
+    const list = await this.listTasksForExternal(projectId);
+    if (!list.ok) return { ok: false, status: list.error === 'Unknown project.' ? 404 : 500, error: list.error };
+    if (!list.hasRoadmap) return { ok: false, status: 404, error: 'This project has no ROADMAP.json.' };
+    const task = list.tasks.find((t) => t.id === taskId);
+    if (!task) return { ok: false, status: 404, error: `Task ${taskId} was not found in ROADMAP.json.` };
+    return { ok: true, task };
+  }
+
+  /**
+   * Owner-opt-in start path for the authenticated ChatGPT Dot local bridge.
+   * Uses the normal dashboard queue/start path (`forced = false`) and honors every dependency,
+   * conflict/lock, PC resource limit, schedule window, quota, pace, pause, open decision, plan hold,
+   * acceptance criteria, and approval boundary. Never force-starts, never changes permission modes,
+   * and never impersonates the human.
+   */
+  startTaskForExternal(req: ExternalRoadmapStartRequest): Promise<ExternalRoadmapStartResult> {
+    return this.inLane(() => this.runExternalStart(req)).catch((error) => ({
+      ok: false,
+      status: 'blocked' as const,
+      reason: 'internal_error',
+      message: messageOf(error),
+      error: messageOf(error),
+      projectId: req.projectId,
+      taskId: req.taskId,
+      model: req.model,
+      effort: req.effort,
+    }));
+  }
+
+  private async runExternalStart(req: ExternalRoadmapStartRequest): Promise<ExternalRoadmapStartResult> {
+    const route = roadmapRoute(req.model);
+    const makeResult = (
+      status: ExternalRoadmapStartStatus,
+      ok: boolean,
+      message: string,
+      extra: Partial<ExternalRoadmapStartResult> = {}
+    ): ExternalRoadmapStartResult => ({
+      ok,
+      status,
+      message,
+      ...(ok ? {} : { error: message }),
+      projectId: req.projectId,
+      taskId: req.taskId,
+      ...(route ? { model: req.model, resolvedModel: route.model, provider: route.instanceId } : {}),
+      effort: req.effort,
+      ...extra,
+    });
+
+    if (!route || !isValidRoadmapEffortForModel(req.model, req.effort)) {
+      return makeResult('blocked', false, 'Unsupported roadmap model or effort.', { reason: 'invalid_model_or_effort' });
+    }
+    const root = this.projectRoot(req.projectId);
+    if (!root) {
+      return makeResult('blocked', false, 'Unknown project.', { reason: 'unknown_project' });
+    }
+    if (this.stopped) {
+      return makeResult('blocked', false, 'Chud Code is shutting down.', { reason: 'host_shutting_down' });
+    }
+    if (this.deps.isProviderDisconnected?.(route.instanceId)) {
+      return makeResult(
+        'blocked',
+        false,
+        `Provider ${route.instanceId} is currently disconnected. Reconnect it in Chud Code first.`,
+        { reason: 'provider_disconnected' }
+      );
+    }
+
+    const file = path.join(root, ROADMAP_FILE);
+    const raw = await readRoadmap(file);
+    if (!raw) {
+      return makeResult('blocked', false, 'This project has no ROADMAP.json.', { reason: 'no_roadmap' });
+    }
+    let doc: RoadmapDoc;
+    try {
+      doc = JSON.parse(raw) as RoadmapDoc;
+    } catch {
+      return makeResult('blocked', false, 'ROADMAP.json is not valid JSON.', { reason: 'invalid_roadmap' });
+    }
+    if (doc.version !== 1 || !Array.isArray(doc.milestones)) {
+      return makeResult('blocked', false, 'Invalid ROADMAP.json format.', { reason: 'invalid_roadmap' });
+    }
+    const tasks = tasksOf(doc);
+    if (new Set(tasks.map((j) => j.id)).size !== tasks.length) {
+      return makeResult('blocked', false, 'ROADMAP.json contains duplicate task IDs.', { reason: 'duplicate_task_ids' });
+    }
+    const t = tasks.find((j) => j.id === req.taskId);
+    if (!t) {
+      return makeResult('blocked', false, `Task ${req.taskId} was not found in ROADMAP.json.`, { reason: 'task_not_found' });
+    }
+    for (const j of tasks) {
+      j.acceptance ??= [];
+      j.ownedPaths ??= [];
+    }
+
+    const activity = this.taskActivity(req.projectId, t);
+    const phase = phaseOf(t);
+
+    if (activity === 'active') {
+      return makeResult('blocked', false, ALREADY_RUNNING, {
+        reason: 'already_running',
+        phase,
+        ...(t.linkedThreadId ? { sessionId: t.linkedThreadId } : {}),
+      });
+    }
+    if (activity === 'waiting') {
+      return makeResult(
+        'confirmation_required',
+        false,
+        "This task's chat is waiting for direct owner confirmation in Chud Code. Open it to continue.",
+        {
+          reason: 'awaiting_owner_confirmation',
+          phase,
+          ...(t.linkedThreadId ? { sessionId: t.linkedThreadId } : {}),
+        }
+      );
+    }
+    if (phase === 'done' || phase === 'integrated') {
+      return makeResult('blocked', false, `Task ${t.id} is already ${phase}.`, {
+        reason: 'already_completed',
+        phase,
+        ...(t.linkedThreadId ? { sessionId: t.linkedThreadId } : {}),
+      });
+    }
+    if (phase === 'ready to merge' || phase === 'awaiting remote review') {
+      return makeResult('blocked', false, `Task ${t.id} is ${phase} and cannot be started again.`, {
+        reason: 'awaiting_review_or_merge',
+        phase,
+        ...(t.linkedThreadId ? { sessionId: t.linkedThreadId } : {}),
+      });
+    }
+    if (phase === 'verifying') {
+      return makeResult('blocked', false, `Task ${t.id} is already verifying.`, {
+        reason: 'already_verifying',
+        phase,
+        ...(t.linkedThreadId ? { sessionId: t.linkedThreadId } : {}),
+      });
+    }
+    if (phase === 'deferred' || phase === 'rejected') {
+      return makeResult(
+        'confirmation_required',
+        false,
+        `Task ${t.id} is ${phase}. Restore or reopen it directly in the Chud Code dashboard first.`,
+        { reason: 'task_requires_owner_reopen', phase }
+      );
+    }
+    if (t.linkedThreadId || t.pullRequest?.url || phase === 'running' || phase === 'blocked' || phase === 'changes requested') {
+      return makeResult(
+        'confirmation_required',
+        false,
+        `Task ${t.id} already has a prior chat, pull request, or active lifecycle state (${phase}). Restarting it requires direct owner confirmation in the Chud Code dashboard.`,
+        {
+          reason: 'restart_requires_owner_confirmation',
+          phase,
+          ...(t.linkedThreadId ? { sessionId: t.linkedThreadId } : {}),
+        }
+      );
+    }
+    if (startable(t, activity) !== 'new') {
+      return makeResult(
+        'confirmation_required',
+        false,
+        `Task ${t.id} is in phase "${phase}" and requires direct owner review in Chud Code.`,
+        { reason: 'not_startable', phase }
+      );
+    }
+
+    const pendingDecisions = openDecisions(t);
+    if (pendingDecisions.length > 0) {
+      return makeResult(
+        'confirmation_required',
+        false,
+        `Answer ${pendingDecisions.length} design ${pendingDecisions.length === 1 ? 'decision' : 'decisions'} directly in the Chud Code dashboard first.`,
+        {
+          reason: 'open_decisions',
+          phase,
+          openDecisions: pendingDecisions.length,
+          warnings: pendingDecisions.map((d) => d.question),
+        }
+      );
+    }
+
+    const hold = this.plan.holdText(req.projectId, t.id);
+    if (hold) {
+      return makeResult('blocked', false, hold, { reason: 'plan_sync_hold', phase, queueReason: hold });
+    }
+    if (!t.acceptance.length) {
+      return makeResult('blocked', false, 'Add acceptance criteria first.', {
+        reason: 'missing_acceptance_criteria',
+        phase,
+      });
+    }
+    if (t.verifier !== NO_VERIFIER && !roadmapRoute(t.verifier)) {
+      return makeResult('blocked', false, 'Pick a valid reviewer for this task first.', {
+        reason: 'invalid_verifier',
+        phase,
+      });
+    }
+
+    const ledger = await readLedger(this.approvalsFile).catch(() => null);
+    const hadMatchingApproval = Boolean(t.startApproval && ticketMatches(ledger, root, t));
+    if (hadMatchingApproval && (t.model !== req.model || t.effort !== req.effort)) {
+      return makeResult(
+        'confirmation_required',
+        false,
+        `Task ${t.id} is already queued with an active approval for ${t.model} (${t.effort}). Changing an already-approved queued task requires direct owner confirmation in Chud Code.`,
+        { reason: 'queued_with_different_settings', phase }
+      );
+    }
+
+    let policyCfg: Config | null = null;
+    if (this.deps.policyPath) {
+      try {
+        policyCfg = JSON.parse(fs.readFileSync(this.deps.policyPath, 'utf8')) as Config;
+      } catch {
+        return makeResult('blocked', false, 'Roadmap host policy could not be read.', {
+          reason: 'host_policy_unavailable',
+          phase,
+        });
+      }
+      if (!policyCfg || !(Date.parse(policyCfg.expiresAt) > Date.now())) {
+        return makeResult('blocked', false, 'Roadmap host policy has expired.', {
+          reason: 'host_policy_expired',
+          phase,
+        });
+      }
+      if (!Object.hasOwn(policyCfg.projects, root) || !policyCfg.projects[root]!.allowedTasks.includes(t.id)) {
+        return makeResult('blocked', false, `Task ${t.id} is not enabled by the host roadmap policy.`, {
+          reason: 'host_policy_disallowed',
+          phase,
+        });
+      }
+    }
+
+    const busy = [
+      ...tasks.filter((j) => this.taskActivity(req.projectId, j) === 'active'),
+      ...(await this.busyElsewhere(req.projectId)),
+    ];
+    const warnings = startWarnings(t, tasks, busy);
+    if (warnings.length > 0) {
+      const heldWhy = holdReason(t, tasks, busy) ?? warnings[0]!;
+      return makeResult('blocked', false, `Task ${t.id} cannot start yet: ${warnings[0]}`, {
+        reason: 'dependency_or_conflict_blocked',
+        phase,
+        warnings,
+        queueReason: heldWhy,
+      });
+    }
+
+    const effectiveLimits = policyCfg?.limits
+      ? { ...policyCfg.limits }
+      : ledger?.config?.limits
+        ? { ...ledger.config.limits }
+        : { ...DEFAULT_LOAD_LIMITS };
+    const effectiveWindows = (policyCfg?.windows ?? ledger?.config?.windows ?? []).map((w) => ({
+      days: [...w.days],
+      start: w.start,
+      end: w.end,
+      mode: w.mode,
+    }));
+    const effectiveQuota = policyCfg
+      ? { ...policyCfg.quota }
+      : ledger?.config?.quota
+        ? { ...ledger.config.quota }
+        : { ...DEFAULT_EXTERNAL_QUOTA };
+    const effectivePaused = policyCfg ? policyCfg.paused === true : ledger?.config?.paused === true || doc.queuePaused === true;
+    const effectivePaceOnly = policyCfg ? policyCfg.paceOnly : ledger?.config?.paceOnly;
+    const effectivePaceDelta = policyCfg?.paceDelta
+      ? { ...policyCfg.paceDelta }
+      : ledger?.config?.paceDelta
+        ? { ...ledger.config.paceDelta }
+        : undefined;
+    const effectivePreferredModel = policyCfg?.preferredModel ?? ledger?.config?.preferredModel;
+
+    const effectiveCfg: Config = policyCfg
+      ? policyCfg
+      : {
+          projects: ledger?.config?.projects ?? {},
+          limits: effectiveLimits,
+          windows: effectiveWindows,
+          quota: effectiveQuota,
+          ...(effectivePaceOnly !== undefined ? { paceOnly: effectivePaceOnly } : {}),
+          ...(effectivePaceDelta ? { paceDelta: effectivePaceDelta } : {}),
+          ...(effectivePreferredModel ? { preferredModel: effectivePreferredModel } : {}),
+          paused: effectivePaused,
+          expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        };
+
+    if (effectivePaused) {
+      return makeResult('blocked', false, 'Roadmap queue is paused. Resume it in Chud Code before starting tasks.', {
+        reason: 'queue_paused',
+        phase,
+        queueReason: 'Queue paused',
+      });
+    }
+
+    const sample = this.deps.sampleHost ?? telemetry;
+    const sampled = await sample(root);
+    this.lastTelemetry = sampled;
+    const host = { load: this.sampler.window(), ...sampled };
+    const gaming = this.deps.gamingMode?.() === true;
+    const admissionReason = admission(effectiveCfg, host, busy, t.resourceProfile, new Date(), gaming);
+    if (admissionReason) {
+      const isWindow = admissionReason === 'exclusive' || admissionReason === 'light-only';
+      return makeResult('blocked', false, `Task ${t.id} cannot start right now: ${admissionReason}.`, {
+        reason: isWindow ? 'schedule_window' : 'resource_limit',
+        phase,
+        queueReason: admissionReason,
+      });
+    }
+
+    if (effectivePaceOnly === true && effectivePaceDelta !== undefined && (effectivePaceDelta[req.model] ?? 0) <= 0) {
+      return makeResult('blocked', false, 'Waiting for positive pace delta vs target.', {
+        reason: 'pace_limit',
+        phase,
+        queueReason: 'Waiting for positive pace delta vs target',
+      });
+    }
+
+    const live = this.deps.policyPath ? {} : (this.deps.liveQuota?.() ?? {});
+    const quotaWithLive = { ...effectiveQuota, ...live };
+    if (!(quotaWithLive[req.model]! >= t.estimatedQuotaPercent)) {
+      const why = Object.hasOwn(live, req.model)
+        ? 'Waiting for provider usage allowance'
+        : 'Waiting for estimated quota budget';
+      return makeResult('blocked', false, `${why}.`, {
+        reason: 'quota_limit',
+        phase,
+        queueReason: why,
+      });
+    }
+
+    const beforeTaskSnapshot = structuredClone(t);
+    let issuedToken: string | null = null;
+
+    if (!hadMatchingApproval) {
+      const minQueueOrder = tasks.reduce<number | null>(
+        (min, j) =>
+          typeof j.queueOrder === 'number' && Number.isFinite(j.queueOrder)
+            ? min === null
+              ? j.queueOrder
+              : Math.min(min, j.queueOrder)
+            : min,
+        null
+      );
+      const pullRequest = t.startApproval?.pullRequest;
+      t.model = req.model;
+      t.effort = req.effort;
+      t.queueOrder = minQueueOrder !== null ? minQueueOrder - 1 : 0;
+      delete t.queueReason;
+      delete t.routeAutomatically;
+      transition(
+        t,
+        'queued',
+        `Queued via ChatGPT Dot (owner-authorized; model=${req.model}, effort=${req.effort}, requestId=${req.requestId})`
+      );
+      issuedToken = randomUUID();
+      t.startApproval = {
+        token: issuedToken,
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        ...(pullRequest ? { pullRequest } : {}),
+      };
+      doc.updatedAt = new Date().toISOString();
+      const next = JSON.stringify(doc, null, 2) + '\n';
+      await saveRoadmap(file, raw, next);
+
+      const startsSettings: RoadmapStartsSettings = {
+        ids: [t.id],
+        limits: effectiveLimits,
+        windows: effectiveWindows,
+        quota: effectiveQuota,
+        ...(effectivePaceOnly !== undefined ? { paceOnly: effectivePaceOnly } : {}),
+        ...(effectivePaceDelta ? { paceDelta: effectivePaceDelta } : {}),
+        ...(effectivePreferredModel ? { preferredModel: effectivePreferredModel } : {}),
+        paused: effectivePaused,
+      };
+      try {
+        await registerStarts(this.approvalsFile, root, next, startsSettings, false);
+      } catch (error) {
+        await saveRoadmap(file, next, raw).catch(() => {});
+        throw error;
+      }
+    }
+
+    const runOnePass = () =>
+      this.pass(true).then(
+        () => null,
+        (error) => messageOf(error)
+      );
+
+    let failed = await runOnePass();
+    let afterRaw = (await readRoadmap(file)) ?? raw;
+    let after = tasksOf(JSON.parse(afterRaw) as RoadmapDoc).find((j) => j.id === t.id);
+
+    // If a higher-stage verifier or repair took the single dispatch slot on pass 1 and our task
+    // still has no hold/queueReason, run one follow-up pass under live admission rules.
+    if (!failed && after && phaseOf(after) === 'queued' && !after.queueReason && !after.linkedThreadId) {
+      failed = await runOnePass();
+      afterRaw = (await readRoadmap(file)) ?? afterRaw;
+      after = tasksOf(JSON.parse(afterRaw) as RoadmapDoc).find((j) => j.id === t.id);
+    }
+
+    const chat = after?.linkedThreadId ? this.deps.store.getSessionSummary(after.linkedThreadId) : undefined;
+    if (after && chat && phaseOf(after) === 'running') {
+      this.notify({ type: 'roadmap-changed', projectId: req.projectId });
+      this.log(
+        `Roadmap: started task ${t.id} via ${req.actor} (session=${chat.id}, model=${req.model}, effort=${req.effort}, requestId=${req.requestId})`
+      );
+      return makeResult('started', true, `Started roadmap task ${t.id} on ${req.model} (${req.effort}).`, {
+        phase: 'running',
+        sessionId: chat.id,
+      });
+    }
+
+    if (after && phaseOf(after) === 'blocked') {
+      return makeResult('blocked', false, after.note ?? 'The task chat could not be started.', {
+        reason: 'launch_failed',
+        phase: 'blocked',
+        ...(after.linkedThreadId ? { sessionId: after.linkedThreadId } : {}),
+      });
+    }
+
+    // Do not leave a newly added unused approval ticket sitting in the queue if this call was blocked.
+    if (issuedToken) {
+      try {
+        const latestRaw = await readRoadmap(file);
+        if (latestRaw) {
+          const latestDoc = JSON.parse(latestRaw) as RoadmapDoc;
+          let restored = false;
+          for (const m of latestDoc.milestones) {
+            const idx = m.tasks.findIndex((j) => j.id === t.id);
+            if (idx !== -1 && m.tasks[idx]!.startApproval?.token === issuedToken && !m.tasks[idx]!.linkedThreadId) {
+              m.tasks[idx] = beforeTaskSnapshot;
+              restored = true;
+              break;
+            }
+          }
+          if (restored) {
+            latestDoc.updatedAt = new Date().toISOString();
+            await saveRoadmap(file, latestRaw, JSON.stringify(latestDoc, null, 2) + '\n');
+          }
+        }
+      } catch {
+        // Best-effort restore; revoking the unused ticket below still prevents auto-start.
+      }
+      await revokeStartTicket(this.approvalsFile, root, t.id, issuedToken).catch(() => {});
+    }
+
+    const why =
+      this.plan.holdText(req.projectId, t.id) ??
+      after?.queueReason ??
+      failed ??
+      'the scheduler could not start this task right now';
+    return makeResult('blocked', false, `Task ${t.id} was not started: ${why}.`, {
+      reason: 'scheduler_blocked',
+      phase: hadMatchingApproval ? (after ? phaseOf(after) : phase) : phase,
+      queueReason: after?.queueReason ?? why,
+    });
   }
 
   /** Direct "Kick off": a chat in a fresh worktree off the project's checked-out commit. Nothing is sent. */

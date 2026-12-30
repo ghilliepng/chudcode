@@ -361,6 +361,52 @@ export async function consumeTicket(path: string, root: string, t: Job, worker: 
   });
 }
 
+/**
+ * Surgically revokes an unused start ticket (e.g. when a normal-path external start attempt was
+ * blocked during dispatch and rolled back). Never deletes a ticket that already launched a worker.
+ */
+export async function revokeStartTicket(path: string, root: string, taskId: string, token: string): Promise<void> {
+  await update(path, (prev) => {
+    if (!prev) {
+      return { tickets: {}, config: { projects: {}, windows: [], quota: {}, expiresAt: new Date(0).toISOString() } };
+    }
+    const existing = prev.tickets[token];
+    if (!existing || existing.root !== root || existing.id !== taskId || existing.worker) {
+      return prev;
+    }
+    const tickets = { ...prev.tickets };
+    delete tickets[token];
+    const projects = { ...prev.config.projects };
+    const existingProj = projects[root];
+    if (existingProj) {
+      const conflictTaskIds = Object.values(prev.conflictRepairs ?? {})
+        .filter((c) => c.root === root && Date.parse(c.expiresAt) > Date.now())
+        .map((c) => c.taskId);
+      const allowedTasks = Array.from(
+        new Set([
+          ...Object.values(tickets)
+            .filter((r) => r.root === root)
+            .map((r) => r.id),
+          ...conflictTaskIds,
+        ])
+      );
+      if (allowedTasks.length) {
+        projects[root] = { ...existingProj, allowedTasks };
+      } else {
+        delete projects[root];
+      }
+    }
+    return {
+      ...prev,
+      tickets,
+      config: {
+        ...prev.config,
+        projects,
+      },
+    };
+  });
+}
+
 export async function registerStarts(
   path: string,
   root: string,

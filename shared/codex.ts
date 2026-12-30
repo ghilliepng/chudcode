@@ -22,6 +22,7 @@ import type { ToolRequestUserInputParams } from './codexProtocol/generated/v2/To
 import type { ToolRequestUserInputResponse } from './codexProtocol/generated/v2/ToolRequestUserInputResponse';
 import type { McpServerElicitationRequestParams } from './codexProtocol/generated/v2/McpServerElicitationRequestParams';
 import type { McpServerElicitationRequestResponse } from './codexProtocol/generated/v2/McpServerElicitationRequestResponse';
+import { DOT_SESSION_POLICY } from './dotMessage';
 import type {
   ClaudeLimitWindow,
   ConfirmationDecision,
@@ -1204,6 +1205,7 @@ export function codexDeveloperInstructions(src: CodexRulesSources): string | nul
   );
   if (src.role) parts.push(codexRoleLine(src.role));
   if (src.heavyInstruction) parts.push(src.heavyInstruction);
+  parts.push(DOT_SESSION_POLICY);
   if (src.claudeSkills) {
     parts.push(
       'Skills: the user\'s Claude skills (~/.claude/skills, including the synced ones under ~/.claude/skills/synced/, and this project\'s .claude/skills) are loaded as your skills. ' +

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { LimitLog, LIMIT_LOG_FILE } from '../../electron/limitLog';
+import { LimitLog, LIMIT_LOG_FILE, readLatestClaudeLimitsFromLog } from '../../electron/limitLog';
 import { limitRuns, spendByLabel, unrecordedUsage, type LimitRecord, type TranscriptCall } from '../../shared/limitAnalysis';
 
 const RESET = 1796100000_000;
@@ -99,4 +99,59 @@ test('compares what the CLI counted with the transcripts, across a restart of it
   });
   const [v] = unrecordedUsage([own(1, 100, 100), own(2, 5000, 30), own(3, 5040, 40)], []);
   assert.equal(v.cliTokens, 70);
+});
+
+test('readLatestClaudeLimitsFromLog recovers newest active windows including Fable and respects notBeforeMs', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'limit-log-recover-'));
+  try {
+    const log = new LimitLog(() => dir);
+    const now = Date.UTC(2026, 11, 29, 21, 15, 0);
+    const expiredReset = now - 60_000;
+    const fiveHrReset = now + 3 * 3_600_000 + 45 * 60_000;
+    const sevenDayReset = now + 4 * 86_400_000;
+    const fableReset = now + 2 * 86_400_000;
+
+    // Older poll with Fable still active and an already-expired 5-hour window
+    log.poll({
+      ok: true,
+      source: 'live',
+      fetchedAt: new Date(now - 40 * 60_000).toISOString(),
+      limits: [
+        { id: 'five_hour', label: '5-hour', usedPct: 99, leftPct: 1, resetsAt: new Date(expiredReset).toISOString() },
+        { id: 'seven_day', label: '7-day', usedPct: 43, leftPct: 57, resetsAt: new Date(sevenDayReset).toISOString() },
+        { id: 'seven_day_fable', label: 'Weekly · Fable', usedPct: 0, leftPct: 100, resetsAt: new Date(fableReset).toISOString() },
+      ],
+    });
+    // Newer rate_limit_event with updated five_hour & seven_day (no Fable in this event)
+    log.rateLimitEvent(
+      's1',
+      'cli1',
+      {
+        status: 'allowed',
+        unifiedWindows: {
+          five_hour: { utilization: 0.11, resetsAt: fiveHrReset / 1000 },
+          seven_day: { utilization: 0.44, resetsAt: sevenDayReset / 1000 },
+        },
+      },
+      now - 60_000
+    );
+
+    const recovered = readLatestClaudeLimitsFromLog(dir, now);
+    assert.ok(recovered);
+    assert.deepEqual(
+      recovered!.limits.map((w) => [w.id, w.usedPct, w.leftPct, w.resetsAt]),
+      [
+        ['five_hour', 11, 89, new Date(fiveHrReset).toISOString()],
+        ['seven_day', 44, 56, new Date(sevenDayReset).toISOString()],
+        ['seven_day_fable', 0, 100, new Date(fableReset).toISOString()],
+      ]
+    );
+    assert.equal(recovered!.limits.find((w) => w.id === 'five_hour')?.observedAt, now - 60_000);
+    assert.equal(recovered!.limits.find((w) => w.id === 'seven_day_fable')?.observedAt, now - 40 * 60_000);
+
+    // Account switch/sign-out after all logged events must not resurrect them
+    assert.equal(readLatestClaudeLimitsFromLog(dir, now, { notBeforeMs: now - 30_000 }), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

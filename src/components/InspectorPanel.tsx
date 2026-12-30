@@ -1909,8 +1909,16 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                   title={`Click for ${block.title} reset times, token counts & additional limits`}
                 >
                   <div className="flex items-center justify-between gap-2 leading-tight">
-                    <span className="flex items-center gap-1.5 text-[13px] font-semibold text-strong">
+                    <span className="flex items-center gap-1.5 text-[13px] font-semibold text-strong min-w-0">
                       <span>{block.title}</span>
+                      {block.statusLabel && (
+                        <span
+                          className="text-[10px] font-normal px-1.5 py-0.5 rounded bg-amber-500/12 border border-amber-400/25 text-amber-200/85 leading-none shrink-0"
+                          title={block.statusDetail}
+                        >
+                          {block.statusLabel}
+                        </span>
+                      )}
                       {block.rateLimitMessage && (
                         <AlertTriangle
                           className="w-3.5 h-3.5 text-amber-400 shrink-0"
@@ -1918,7 +1926,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                         />
                       )}
                     </span>
-                    <span className="text-[11px] text-slate-400 opacity-0 group-hover:opacity-100 transition-opacity">
+                    <span className="text-[11px] text-slate-400 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
                       {isExpanded ? 'Hide' : 'Details'}
                     </span>
                   </div>
@@ -1927,19 +1935,27 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                     {block.primarySlots.map((slot) => {
                       const pctText = formatSlotPercent(slot.pctUsed);
                       const countdownText = formatCompactResetCountdown(slot, nowTick);
+                      const checkedAtStr = slot.checkedAt
+                        ? new Date(slot.checkedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                        : '';
                       const resetText =
                         slot.remainingMs > 0
                           ? `Resets in ${countdownText}`
                           : slot.justReset
                             ? 'Resetting…'
                             : slot.pctUsed === null
-                              ? 'No live usage data yet'
+                              ? slot.estimated
+                                ? 'No live reading · local spend only'
+                                : 'No live usage data yet'
                               : slot.label === 'Session' || slot.label === '5-hour'
                                 ? 'Idle'
                                 : 'Reset time unavailable';
+                      const freshnessSuffix = slot.stale
+                        ? ` · Stale${checkedAtStr ? ` (${checkedAtStr})` : ''}`
+                        : '';
                       const tooltip = `${block.title} · ${slot.label}: ${
-                        slot.pctUsed !== null ? `${pctText} used` : 'unavailable'
-                      }${slot.usedTokens > 0 ? ` (${formatTokens(slot.usedTokens)} tok)` : ''} · ${resetText}`;
+                        slot.pctUsed !== null ? `${pctText} used` : slot.estimated ? 'estimated only' : 'unavailable'
+                      }${slot.usedTokens > 0 ? ` (${formatTokens(slot.usedTokens)} tok)` : ''} · ${resetText}${freshnessSuffix}`;
                       const isCritical = slot.pctUsed !== null && slot.pctUsed >= USAGE_BAR_CRITICAL_PCT;
                       const barColor = resolveUsageBarColor(block.provider, slot.pctUsed);
                       return (
@@ -1953,7 +1969,7 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                           </span>
                           <div className="h-[6px] rounded-full bg-white/[0.11] overflow-hidden">
                             <div
-                              className="h-full rounded-full transition-all duration-300"
+                              className={`h-full rounded-full transition-all duration-300${slot.stale ? ' opacity-75' : ''}`}
                               style={{
                                 width:
                                   slot.pctUsed !== null
@@ -1976,7 +1992,11 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                           </span>
                           <span
                             className={`text-right font-mono tabular-nums text-[12.5px] font-medium ${
-                              isCritical ? 'text-[#ff3b5c]' : 'text-slate-100'
+                              isCritical
+                                ? 'text-[#ff3b5c]'
+                                : slot.stale
+                                  ? 'text-slate-300'
+                                  : 'text-slate-100'
                             }`}
                           >
                             {pctText}
@@ -1992,6 +2012,12 @@ const InspectorPanelInner: React.FC<InspectorPanelProps> = ({
                   <div className="rounded-lg bg-black/25 border border-white/[0.08] p-2.5 space-y-2 text-[11.5px]">
                     {block.planSubtitle && (
                       <div className="text-slate-400 truncate">{block.planSubtitle}</div>
+                    )}
+
+                    {block.statusDetail && (
+                      <div className="text-[11px] text-amber-200/85 leading-snug">
+                        {block.statusDetail}
+                      </div>
                     )}
 
                     {block.rateLimitMessage && (

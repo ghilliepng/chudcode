@@ -39,6 +39,12 @@ export interface ResolvedUsageSlot {
   resetAt: number;
   remainingMs: number;
   justReset: boolean;
+  /** Real reading older than the live freshness window (active quota cycle). */
+  stale?: boolean;
+  /** Underlying bar is a local spend estimate with no live/stale provider reading. */
+  estimated?: boolean;
+  /** Epoch ms of the provider reading behind this slot, when known. */
+  checkedAt?: number;
 }
 
 export interface ProviderUsageBlock {
@@ -46,6 +52,10 @@ export interface ProviderUsageBlock {
   title: string;
   planSubtitle: string;
   rateLimitMessage?: string;
+  /** Compact muted badge on the provider header when displaying stale or estimated-only fallback. */
+  statusLabel?: string;
+  /** Human-readable explanation for tooltips and the expanded details drawer. */
+  statusDetail?: string;
   primarySlots: ResolvedUsageSlot[];
   extraSlots: ResolvedUsageSlot[];
 }
@@ -70,7 +80,13 @@ function barToSlot(
   nowTick: number,
   labelOverride?: string
 ): ResolvedUsageSlot {
-  if (bar.estimated) return { ...emptySlot(bar.id, labelOverride || bar.label), usedTokens: bar.usedTokens || 0 };
+  if (bar.estimated) {
+    return {
+      ...emptySlot(bar.id, labelOverride || bar.label),
+      usedTokens: bar.usedTokens || 0,
+      estimated: true,
+    };
+  }
   const pctUsed = Math.max(0, Math.min(100, 100 - bar.pctLeft));
   const barResetAt =
     typeof bar.resetAt === 'number' && bar.resetAt > 0
@@ -87,6 +103,8 @@ function barToSlot(
     resetAt: barResetAt,
     remainingMs,
     justReset: barResetAt > 0 && remainingMs === 0,
+    ...(bar.stale ? { stale: true } : {}),
+    ...(bar.checkedAt ? { checkedAt: bar.checkedAt } : {}),
   };
 }
 
@@ -245,11 +263,34 @@ export function buildProviderUsageBlocks(params: {
           ? `${cfg.planName}${cfg.monthlyFeeUsd > 0 ? ` · $${cfg.monthlyFeeUsd}/mo` : ''}`
           : '';
 
+    let statusLabel: string | undefined;
+    let statusDetail: string | undefined;
+    if (provider === 'claude') {
+      const liveSlots = primarySlots.filter((s) => s.pctUsed !== null && !s.stale);
+      const staleSlots = primarySlots.filter((s) => s.pctUsed !== null && s.stale);
+      const hasEstimated = primarySlots.some((s) => s.estimated);
+      if (liveSlots.length === 0 && staleSlots.length > 0) {
+        const latestAt = staleSlots.reduce((m, s) => Math.max(m, s.checkedAt || 0), 0);
+        const atStr =
+          latestAt > 0
+            ? new Date(latestAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            : '';
+        statusLabel = 'Stale';
+        statusDetail = atStr
+          ? `Last live reading from ${atStr} · Claude Code isn't reporting limits right now`
+          : "Showing last known live reading · Claude Code isn't reporting limits right now";
+      } else if (liveSlots.length === 0 && staleSlots.length === 0 && hasEstimated) {
+        statusLabel = 'Est.';
+        statusDetail = "Claude Code isn't reporting live limits right now · showing local token tracking only";
+      }
+    }
+
     return {
       provider,
       title,
       planSubtitle,
       rateLimitMessage: activeRateLimit,
+      ...(statusLabel ? { statusLabel, statusDetail } : {}),
       primarySlots,
       extraSlots,
     };

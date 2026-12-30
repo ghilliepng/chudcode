@@ -1296,20 +1296,72 @@ export const SettingsModal: React.FC<Props> = ({
 
           {tab === 'remote' && (
             <div className="space-y-4">
-              <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] flex items-center justify-between gap-4">
-                <div className="space-y-1">
-                  <div className="text-[13.5px] font-semibold text-white">ChatGPT Dot local control</div>
-                  <p className="text-[12px] text-slate-400 leading-relaxed">Allow a trusted local client under your Windows account to list projects and threads, create new Claude/Gemini threads in Auto and GPT threads in Full Access, and send or queue messages. GPT Full Access permits unrestricted filesystem access and no approval prompts. No LAN or internet access. Existing threads are unchanged; turning this off revokes local control.</p>
+              <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-3">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="text-[13.5px] font-semibold text-white">ChatGPT Dot local control</div>
+                    <p className="text-[12px] text-slate-400 leading-relaxed">Allow a trusted local client under your Windows account to list projects and threads, create new Claude/Gemini threads in Auto and GPT threads in Full Access, and send or queue messages. GPT Full Access permits unrestricted filesystem access and no approval prompts. No LAN or internet access. Existing threads are unchanged; turning this off revokes local control.</p>
+                  </div>
+                  <button type="button" role="switch" aria-label="ChatGPT Dot local control" aria-checked={settings.raidenControlEnabled === true && settings.raidenPreferredPermissions === true}
+                    onClick={() => {
+                      const on = settings.raidenControlEnabled === true && settings.raidenPreferredPermissions === true;
+                      if (on || window.confirm('Enable ChatGPT Dot local control? New Claude and Gemini threads will use Auto, and new GPT threads will use Full Access (unrestricted filesystem access and no approval prompts). Messages can use your model allowance.')) {
+                        void onUpdateSettings({
+                          raidenControlEnabled: !on,
+                          raidenPreferredPermissions: !on,
+                          ...(on ? { raidenRoadmapTaskStartEnabled: false } : {}),
+                        });
+                      }
+                    }}
+                    style={settings.raidenControlEnabled && settings.raidenPreferredPermissions ? { backgroundColor: 'var(--accent)' } : undefined}
+                    className={"relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors " + (settings.raidenControlEnabled && settings.raidenPreferredPermissions ? '' : 'bg-white/[0.15]')}>
+                    <span className={"inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform " + (settings.raidenControlEnabled && settings.raidenPreferredPermissions ? 'translate-x-6' : 'translate-x-1')} />
+                  </button>
                 </div>
-                <button type="button" role="switch" aria-label="ChatGPT Dot local control" aria-checked={settings.raidenControlEnabled === true && settings.raidenPreferredPermissions === true}
-                  onClick={() => {
-                    const on = settings.raidenControlEnabled === true && settings.raidenPreferredPermissions === true;
-                    if (on || window.confirm('Enable ChatGPT Dot local control? New Claude and Gemini threads will use Auto, and new GPT threads will use Full Access (unrestricted filesystem access and no approval prompts). Messages can use your model allowance.')) void onUpdateSettings({ raidenControlEnabled: !on, raidenPreferredPermissions: !on });
-                  }}
-                  style={settings.raidenControlEnabled && settings.raidenPreferredPermissions ? { backgroundColor: 'var(--accent)' } : undefined}
-                  className={"relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors " + (settings.raidenControlEnabled && settings.raidenPreferredPermissions ? '' : 'bg-white/[0.15]')}>
-                  <span className={"inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform " + (settings.raidenControlEnabled && settings.raidenPreferredPermissions ? 'translate-x-6' : 'translate-x-1')} />
-                </button>
+
+                <div className="border-t border-white/[0.06] pt-3 flex items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="text-[12.5px] font-semibold text-white">Allow starting dashboard roadmap tasks</div>
+                    <p className="text-[12px] text-slate-400 leading-relaxed">Separate opt-in allowing your authenticated Dot to start a specific existing dashboard roadmap task by exact project ID, task ID, model, and effort when you expressly authorize it. Uses the normal dashboard start path (honoring dependencies, conflicts, PC resource limits, schedule windows, quota, open decisions, and approval boundaries). No force starts, permission changes, or PM gate bypasses. Every request is audited.</p>
+                  </div>
+                  {(() => {
+                    const bridgeOn = settings.raidenControlEnabled === true && settings.raidenPreferredPermissions === true;
+                    const taskStartOn = bridgeOn && settings.raidenRoadmapTaskStartEnabled === true;
+                    return (
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-label="Allow starting dashboard roadmap tasks"
+                        aria-checked={taskStartOn}
+                        disabled={!bridgeOn}
+                        onClick={() => {
+                          if (!bridgeOn) return;
+                          if (
+                            taskStartOn ||
+                            window.confirm(
+                              'Allow ChatGPT Dot to start specific existing dashboard roadmap tasks? Requests require exact project ID, task ID, model, and effort, use the normal dashboard start path (no force starts or confirmation overrides), and can start agent work using your model allowance. Every request is logged and auditable.'
+                            )
+                          ) {
+                            void onUpdateSettings({ raidenRoadmapTaskStartEnabled: !taskStartOn });
+                          }
+                        }}
+                        style={taskStartOn ? { backgroundColor: 'var(--accent)' } : undefined}
+                        className={
+                          'relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ' +
+                          (taskStartOn ? '' : 'bg-white/[0.15]') +
+                          (!bridgeOn ? ' opacity-40 cursor-not-allowed' : '')
+                        }
+                      >
+                        <span
+                          className={
+                            'inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ' +
+                            (taskStartOn ? 'translate-x-6' : 'translate-x-1')
+                          }
+                        />
+                      </button>
+                    );
+                  })()}
+                </div>
               </div>
               {/* Master Toggle Card */}
               <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-3">

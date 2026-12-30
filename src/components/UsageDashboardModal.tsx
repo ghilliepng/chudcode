@@ -519,7 +519,32 @@ export const UsageDashboardModal: React.FC<Props> = ({
                           liveVal = claudeWindows.get(bar.id.slice('claude:'.length));
                         }
                       }
-                      if (bar.estimated && !liveVal) return null;
+                      if (bar.estimated && !liveVal) {
+                        return (
+                          <div
+                            key={bar.id}
+                            className="rounded-xl bg-card border border-white/[0.08] px-5 py-4 space-y-2.5 opacity-85"
+                          >
+                            <div className="flex items-center justify-between gap-3">
+                              <div className="flex items-center gap-2 text-[13.5px] text-white font-semibold">
+                                <span>{bar.label}</span>
+                                <span className="text-[10.5px] font-normal px-1.5 py-0.5 rounded bg-amber-500/12 border border-amber-400/25 text-amber-200/85">
+                                  Est. · no live data
+                                </span>
+                              </div>
+                              <span className="text-[14px] font-mono font-semibold text-slate-400">—</span>
+                            </div>
+                            <div className="relative h-2.5 rounded-full bg-white/[0.08] overflow-hidden" />
+                            <div className="flex items-center justify-between gap-3 text-[11.5px] text-slate-400">
+                              <span className="font-mono">
+                                {bar.usedTokens > 0 ? `${formatTokens(bar.usedTokens)} tok` : 'Local tracking only'}
+                              </span>
+                              <span className="text-slate-500">Claude Code isn&apos;t reporting live limits</span>
+                            </div>
+                          </div>
+                        );
+                      }
+                      const isStaleBar = !liveVal && Boolean(bar.stale);
                       const pctLeft = liveVal ? liveVal.leftPct : bar.pctLeft;
                       const pctUsed = Math.max(0, Math.min(100, 100 - pctLeft));
                       const barResetAt = liveVal
@@ -556,8 +581,13 @@ export const UsageDashboardModal: React.FC<Props> = ({
                         >
                           {/* Top Row: Label on left, % used on right */}
                           <div className="flex items-center justify-between gap-3">
-                            <div className="text-[13.5px] text-white font-semibold">
-                              {bar.label}
+                            <div className="flex items-center gap-2 text-[13.5px] text-white font-semibold">
+                              <span>{bar.label}</span>
+                              {isStaleBar && (
+                                <span className="text-[10.5px] font-normal px-1.5 py-0.5 rounded bg-amber-500/12 border border-amber-400/25 text-amber-200/85">
+                                  Stale
+                                </span>
+                              )}
                             </div>
                             <div className="flex items-center gap-1.5 font-mono">
                               {underPace ? (
@@ -597,6 +627,13 @@ export const UsageDashboardModal: React.FC<Props> = ({
                           <div className="flex items-center justify-between gap-3 text-[11.5px] text-slate-400">
                             <div className="flex items-center gap-2 font-mono">
                               {bar.usedTokens > 0 && <span>{formatTokens(bar.usedTokens)} tok</span>}
+                              {prov === 'claude' && (liveVal || bar.checkedAt) && (
+                                <span className={isStaleBar ? 'text-amber-300/90' : 'text-emerald-400'}>
+                                  {isStaleBar && bar.checkedAt
+                                    ? `Last live ${new Date(bar.checkedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                                    : 'Live'}
+                                </span>
+                              )}
                               {(prov === 'antigravity' || prov === 'codex') && (
                                 <span
                                   className={
@@ -606,7 +643,13 @@ export const UsageDashboardModal: React.FC<Props> = ({
                                       : 'text-slate-500'
                                   }
                                 >
-                                  {geminiCheckLabel(bar.checkedAt, nowTick, bar.checkedSource)}
+                                  {geminiCheckLabel(
+                                    bar.checkedAt,
+                                    nowTick,
+                                    bar.checkedSource === 'agy' || bar.checkedSource === 'manual' || bar.checkedSource === 'codex'
+                                      ? bar.checkedSource
+                                      : undefined
+                                  )}
                                 </span>
                               )}
                             </div>

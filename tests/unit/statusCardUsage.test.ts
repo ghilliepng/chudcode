@@ -1,5 +1,8 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { InspectorPanel, type InspectorPanelProps } from '../../src/components/InspectorPanel';
 import {
   PROVIDER_USAGE_BAR_COLORS,
   USAGE_BAR_CRITICAL_COLOR,
@@ -9,8 +12,8 @@ import {
   formatSlotPercent,
   resolveUsageBarColor,
 } from '../../src/components/usage/statusCardUsage';
-import { DEFAULT_BUDGETS } from '../../shared/pricing';
-import type { UsageAnalyticsResponse, UsageLimitBar } from '../../shared/types';
+import { DEFAULT_BUDGETS, DEFAULT_SETTINGS } from '../../shared/pricing';
+import type { ProviderStatus, UsageAnalyticsResponse, UsageLimitBar } from '../../shared/types';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -207,5 +210,139 @@ describe('statusCardUsage', () => {
 
     assert.deepEqual(blocks[0].primarySlots.map((s) => s.label), ['Session', 'Weekly', 'Fable']);
     assert.deepEqual(blocks[0].extraSlots.map((s) => s.label), ['Weekly · Sonnet']);
+  });
+
+  test('labels stale live readings and estimated-only fallback while preserving all three Claude rows', () => {
+    const now = Date.UTC(2026, 11, 29, 21, 15, 0);
+    const staleCheckedAt = now - 30 * MIN;
+    const staleBlocks = buildProviderUsageBlocks({
+      usageSummary: summary([
+        bar({ id: 'claude:session', provider: 'claude', label: 'Session', pctLeft: 89, resetAt: now + 3 * HOUR + 45 * MIN, stale: true, checkedAt: staleCheckedAt }),
+        bar({ id: 'claude:main', provider: 'claude', label: 'Weekly', pctLeft: 56, resetAt: now + 4 * DAY + 1 * HOUR, stale: true, checkedAt: staleCheckedAt }),
+        bar({ id: 'claude:seven_day_fable', provider: 'claude', label: 'Weekly · Fable', pctLeft: 100, resetAt: now + 2 * DAY + 5 * HOUR, stale: true, checkedAt: staleCheckedAt }),
+      ]),
+      ledger: [],
+      settings,
+      nowTick: now,
+      usageCapturedAt: now,
+    });
+    assert.equal(staleBlocks[0].statusLabel, 'Stale');
+    assert.match(staleBlocks[0].statusDetail || '', /Last live reading/);
+    assert.deepEqual(
+      staleBlocks[0].primarySlots.map((s) => [s.label, formatCompactResetCountdown(s, now), formatSlotPercent(s.pctUsed), Boolean(s.stale)]),
+      [
+        ['Session', '3h 45m', '11%', true],
+        ['Weekly', '4d 1h', '44%', true],
+        ['Fable', '2d 5h', '0%', true],
+      ]
+    );
+
+    const estBlocks = buildProviderUsageBlocks({
+      usageSummary: summary([
+        bar({ id: 'claude:session', provider: 'claude', label: 'Session', pctLeft: 73, estimated: true, usedTokens: 55_000 }),
+        bar({ id: 'claude:main', provider: 'claude', label: 'Weekly', pctLeft: 32, estimated: true, usedTokens: 1_800_000 }),
+      ]),
+      ledger: [],
+      settings,
+      nowTick: now,
+      usageCapturedAt: now,
+    });
+    assert.equal(estBlocks[0].statusLabel, 'Est.');
+    assert.deepEqual(
+      estBlocks[0].primarySlots.map((s) => [s.label, formatSlotPercent(s.pctUsed)]),
+      [
+        ['Session', '—'],
+        ['Weekly', '—'],
+        ['Fable', '—'],
+      ]
+    );
+  });
+
+  test('renders InspectorPanel with all three Claude bars, live values, reset countdowns, and labeled fallbacks', () => {
+    const now = Date.now();
+    const statuses: ProviderStatus[] = [
+      { provider: 'claude', label: 'Claude', available: true, installHint: '', connection: { state: 'connected', checkedAt: now, lastConnectedAt: now } },
+      { provider: 'antigravity', label: 'Gemini', available: true, installHint: '', connection: { state: 'connected', checkedAt: now, lastConnectedAt: now } },
+      { provider: 'codex', label: 'Codex', available: true, installHint: '', connection: { state: 'connected', checkedAt: now, lastConnectedAt: now } },
+    ];
+    const baseProps = (limits: UsageLimitBar[]): InspectorPanelProps => ({
+      activeTab: 'overview',
+      onTabChange: () => {},
+      project: null,
+      session: null,
+      gitInfo: null,
+      connectors: [],
+      ledger: [],
+      usageSummary: summary(limits),
+      providerStatuses: statuses,
+      contextBreakdown: null,
+      contextLoading: false,
+      settings: DEFAULT_SETTINGS,
+      onRefreshGit: () => {},
+      onRefreshContext: () => {},
+      onCompactSession: async () => {},
+      onOpenFolderInExplorer: () => {},
+      onAddWorktreeAsProject: () => {},
+      onOpenUsageDashboard: () => {},
+      onToggleWhiplashClip: () => {},
+      onGetDiff: async () => '',
+      onCommit: async () => ({ ok: true, output: '' }),
+    });
+
+    // Live Claude bars (including Session 11%, Weekly 44%, Fable 0% with independent resets)
+    const liveHtml = renderToStaticMarkup(
+      React.createElement(
+        InspectorPanel,
+        baseProps([
+          bar({ id: 'claude:session', provider: 'claude', label: 'Session', pctLeft: 89, resetAt: now + 3 * HOUR + 45 * MIN + 30_000, checkedAt: now }),
+          bar({ id: 'claude:main', provider: 'claude', label: 'Weekly', pctLeft: 56, resetAt: now + 4 * DAY + 1 * HOUR + 30_000, checkedAt: now }),
+          bar({ id: 'claude:seven_day_fable', provider: 'claude', label: 'Weekly · Fable', pctLeft: 100, resetAt: now + 2 * DAY + 5 * HOUR + 30_000, checkedAt: now }),
+        ])
+      )
+    );
+    assert.match(liveHtml, />Claude</);
+    assert.match(liveHtml, />Session</);
+    assert.match(liveHtml, />Weekly</);
+    assert.match(liveHtml, />Fable</);
+    assert.match(liveHtml, />11%</);
+    assert.match(liveHtml, />44%</);
+    assert.match(liveHtml, />0%</);
+    assert.match(liveHtml, />3h 45m</);
+    assert.match(liveHtml, />4d 1h</);
+    assert.match(liveHtml, />2d 5h</);
+    assert.doesNotMatch(liveHtml, />Stale</);
+    assert.doesNotMatch(liveHtml, />Est\.</);
+
+    // Stale fallback renders all three bars with percentages, countdowns, and Stale badge
+    const staleHtml = renderToStaticMarkup(
+      React.createElement(
+        InspectorPanel,
+        baseProps([
+          bar({ id: 'claude:session', provider: 'claude', label: 'Session', pctLeft: 89, resetAt: now + 3 * HOUR + 45 * MIN + 30_000, stale: true, checkedAt: now - 30 * MIN }),
+          bar({ id: 'claude:main', provider: 'claude', label: 'Weekly', pctLeft: 56, resetAt: now + 4 * DAY + 1 * HOUR + 30_000, stale: true, checkedAt: now - 30 * MIN }),
+          bar({ id: 'claude:seven_day_fable', provider: 'claude', label: 'Weekly · Fable', pctLeft: 100, resetAt: now + 2 * DAY + 5 * HOUR + 30_000, stale: true, checkedAt: now - 30 * MIN }),
+        ])
+      )
+    );
+    assert.match(staleHtml, />Stale</);
+    assert.match(staleHtml, />11%</);
+    assert.match(staleHtml, />44%</);
+    assert.match(staleHtml, />0%</);
+
+    // Estimated-only fallback keeps all three rows visible with Est. badge rather than blank
+    const estHtml = renderToStaticMarkup(
+      React.createElement(
+        InspectorPanel,
+        baseProps([
+          bar({ id: 'claude:session', provider: 'claude', label: 'Session', pctLeft: 73, estimated: true }),
+          bar({ id: 'claude:main', provider: 'claude', label: 'Weekly', pctLeft: 32, estimated: true }),
+        ])
+      )
+    );
+    assert.match(estHtml, />Claude</);
+    assert.match(estHtml, />Est\.</);
+    assert.match(estHtml, />Session</);
+    assert.match(estHtml, />Weekly</);
+    assert.match(estHtml, />Fable</);
   });
 });

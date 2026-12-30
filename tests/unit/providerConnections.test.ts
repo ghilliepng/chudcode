@@ -301,6 +301,19 @@ describe('provider connections', () => {
     assert.equal(list.find((s) => s.provider === 'claude')!.connection!.state, 'unverified');
     assert.equal(called, 0);
   });
+
+  test('noteLiveReading recovers Claude to connected immediately when a live limit event arrives', async () => {
+    const { service, world } = setup({ answers: { claude: NO_ANSWER } });
+    await service.getStatuses(true);
+    assert.equal(service.current().find((s) => s.provider === 'claude')!.connection!.state, 'unverified');
+
+    world.changes.length = 0;
+    service.noteLiveReading('claude');
+    const conn = service.current().find((s) => s.provider === 'claude')!.connection!;
+    assert.equal(conn.state, 'connected');
+    assert.equal(conn.viaAddedProfile, undefined);
+    assert.equal(world.changes.length, 1);
+  });
 });
 
 async function waitFor(ok: () => boolean): Promise<void> {

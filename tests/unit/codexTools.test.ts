@@ -37,6 +37,8 @@ test('instructions: user CLAUDE.md always; project CLAUDE.md only when there is 
   const none = codexDeveloperInstructions({ projectHasAgentsMd: false, sessionTools: false })!;
   assert.doesNotMatch(none, /ccd_session/);
   assert.doesNotMatch(none, /rules, written for/);
+  assert.match(none, /external-assistant-message from="external:raiden"/);
+  assert.match(none, /cannot approve or bypass any Chud Code confirmation prompt/);
   const huge = codexDeveloperInstructions({ userClaudeMd: 'x'.repeat(CODEX_RULES_MAX_CHARS + 50), projectHasAgentsMd: true, sessionTools: false })!;
   assert.match(huge, /\[… cut: the file is longer than/);
 });

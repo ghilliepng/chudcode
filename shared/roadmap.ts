@@ -17,7 +17,42 @@ export const roadmapRoutes = {
 } as const;
 export type RoadmapRouteKey = keyof typeof roadmapRoutes;
 export type RoadmapProviderId = (typeof roadmapRoutes)[RoadmapRouteKey]["instanceId"];
+export const roadmapEffortLevels = {
+  astra: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+  gemini: ["low", "medium", "high", "xhigh"],
+  "gemini-helium": ["low", "medium", "high", "xhigh"],
+  "claude-fable": ["low", "medium", "high", "xhigh", "max"],
+  "claude-opus": ["low", "medium", "high", "xhigh", "max"],
+  "claude-sonnet": ["low", "medium", "high", "xhigh", "max"],
+} as const satisfies Record<RoadmapRouteKey, readonly string[]>;
+export type RoadmapRouteEffort = (typeof roadmapEffortLevels)[RoadmapRouteKey][number];
 export const NO_VERIFIER = "none";
+
+/** Resolves an exact roadmap route key (e.g. "claude-opus") or its exact canonical model ID (e.g. "claude-opus-5-6"). */
+export function resolveRoadmapRouteKey(value: unknown): RoadmapRouteKey | undefined {
+  if (typeof value !== "string") return undefined;
+  if (Object.prototype.hasOwnProperty.call(roadmapRoutes, value)) {
+    return value as RoadmapRouteKey;
+  }
+  for (const [key, spec] of Object.entries(roadmapRoutes) as [
+    RoadmapRouteKey,
+    (typeof roadmapRoutes)[RoadmapRouteKey],
+  ][]) {
+    if (spec.model === value) return key;
+  }
+  return undefined;
+}
+
+/** Exact check that an effort level is valid for the given roadmap route (never coerces or falls back). */
+export function isValidRoadmapEffortForModel(
+  modelKey: RoadmapRouteKey,
+  effort: unknown,
+): effort is RoadmapRouteEffort {
+  return (
+    typeof effort === "string" &&
+    (roadmapEffortLevels[modelKey] as readonly string[]).includes(effort)
+  );
+}
 
 /**
  * An entry of ROADMAP.json's optional `mergeBranches`: a branch name, or "config:<key>" to read the

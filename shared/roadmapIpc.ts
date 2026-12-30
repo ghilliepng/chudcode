@@ -5,6 +5,56 @@
  */
 
 import { LOAD_LIMIT_RANGE, isLoadLimits, type LoadLimits, type LoadWindow } from './roadmapLoad';
+import type { Phase, Profile, RoadmapProviderId, RoadmapRouteEffort, RoadmapRouteKey } from './roadmap';
+
+/** Safe read-only task summary returned to owner-enabled ChatGPT Dot local control. */
+export interface ExternalRoadmapTaskSummary {
+  readonly id: string;
+  readonly title: string;
+  readonly phase: Phase;
+  readonly status: 'todo' | 'in-progress' | 'done';
+  readonly model: string;
+  readonly effort: string;
+  readonly verifier: string;
+  readonly resourceProfile: Profile;
+  readonly dependsOn: readonly string[];
+  readonly openDecisions: number;
+  readonly hasAcceptance: boolean;
+  readonly linkedThreadId: string | null;
+  readonly hasPullRequest: boolean;
+  readonly queueReason: string | null;
+}
+
+export interface ExternalRoadmapStartRequest {
+  readonly requestId: string;
+  readonly projectId: string;
+  readonly taskId: string;
+  readonly model: RoadmapRouteKey;
+  readonly effort: RoadmapRouteEffort;
+  readonly actor: 'external:raiden';
+}
+
+export type ExternalRoadmapStartStatus = 'started' | 'blocked' | 'confirmation_required';
+
+export interface ExternalRoadmapStartResult {
+  readonly ok: boolean;
+  readonly status: ExternalRoadmapStartStatus;
+  readonly reason?: string;
+  readonly message: string;
+  /** Mirrors `message` when `ok` is false, matching other Raiden bridge error responses. */
+  readonly error?: string;
+  readonly projectId: string;
+  readonly taskId: string;
+  readonly model?: RoadmapRouteKey;
+  readonly resolvedModel?: string;
+  readonly provider?: RoadmapProviderId;
+  readonly effort?: RoadmapRouteEffort;
+  readonly phase?: Phase;
+  readonly sessionId?: string;
+  readonly warnings?: readonly string[];
+  readonly openDecisions?: number;
+  readonly queueReason?: string;
+}
 
 /** The fork's `roadmapStarts`: which tasks to (re)register for auto-start plus the host settings snapshot. */
 export interface RoadmapStartsSettings {

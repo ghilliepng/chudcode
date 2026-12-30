@@ -248,7 +248,7 @@ test('sidebar subagent counts match the Subagents panel for every thread as agen
 test('main sidebar partition hides all subagents while preserving parent-child relationships and working status', () => {
   const now = 1_700_000_000_000;
   const sessions: Session[] = [
-    makeSession({ id: 'root-1', title: 'Catgirl horror project', status: 'idle', createdAt: now - 5000 }),
+    makeSession({ id: 'root-1', title: 'Demo game project', status: 'idle', createdAt: now - 5000 }),
     makeSession({
       id: 'sub-1',
       parentId: 'root-1',

@@ -32,6 +32,8 @@ export interface LimitRecord {
   overage?: boolean;
   fiveHour?: WindowReading;
   sevenDay?: WindowReading;
+  /** Model-scoped weekly windows (e.g. seven_day_fable) keyed by canonical window id. */
+  scoped?: Record<string, WindowReading>;
   model?: string;
   effort?: string;
   compacted?: boolean;

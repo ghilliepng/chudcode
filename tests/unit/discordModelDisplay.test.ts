@@ -253,7 +253,7 @@ describe('formatDiscordModelAndEffort', () => {
       'Qwen3.8-27B (Local)'
     );
     assert.equal(
-      formatDiscordModelAndEffort({ provider: 'ollama', model: 'C:\\Users\\Cam\\Secret Folder\\model.gguf', effort: 'high' }),
+      formatDiscordModelAndEffort({ provider: 'ollama', model: 'C:\\Users\\Developer\\Secret Folder\\model.gguf', effort: 'high' }),
       'model.gguf (Local)'
     );
   });
@@ -304,9 +304,9 @@ describe('DiscordRpcService presence integration', () => {
     assert.ok(!JSON.stringify(frames[0]).includes('Secret Folder Name'));
 
     // Explicit display name is shown without leaking the underlying folder
-    store.renameProject(project.id, 'Okaerinyasai');
+    store.renameProject(project.id, 'DemoProject');
     rpc.notifyProjectRenamed();
-    assert.equal(frames.at(-1)!.args.activity.details, 'Thinking... · Okaerinyasai');
+    assert.equal(frames.at(-1)!.args.activity.details, 'Thinking... · DemoProject');
     assert.equal(frames.at(-1)!.args.activity.state, 'Claude Opus 5.6 Max');
 
     // Effort change on Claude updates immediately (xhigh -> Extra)

@@ -74,6 +74,7 @@ import {
   type ParsedSyntheticUserMessage,
   type SideSessionReportStatus,
 } from '../../shared/syntheticUserMessage';
+import { parseDotMessage } from '../../shared/dotMessage';
 import { MarkdownView } from './MarkdownView';
 import { ImageLightboxModal, type LightboxImageTarget } from './ImageLightboxModal';
 import { KanseiDoriftoOverlay } from './KanseiDoriftoOverlay';
@@ -1836,7 +1837,8 @@ const MessageBlock = React.memo<{
   onOpenFilePath?: (filePath: string) => void;
 }>(function MessageBlock({ msg, onZoomImage, onSelectSession, onOpenFilePath }) {
   if (msg.role === 'user') {
-    const synthetic = parseSyntheticUserMessage(msg);
+    const dotMessage = parseDotMessage(msg);
+    const synthetic = dotMessage ? null : parseSyntheticUserMessage(msg);
     if (synthetic && !msg.images?.length && !msg.attachments?.length) {
       return <SyntheticUserMessageCard parsed={synthetic} onSelectSession={onSelectSession} />;
     }
@@ -1883,9 +1885,18 @@ const MessageBlock = React.memo<{
             <span>auto-resume</span>
           </span>
         )}
-        {msg.content && (
+        {(dotMessage || msg.content) && (
           <div className="max-w-[82%] rounded-xl px-4 py-2.5 bg-white/[0.09] border border-white/[0.1] text-[15px] leading-relaxed text-white whitespace-pre-wrap shadow-sm">
-            {msg.content}
+            {dotMessage ? (
+              <>
+                {dotMessage.body}
+                <span className={`block text-[12px] text-slate-400 ${dotMessage.body ? 'mt-1.5' : ''}`}>
+                  {dotMessage.displaySuffix}
+                </span>
+              </>
+            ) : (
+              msg.content
+            )}
           </div>
         )}
       </div>

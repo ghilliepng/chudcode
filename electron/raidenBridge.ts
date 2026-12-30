@@ -3,10 +3,24 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import type { ChatFileAttachment, CreateSessionRequest, Project, Session } from '../shared/types';
+import {
+  isValidRoadmapEffortForModel,
+  resolveRoadmapRouteKey,
+  roadmapEffortLevels,
+  roadmapRoutes,
+  type RoadmapProviderId,
+  type RoadmapRouteKey,
+} from '../shared/roadmap';
+import type {
+  ExternalRoadmapStartRequest,
+  ExternalRoadmapStartResult,
+  ExternalRoadmapTaskSummary,
+} from '../shared/roadmapIpc';
 
 // "Raiden" in this file's identifiers, the descriptor name and the CLI is the original name of the
 // ChatGPT Dot local control bridge. They are a compatibility contract with existing clients: don't rename.
 export const RAIDEN_BRIDGE_FILE = 'raiden-control.json';
+export const RAIDEN_ROADMAP_AUDIT_FILE = 'raiden-roadmap-audit.jsonl';
 export function raidenThreadPermissions(provider: CreateSessionRequest['provider'], ownerOptIn: boolean) {
   return { permissionMode: ownerOptIn ? 'auto' as const : 'manual' as const, codexFullAccess: ownerOptIn && provider === 'codex' };
 }
@@ -14,6 +28,7 @@ type Reply = { ok: boolean; delivery?: 'delivered' | 'queued'; error?: string; m
 type Deps = {
   dataDir: string;
   enabled: () => boolean;
+  roadmapTaskStartEnabled?: () => boolean;
   projects: () => Project[];
   sessions: () => Session[];
   getSession: (id: string) => Session | undefined;
@@ -21,12 +36,38 @@ type Deps = {
   send: (id: string, text: string, queue: boolean, attachments?: ChatFileAttachment[]) => Promise<Reply>;
   revokeQueued: () => void;
   models: (provider: CreateSessionRequest['provider']) => string[];
+  isProviderDisconnected?: (provider: RoadmapProviderId) => boolean;
+  listRoadmapTasks?: (
+    projectId: string
+  ) => Promise<{ ok: true; hasRoadmap: boolean; tasks: ExternalRoadmapTaskSummary[] } | { ok: false; error: string }>;
+  getRoadmapTask?: (
+    projectId: string,
+    taskId: string
+  ) => Promise<{ ok: true; task: ExternalRoadmapTaskSummary } | { ok: false; status: number; error: string }>;
+  startRoadmapTask?: (req: ExternalRoadmapStartRequest) => Promise<ExternalRoadmapStartResult>;
   log?: (message: string) => void;
 };
 type Result = { status: number; body: Record<string, unknown> };
 const fail = (status: number, error: string): Result => ({ status, body: { ok: false, error } });
 const ok = (body: Record<string, unknown> = {}, status = 200): Result => ({ status, body: { ok: true, ...body } });
 const idPattern = /^[A-Za-z0-9_-]{1,128}$/;
+const roadmapTaskIdPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/;
+const ROADMAP_START_ALLOWED_KEYS = new Set(['requestId', 'projectId', 'taskId', 'model', 'effort']);
+const ROADMAP_START_FORBIDDEN_OVERRIDE_KEYS = new Set([
+  'force',
+  'forced',
+  'confirmed',
+  'confirm',
+  'bypass',
+  'bypassLimits',
+  'skipDependencies',
+  'skipResourceLimits',
+  'startNow',
+  'permissionMode',
+  'codexFullAccess',
+  'approve',
+  'approvalToken',
+]);
 const maxBody = 256 * 1024;
 const maxImageBytes = 12 * 1024 * 1024;
 const maxSendBody = 17 * 1024 * 1024;
@@ -72,6 +113,54 @@ export class RaidenBridge {
   private requests = new Map<string, { hash: string; result: Promise<Result> }>();
   constructor(private readonly deps: Deps) {}
   private get file() { return path.join(this.deps.dataDir, RAIDEN_BRIDGE_FILE); }
+  private get roadmapAuditFile() { return path.join(this.deps.dataDir, RAIDEN_ROADMAP_AUDIT_FILE); }
+  private isRoadmapTaskStartEnabled(): boolean {
+    return this.desired && this.deps.enabled() && this.deps.roadmapTaskStartEnabled?.() === true;
+  }
+  private auditRoadmapStart(entry: {
+    requestId?: string;
+    projectId?: string;
+    taskId?: string;
+    model?: string;
+    effort?: string;
+    status: 'started' | 'blocked' | 'confirmation_required' | 'rejected';
+    reason?: string;
+    sessionId?: string;
+    replayed?: boolean;
+  }): void {
+    const record = {
+      at: new Date().toISOString(),
+      actor: 'external:raiden',
+      action: 'roadmap_task_start',
+      requestId: entry.requestId ?? null,
+      projectId: entry.projectId ?? null,
+      taskId: entry.taskId ?? null,
+      model: entry.model ?? null,
+      effort: entry.effort ?? null,
+      status: entry.status,
+      reason: entry.reason ?? null,
+      sessionId: entry.sessionId ?? null,
+      replayed: entry.replayed === true,
+    };
+    this.deps.log?.(
+      `roadmap-start actor=external:raiden status=${record.status}` +
+        (record.reason ? ` reason=${record.reason}` : '') +
+        (record.requestId ? ` requestId=${record.requestId}` : '') +
+        (record.projectId ? ` projectId=${record.projectId}` : '') +
+        (record.taskId ? ` taskId=${record.taskId}` : '') +
+        (record.model ? ` model=${record.model}` : '') +
+        (record.effort ? ` effort=${record.effort}` : '') +
+        (record.sessionId ? ` sessionId=${record.sessionId}` : '') +
+        (record.replayed ? ' replayed=true' : '')
+    );
+    try {
+      const target = this.roadmapAuditFile;
+      if (fs.existsSync(target) && fs.lstatSync(target).isSymbolicLink()) return;
+      fs.appendFileSync(target, JSON.stringify(record) + '\n', { mode: 0o600 });
+    } catch {
+      /* never fail a bridge response on audit file write error */
+    }
+  }
   sync(enabled: boolean): Promise<void> {
     this.desired = enabled === true;
     if (!this.desired) this.deps.revokeQueued();
@@ -140,7 +229,25 @@ export class RaidenBridge {
     if (req.method === 'GET' && route === '/v1/projects') {
       return ok({ projects: this.deps.projects().map(p => ({ id: p.id, name: p.displayName || p.name })) });
     }
-    if (req.method === 'GET' && route === '/v1/models') { return ok({ models: { claude: this.deps.models('claude'), codex: this.deps.models('codex'), antigravity: this.deps.models('antigravity') } }); }
+    if (req.method === 'GET' && route === '/v1/models') {
+      const roadmapModels = Object.fromEntries(
+        (Object.entries(roadmapRoutes) as [RoadmapRouteKey, (typeof roadmapRoutes)[RoadmapRouteKey]][]).map(
+          ([key, spec]) => [
+            key,
+            {
+              provider: spec.instanceId,
+              model: spec.model,
+              efforts: [...roadmapEffortLevels[key]],
+              available: !(this.deps.isProviderDisconnected?.(spec.instanceId) === true),
+            },
+          ]
+        )
+      );
+      return ok({
+        models: { claude: this.deps.models('claude'), codex: this.deps.models('codex'), antigravity: this.deps.models('antigravity') },
+        roadmapModels,
+      });
+    }
     if (req.method === 'GET' && route === '/v1/threads') {
       return ok({ threads: this.deps.sessions().filter(s => s && !s.originToolUseId).map(thread) });
     }
@@ -148,7 +255,38 @@ export class RaidenBridge {
       const s = this.deps.getSession(route!.split('/').pop()!);
       return s && !s.originToolUseId ? ok({ thread: thread(s) }) : fail(404, 'Thread not found.');
     }
-    if (req.method !== 'POST' || (route !== '/v1/threads' && route !== '/v1/send')) return fail(404, 'Unsupported operation.');
+    if (req.method === 'GET' && route && /^\/v1\/roadmap\/projects\/[A-Za-z0-9_-]{1,128}\/tasks$/.test(route)) {
+      const projectId = route.split('/')[4]!;
+      if (!this.deps.projects().some(p => p.id === projectId)) return fail(404, 'Project not found.');
+      if (!this.deps.listRoadmapTasks) return fail(503, 'Roadmap host is unavailable.');
+      const listed = await this.deps.listRoadmapTasks(projectId);
+      if (!listed.ok) return fail(500, listed.error);
+      return ok({
+        projectId,
+        roadmapTaskStartEnabled: this.isRoadmapTaskStartEnabled(),
+        hasRoadmap: listed.hasRoadmap,
+        tasks: listed.tasks,
+      });
+    }
+    if (req.method === 'GET' && route && /^\/v1\/roadmap\/projects\/[A-Za-z0-9_-]{1,128}\/tasks\/[^/]+$/.test(route)) {
+      const parts = route.split('/');
+      const projectId = parts[4]!;
+      let taskId: string;
+      try { taskId = decodeURIComponent(parts[6]!); } catch { return fail(400, 'Invalid taskId.'); }
+      if (!roadmapTaskIdPattern.test(taskId)) return fail(400, 'Invalid taskId.');
+      if (!this.deps.projects().some(p => p.id === projectId)) return fail(404, 'Project not found.');
+      if (!this.deps.getRoadmapTask) return fail(503, 'Roadmap host is unavailable.');
+      const found = await this.deps.getRoadmapTask(projectId, taskId);
+      if (!found.ok) return fail(found.status, found.error);
+      return ok({
+        projectId,
+        roadmapTaskStartEnabled: this.isRoadmapTaskStartEnabled(),
+        task: found.task,
+      });
+    }
+    if (req.method !== 'POST' || (route !== '/v1/threads' && route !== '/v1/send' && route !== '/v1/roadmap/start')) {
+      return fail(404, 'Unsupported operation.');
+    }
     if (req.headers['content-type'] !== 'application/json') return fail(415, 'Expected application/json.');
     let buffer = Buffer.alloc(0);
     for await (const chunk of req) {
@@ -162,16 +300,63 @@ export class RaidenBridge {
       if (!body || typeof body !== 'object' || Array.isArray(body)) return fail(400, 'Expected an object.');
     } catch { return fail(400, 'Invalid JSON.'); }
     if (!this.permitted(req)) return fail(403, 'ChatGPT Dot local control is disabled.');
+    if (route === '/v1/roadmap/start' && !this.isRoadmapTaskStartEnabled()) {
+      const msg = 'ChatGPT Dot dashboard roadmap task start is disabled. Enable it in Chudcode Settings > Remote Control.';
+      this.auditRoadmapStart({
+        requestId: typeof body.requestId === 'string' ? body.requestId.slice(0, 128) : undefined,
+        projectId: typeof body.projectId === 'string' ? body.projectId.slice(0, 128) : undefined,
+        taskId: typeof body.taskId === 'string' ? body.taskId.slice(0, 80) : undefined,
+        model: typeof body.model === 'string' ? body.model.slice(0, 80) : undefined,
+        effort: typeof body.effort === 'string' ? body.effort.slice(0, 40) : undefined,
+        status: 'blocked',
+        reason: 'roadmap_task_start_disabled',
+      });
+      return { status: 403, body: { ok: false, status: 'blocked', reason: 'roadmap_task_start_disabled', message: msg, error: msg } };
+    }
     const key = body.requestId;
     if (typeof key !== 'string' || !idPattern.test(key)) return fail(400, 'A unique requestId is required.');
     const hash = crypto.createHash('sha256').update(route + '\n' + buffer.toString('utf8')).digest('hex');
     const existing = this.requests.get(key);
-    if (existing) return existing.hash === hash ? existing.result : fail(409, 'requestId already used for a different operation.');
+    if (existing) {
+      if (existing.hash !== hash) {
+        if (route === '/v1/roadmap/start') {
+          this.auditRoadmapStart({
+            requestId: key,
+            projectId: typeof body.projectId === 'string' ? body.projectId.slice(0, 128) : undefined,
+            taskId: typeof body.taskId === 'string' ? body.taskId.slice(0, 80) : undefined,
+            status: 'rejected',
+            reason: 'request_id_conflict',
+          });
+        }
+        return fail(409, 'requestId already used for a different operation.');
+      }
+      const cached = await existing.result;
+      if (route === '/v1/roadmap/start') {
+        const cachedStatus = cached.body.status;
+        this.auditRoadmapStart({
+          requestId: key,
+          projectId: typeof cached.body.projectId === 'string' ? cached.body.projectId : undefined,
+          taskId: typeof cached.body.taskId === 'string' ? cached.body.taskId : undefined,
+          model: typeof cached.body.model === 'string' ? cached.body.model : undefined,
+          effort: typeof cached.body.effort === 'string' ? cached.body.effort : undefined,
+          status:
+            cachedStatus === 'started' || cachedStatus === 'blocked' || cachedStatus === 'confirmation_required'
+              ? cachedStatus
+              : 'rejected',
+          reason: typeof cached.body.reason === 'string' ? cached.body.reason : undefined,
+          sessionId: typeof cached.body.sessionId === 'string' ? cached.body.sessionId : undefined,
+          replayed: true,
+        });
+      }
+      return cached;
+    }
     // Do not evict receipts during this bridge lifetime: a retry must not start another turn.
     if (this.requests.size >= 1000) return fail(429, 'Request receipt limit reached; turn the bridge off and on to renew it.');
     const result = Promise.resolve().then(() => {
       if (!this.desired || !this.deps.enabled()) return fail(403, 'ChatGPT Dot local control is disabled.');
-      return route === '/v1/threads' ? this.create(body) : this.send(body);
+      if (route === '/v1/threads') return this.create(body);
+      if (route === '/v1/send') return this.send(body);
+      return this.startRoadmapTask(body, key);
     });
     this.requests.set(key, { hash, result });
     return result;
@@ -216,5 +401,105 @@ export class RaidenBridge {
     // throw we keep them, since the runner may already have saved the message.
     if (!result.ok) for (const a of attachments) { try { fs.unlinkSync(a.path); } catch { /* leave private attachment */ } }
     return { status: result.ok ? 200 : 409, body: result };
+  }
+  private async startRoadmapTask(body: Record<string, unknown>, requestId: string): Promise<Result> {
+    const reject = (status: number, reason: string, message: string, extra: Record<string, unknown> = {}): Result => {
+      this.auditRoadmapStart({
+        requestId,
+        projectId: typeof body.projectId === 'string' ? body.projectId.slice(0, 128) : undefined,
+        taskId: typeof body.taskId === 'string' ? body.taskId.slice(0, 80) : undefined,
+        model: typeof body.model === 'string' ? body.model.slice(0, 80) : undefined,
+        effort: typeof body.effort === 'string' ? body.effort.slice(0, 40) : undefined,
+        status: status === 403 ? 'blocked' : 'rejected',
+        reason,
+      });
+      return {
+        status,
+        body: { ok: false, status: 'blocked', reason, message, error: message, ...extra },
+      };
+    };
+
+    if (!this.isRoadmapTaskStartEnabled()) {
+      return reject(
+        403,
+        'roadmap_task_start_disabled',
+        'ChatGPT Dot dashboard roadmap task start is disabled. Enable it in Chudcode Settings > Remote Control.'
+      );
+    }
+    if (!this.deps.startRoadmapTask) {
+      return reject(503, 'roadmap_unavailable', 'Roadmap host is unavailable.');
+    }
+
+    for (const field of Object.keys(body)) {
+      if (!ROADMAP_START_ALLOWED_KEYS.has(field)) {
+        if (ROADMAP_START_FORBIDDEN_OVERRIDE_KEYS.has(field)) {
+          return reject(
+            400,
+            'disallowed_override_field',
+            `Field "${field}" is not allowed: force starts, confirmation overrides, and permission-mode changes are prohibited.`
+          );
+        }
+        return reject(400, 'unsupported_field', `Unsupported field "${field}" in roadmap task start request.`);
+      }
+    }
+
+    const { projectId, taskId, model, effort } = body;
+    if (typeof projectId !== 'string' || !idPattern.test(projectId) || projectId === '__no_folder__') {
+      return reject(400, 'invalid_project_id', 'An exact existing projectId is required.');
+    }
+    if (!this.deps.projects().some(p => p.id === projectId)) {
+      return reject(404, 'unknown_project', 'Project not found.', { projectId });
+    }
+    if (typeof taskId !== 'string' || !roadmapTaskIdPattern.test(taskId)) {
+      return reject(400, 'invalid_task_id', 'An exact roadmap taskId is required.', { projectId });
+    }
+    const resolvedModel = resolveRoadmapRouteKey(model);
+    if (!resolvedModel) {
+      return reject(
+        400,
+        'invalid_model',
+        `Select a valid roadmap model (${Object.keys(roadmapRoutes).join(', ')}).`,
+        { projectId, taskId }
+      );
+    }
+    if (!isValidRoadmapEffortForModel(resolvedModel, effort)) {
+      return reject(
+        400,
+        'invalid_effort',
+        `Select a valid effort for ${resolvedModel} (${roadmapEffortLevels[resolvedModel].join(', ')}).`,
+        { projectId, taskId, model: resolvedModel }
+      );
+    }
+
+    const outcome = await this.deps.startRoadmapTask({
+      requestId,
+      projectId,
+      taskId,
+      model: resolvedModel,
+      effort,
+      actor: 'external:raiden',
+    });
+
+    this.auditRoadmapStart({
+      requestId,
+      projectId,
+      taskId,
+      model: outcome.model ?? resolvedModel,
+      effort: outcome.effort ?? effort,
+      status: outcome.status,
+      reason: outcome.reason,
+      sessionId: outcome.sessionId,
+      replayed: false,
+    });
+
+    const httpStatus =
+      outcome.ok && outcome.status === 'started'
+        ? 200
+        : outcome.reason === 'unknown_project' || outcome.reason === 'no_roadmap' || outcome.reason === 'task_not_found'
+          ? 404
+          : outcome.reason === 'invalid_model_or_effort'
+            ? 400
+            : 409;
+    return { status: httpStatus, body: { ...outcome } };
   }
 }

@@ -7,6 +7,7 @@ import childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { LimitLog } from '../../electron/limitLog';
 import { UsageAnalyticsService } from '../../electron/usageAnalytics';
 import { LocalStore } from '../../electron/store';
 import type { GeminiManualUsageInput, UsageAnalyticsResponse, UsageLimitBar } from '../../shared/types';
@@ -405,5 +406,183 @@ describe('Claude live limits and Fable window', () => {
     assert.ok(emitted[0].limits.every((b) => b.estimated && b.usedTokens === 7), 'tokens stay, percentages are hidden');
     svc.claudeUnavailable();
     assert.equal(emitted.length, 1, 'nothing left to change');
+  });
+
+  test('startup recovers live Claude bars from limit-log.jsonl when usage-summary-cache.json only has estimated rows', () => {
+    const dir = tempDir('claude-log-seed');
+    const now = Date.now();
+    const fiveHrReset = now + 3 * H + 45 * 60_000;
+    const sevenDayReset = now + 4 * 24 * H;
+    const fableReset = now + 2 * 24 * H;
+
+    // Write a usage-summary-cache.json matching a legacy broken on-disk state (estimated rows, no claude field)
+    fs.writeFileSync(
+      path.join(dir, 'usage-summary-cache.json'),
+      JSON.stringify({
+        version: 1,
+        cachedAt: now - 30_000,
+        summary: {
+          timeframe: '90d',
+          availableProjects: [],
+          totals: {
+            sessions: 1,
+            costUsd: 10,
+            processedTokens: 1000,
+            cachedInput: 0,
+            uncachedInput: 1000,
+            cacheWrite: 0,
+            output: 0,
+            cacheSavingsUsd: 0,
+            costByType: { input: 10, cacheRead: 0, cacheWrite: 0, output: 0 },
+          },
+          providers: [],
+          series: [],
+          models: [],
+          limits: [
+            { id: 'claude:session', provider: 'claude', label: 'Session', pctLeft: 73, paceLeftPct: 76, usedUsd: 31, capUsd: 120, usedTokens: 55_000, resetInMs: 13_000_000, estimated: true },
+            { id: 'claude:main', provider: 'claude', label: 'Weekly', pctLeft: 32, paceLeftPct: 58, usedUsd: 1000, capUsd: 1500, usedTokens: 1_800_000, resetInMs: 350_000_000, estimated: true },
+          ],
+        },
+      }),
+      'utf8'
+    );
+
+    const log = new LimitLog(() => dir);
+    // Older poll had Fable; newer rate_limit_event had 5-hour 11% & weekly 44%
+    log.poll({
+      ok: true,
+      source: 'live',
+      fetchedAt: new Date(now - 35 * 60_000).toISOString(),
+      limits: [
+        { id: 'seven_day', label: '7-day', usedPct: 43, leftPct: 57, resetsAt: new Date(sevenDayReset).toISOString() },
+        { id: 'seven_day_fable', label: 'Weekly · Fable', usedPct: 0, leftPct: 100, resetsAt: new Date(fableReset).toISOString() },
+      ],
+    });
+    log.rateLimitEvent(
+      'sess-1',
+      'cli-1',
+      {
+        status: 'allowed',
+        unifiedWindows: {
+          five_hour: { utilization: 0.11, resetsAt: fiveHrReset / 1000 },
+          seven_day: { utilization: 0.44, resetsAt: sevenDayReset / 1000 },
+        },
+      },
+      now - 60_000
+    );
+
+    const svc = new UsageAnalyticsService(new LocalStore(dir));
+    const inner = svc as unknown as {
+      summaryCache: { cachedAt: number; data: UsageAnalyticsResponse } | null;
+      cloneWithAdjustedResets: (data: UsageAnalyticsResponse, at: number) => UsageAnalyticsResponse;
+    };
+    const res = inner.cloneWithAdjustedResets(inner.summaryCache!.data, inner.summaryCache!.cachedAt);
+    const sessionBar = res.limits.find((b) => b.id === 'claude:session')!;
+    const weeklyBar = res.limits.find((b) => b.id === 'claude:main')!;
+    const fableBar = res.limits.find((b) => b.id === 'claude:seven_day_fable')!;
+
+    assert.equal(sessionBar.estimated, undefined);
+    assert.equal(sessionBar.stale, undefined);
+    assert.equal(sessionBar.pctLeft, 89);
+    assert.equal(sessionBar.resetAt, fiveHrReset);
+
+    assert.equal(weeklyBar.estimated, undefined);
+    assert.equal(weeklyBar.stale, undefined);
+    assert.equal(weeklyBar.pctLeft, 56);
+    assert.equal(weeklyBar.resetAt, sevenDayReset);
+
+    assert.equal(fableBar.estimated, undefined);
+    assert.equal(fableBar.stale, true, 'older Fable reading with future reset is preserved and marked stale');
+    assert.equal(fableBar.pctLeft, 100);
+    assert.equal(fableBar.resetAt, fableReset);
+  });
+
+  test('aged Claude reading with active future reset stays labeled stale while partial rate_limit_event preserves Fable', () => {
+    const dir = tempDir('claude-stale-active');
+    const emitted: UsageAnalyticsResponse[] = [];
+    const svc = new UsageAnalyticsService(new LocalStore(dir), (ev) => {
+      if (ev.type === 'usage-updated' && ev.usageSummary) emitted.push(ev.usageSummary);
+    });
+    const inner = svc as unknown as {
+      summaryCache: { cachedAt: number; data: UsageAnalyticsResponse } | null;
+      cloneWithAdjustedResets: (data: UsageAnalyticsResponse, at: number) => UsageAnalyticsResponse;
+    };
+    const now = Date.now();
+    const fiveHrReset = now + 3 * H;
+    const weeklyReset = now + 4 * 24 * H;
+    const fableReset = now + 2 * 24 * H;
+
+    inner.summaryCache = {
+      cachedAt: now,
+      data: {
+        timeframe: '90d',
+        availableProjects: [],
+        totals: {
+          sessions: 0,
+          costUsd: 0,
+          processedTokens: 0,
+          cachedInput: 0,
+          uncachedInput: 0,
+          cacheWrite: 0,
+          output: 0,
+          cacheSavingsUsd: 0,
+          costByType: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+        },
+        providers: [],
+        series: [],
+        models: [],
+        limits: [
+          { id: 'claude:session', provider: 'claude', label: 'Session', pctLeft: 90, paceLeftPct: 80, usedUsd: 0, capUsd: 100, usedTokens: 0, resetInMs: 0, estimated: true },
+          { id: 'claude:main', provider: 'claude', label: 'Weekly', pctLeft: 50, paceLeftPct: 50, usedUsd: 0, capUsd: 1000, usedTokens: 0, resetInMs: 0, estimated: true },
+        ],
+      },
+    };
+
+    // Full get_usage reading 25 min ago
+    svc.updateClaudeLive({
+      ok: true,
+      source: 'live',
+      fetchedAt: new Date(now - 25 * 60_000).toISOString(),
+      limits: [
+        { id: 'five_hour', label: '5-hour', usedPct: 5, leftPct: 95, resetsAt: new Date(fiveHrReset).toISOString() },
+        { id: 'seven_day', label: '7-day', usedPct: 40, leftPct: 60, resetsAt: new Date(weeklyReset).toISOString() },
+        { id: 'seven_day_fable', label: 'Weekly · Fable', usedPct: 0, leftPct: 100, resetsAt: new Date(fableReset).toISOString() },
+      ],
+    });
+
+    // Transient poll failure marks stale without wiping active windows
+    svc.markClaudeStale();
+    const afterStale = emitted.at(-1)!;
+    assert.deepEqual(
+      afterStale.limits.map((b) => [b.id, b.pctLeft, Boolean(b.estimated), Boolean(b.stale)]),
+      [
+        ['claude:session', 95, false, true],
+        ['claude:main', 60, false, true],
+        ['claude:seven_day_fable', 100, false, true],
+      ]
+    );
+
+    // Partial rate_limit_event updates Session & Weekly live while keeping active Fable stale
+    svc.updateClaudeLive(
+      {
+        ok: true,
+        source: 'live',
+        fetchedAt: new Date(now).toISOString(),
+        limits: [
+          { id: 'five_hour', label: '5-hour', usedPct: 11, leftPct: 89, resetsAt: new Date(fiveHrReset).toISOString(), observedAt: now, source: 'event' },
+          { id: 'seven_day', label: '7-day', usedPct: 44, leftPct: 56, resetsAt: new Date(weeklyReset).toISOString(), observedAt: now, source: 'event' },
+        ],
+      },
+      { partial: true }
+    );
+    const afterEvent = emitted.at(-1)!;
+    assert.deepEqual(
+      afterEvent.limits.map((b) => [b.id, b.pctLeft, Boolean(b.estimated), Boolean(b.stale)]),
+      [
+        ['claude:session', 89, false, false],
+        ['claude:main', 56, false, false],
+        ['claude:seven_day_fable', 100, false, true],
+      ]
+    );
   });
 });

@@ -83,6 +83,7 @@ import type { CodexService } from './codexService';
 import { readCodexThreadContext } from './codexContext';
 import type { HeavyJobsService } from './heavyJobs';
 import { heavyInstruction } from '../shared/heavyJobs';
+import { DOT_SESSION_POLICY, formatDotMessagePrompt, parseDotMessage } from '../shared/dotMessage';
 import { SESSION_TOOL_TOKEN_ENV, SessionToolBridge } from './sessionToolBridge';
 import { SESSION_MGMT_SERVER, SESSION_SERVER } from './sessionTools';
 import {
@@ -665,6 +666,22 @@ export const CHUD_DISPLAY_NOTE =
   'Two images in the same folder with the same name apart from a `_before` / `_after` suffix (e.g. `wing_before.png` and `wing_after.png`) show as one tile that opens a drag-slider before/after comparison. ' +
   'To give the user a comparison, save the pair that way and link both exact files separately. Only link a directory when you intentionally want the user to browse its contents.';
 
+/**
+ * Full trusted system prompt appended to every Claude CLI session (fresh, resumed, forked, and
+ * post-compaction). Fixed and static so it stays prompt-cached across turns.
+ */
+export const CHUD_CLAUDE_SYSTEM_PROMPT = `${CHUD_DISPLAY_NOTE}\n\n${DOT_SESSION_POLICY}`;
+
+/**
+ * Trusted standing session notes injected once per Antigravity ACP process (fresh or resumed) and
+ * re-injected once after compaction, since Antigravity takes no client system prompt.
+ */
+export function antigravityStandingNoteText(heavyNames?: readonly string[]): string {
+  const parts = [DOT_SESSION_POLICY];
+  if (heavyNames !== undefined) parts.unshift(heavyInstruction(heavyNames));
+  return `[Note from Chud Code: ${parts.join('\n\n')}]`;
+}
+
 /** How long to wait for Claude to name a new session (it usually takes well under a second). */
 const AI_TITLE_TIMEOUT_MS = 15_000;
 /** Most of the first message sent to the title generator. */
@@ -786,7 +803,7 @@ export interface ClaudeSdkMcpHost {
     message: Record<string, unknown>
   ): Promise<Record<string, unknown> | null>;
   /** Optional SDK hook callbacks, registered with the stream-json `initialize` request. */
-  hookMatchers?(): { event: 'PreToolUse'; matcher: string; callbackId: string }[];
+  hookMatchers?(sessionId?: string): { event: 'PreToolUse'; matcher: string; callbackId: string }[];
   handleHookCallback?(
     sessionId: string,
     callbackId: string,
@@ -830,9 +847,17 @@ function buildPriorHistoryPrefix(messages: ChatMessage[]): string {
     '[Continuing existing conversation in this thread — prior messages below for context:]',
   ];
   for (const m of recent) {
-    const speaker = m.role === 'user' ? 'User' : `Assistant (${m.model || m.provider || 'previous'})`;
-    const body = m.content?.trim()
-      ? m.content.trim().slice(0, 1400)
+    const dotMsg = m.role === 'user' ? parseDotMessage(m) : null;
+    const speaker = dotMsg
+      ? `External Assistant (ChatGPT Dot, ${dotMsg.fromId})`
+      : m.role === 'user'
+        ? 'User'
+        : `Assistant (${m.model || m.provider || 'previous'})`;
+    const rawContent = dotMsg
+      ? formatDotMessagePrompt(dotMsg.body, dotMsg.fromName)
+      : m.content?.trim();
+    const body = rawContent
+      ? rawContent.slice(0, 1400)
       : m.tools?.length
         ? `(Ran ${m.tools.length} tools)`
         : '(empty)';
@@ -1135,6 +1160,7 @@ export class CliRunner {
   private claudeProjectsRoot: () => string = defaultClaudeProjectsRoot;
   private idleCompactTimeoutMs = IDLE_COMPACT_TIMEOUT_MS;
   private readonly limitLog = new LimitLog(() => this.store.getDataDir());
+  private onMainClaudeRateLimit: ((info: unknown) => void) | null = null;
   private autoResumeHooks: AutoResumeHooks | null = null;
 
   private readonly emit: (event: StreamEventPayload) => void;
@@ -1177,6 +1203,11 @@ export class CliRunner {
       this.browserBridgeStarting = null; // let a later send try again
     });
     return this.browserBridgeStarting;
+  }
+
+  /** Receives `rate_limit_info` from this PC's own Claude login so live usage bars stay fresh even when `get_usage` can't answer. */
+  setMainClaudeRateLimitHandler(fn: ((info: unknown) => void) | null): void {
+    this.onMainClaudeRateLimit = fn;
   }
 
   /** Register the in-process MCP servers (ccd_session / ccd_session_mgmt) for Claude sessions. */
@@ -1855,8 +1886,8 @@ export class CliRunner {
   }
 
   /** The stream-json `initialize` request registering SDK hooks, or null when there are none. */
-  private claudeInitializeLine(): string | null {
-    const hookMatchers = (this.sdkMcpHost?.hookMatchers?.() || []).filter(
+  private claudeInitializeLine(sessionId?: string): string | null {
+    const hookMatchers = (this.sdkMcpHost?.hookMatchers?.(sessionId) || []).filter(
       (h) => h.event === 'PreToolUse' && /^[A-Za-z0-9_|*-]{1,100}$/.test(h.matcher) && /^[a-z0-9_]{1,64}$/.test(h.callbackId)
     );
     if (hookMatchers.length === 0) return null;
@@ -2290,7 +2321,7 @@ export class CliRunner {
     /** Set once the CLI shows it is handling /compact (for CLIs that don't name the message on the result). */
     let compactSeen = false;
     try {
-      const init = this.claudeInitializeLine();
+      const init = this.claudeInitializeLine(session.id);
       if (init) child.stdin.write(init, 'utf8');
       child.stdin.write(
         JSON.stringify({ type: 'user', uuid: compactUuid, message: { role: 'user', content: '/compact' } }) + '\n',
@@ -2322,8 +2353,11 @@ export class CliRunner {
         return;
       }
       if (ev.type === 'rate_limit_event') {
-        // The log tracks this PC's login only.
-        if (!session.claudeAccountId) this.limitLog.rateLimitEvent(session.id, outcome.forkId || undefined, ev.rate_limit_info);
+        // The log and live usage bars track this PC's login only.
+        if (!session.claudeAccountId) {
+          this.limitLog.rateLimitEvent(session.id, outcome.forkId || undefined, ev.rate_limit_info);
+          this.onMainClaudeRateLimit?.(ev.rate_limit_info);
+        }
         if ((ev.rate_limit_info as { status?: unknown } | undefined)?.status === 'rejected') outcome.limited = true;
         return;
       }
@@ -2717,12 +2751,14 @@ export class CliRunner {
       !session.titleRenamed &&
       (session.title === 'New session' || !session.title)
     ) {
+      const dotForTitle = parseDotMessage({ role: 'user', content: req.prompt, origin: internal.origin });
+      const cleanPromptForTitle = (dotForTitle ? dotForTitle.body : req.prompt).trim();
       const titleSeed =
-        req.prompt.trim() ||
+        cleanPromptForTitle ||
         (cleanedAttachments.length > 0 ? `Attached: ${cleanedAttachments[0].name}` : 'New session');
       session.title = titleSeed.slice(0, 52) + (titleSeed.length > 52 ? '…' : '');
       const description = [
-        req.prompt.trim(),
+        cleanPromptForTitle,
         cleanedAttachments.length > 0 ? `Attached: ${cleanedAttachments.map((a) => a.name).join(', ')}` : '',
       ]
         .filter(Boolean)
@@ -2984,7 +3020,7 @@ ${effectivePrompt}`
     // - For other CLIs, close stdin immediately so they never hang waiting for stdin EOF.
     try {
       if (session.provider === 'claude') {
-        const init = this.claudeInitializeLine();
+        const init = this.claudeInitializeLine(session.id);
         if (init) child.stdin.write(init, 'utf8');
         if (session.ultracode) {
           const request = ultracodeRequest(true);
@@ -3421,7 +3457,10 @@ ${effectivePrompt}`
           }
         }
         if (ev.type === 'rate_limit_event') {
-          if (!session.claudeAccountId) this.limitLog.rateLimitEvent(session.id, session.cliSessionId, ev.rate_limit_info);
+          if (!session.claudeAccountId) {
+            this.limitLog.rateLimitEvent(session.id, session.cliSessionId, ev.rate_limit_info);
+            this.onMainClaudeRateLimit?.(ev.rate_limit_info);
+          }
           limitRejected = (ev.rate_limit_info as { status?: unknown } | undefined)?.status === 'rejected';
         }
         if (ev.type === 'system' && ev.subtype === 'status' && ev.compact_result === 'failed') {
@@ -4931,6 +4970,7 @@ ${effectivePrompt}`
     let stderrText = '';
     let acpSessionId: string | null = null;
     let resumedOk = false;
+    let needsStandingNotes = true;
     let retriedWithoutMcp = false;
     let acpMcpServers: AcpStdioServer[] = [];
     let disposed = false;
@@ -5199,9 +5239,14 @@ ${effectivePrompt}`
       session.totalUsage.outputTokens += usage.outputTokens;
       session.totalUsage.cacheReadTokens += usage.cacheReadTokens;
       session.totalUsage.cacheWriteTokens += usage.cacheWriteTokens;
+      const prevContextTokens = session.lastContextTokens || 0;
       if (usage.inputTokens + usage.cacheReadTokens + usage.outputTokens > 0) {
-        session.lastContextTokens =
+        const nextContextTokens =
           usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens + usage.outputTokens;
+        if (prevContextTokens >= 20_000 && nextContextTokens < prevContextTokens * 0.6) {
+          needsStandingNotes = true;
+        }
+        session.lastContextTokens = nextContextTokens;
       }
       session.totalCostUsd = Number((session.totalCostUsd + costUsd).toFixed(6));
 
@@ -5520,9 +5565,19 @@ ${effectivePrompt}`
       const textBody =
         isWarmTurn || resumedOk ? currentTurn.promptWithAttachments : currentTurn.effectivePrompt;
       const promptBlocks: Record<string, unknown>[] = [{ type: 'text', text: textBody }];
-      // Gemini takes no system prompt from a client: standing notes go with each process's first message.
-      if (!isWarmTurn && this.heavyJobs) {
-        promptBlocks.unshift({ type: 'text', text: `[Note from Chud Code: ${heavyInstruction(this.store.getSettings().heavyCommandNames)}]` });
+      // Gemini takes no system prompt from a client: standing notes go with each process's first
+      // message (fresh or resumed) and once again after compaction trims earlier turns.
+      const isCompactCmd = /^\/compact(\s|$)/i.test(textBody.trim());
+      if (isCompactCmd) {
+        needsStandingNotes = true;
+      } else if (!isWarmTurn || needsStandingNotes) {
+        needsStandingNotes = false;
+        promptBlocks.unshift({
+          type: 'text',
+          text: antigravityStandingNoteText(
+            this.heavyJobs ? (this.store.getSettings().heavyCommandNames ?? []) : undefined
+          ),
+        });
       }
       for (const att of currentTurn.cleanedAttachments) {
         if (!att.isImage) continue;
@@ -6565,7 +6620,7 @@ ${effectivePrompt}`
       if (effort) args.push('--effort', effort);
       args.push(
         '--append-system-prompt',
-        CHUD_DISPLAY_NOTE
+        CHUD_CLAUDE_SYSTEM_PROMPT
       );
       const forkId = safeSessionId(session.forkFromCliSessionId);
       if (resumeId) args.push('--resume', resumeId);

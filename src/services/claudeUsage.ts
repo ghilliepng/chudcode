@@ -254,6 +254,137 @@ export function normalizeUsage(raw: unknown): ClaudeLimitWindow[] {
   return out;
 }
 
+function formatScopedLabel(suffix: string): string {
+  const cleaned = suffix.replace(/_/g, ' ').trim();
+  if (!cleaned) return 'Weekly';
+  return `Weekly · ${cleaned.charAt(0).toUpperCase()}${cleaned.slice(1).toLowerCase()}`;
+}
+
+function rateLimitWindowFromObj(
+  id: string,
+  label: string,
+  node: unknown,
+  observedAt?: number
+): ClaudeLimitWindow | null {
+  if (!isObj(node)) return null;
+  const rawUtil =
+    typeof node.utilization === 'number'
+      ? node.utilization
+      : typeof node.utilization === 'string' && node.utilization.trim() !== ''
+        ? Number(node.utilization)
+        : NaN;
+  if (!Number.isFinite(rawUtil) || rawUtil < 0) return null;
+  // In Claude Code's `rate_limit_event`, `utilization` is a 0..1 fraction (e.g. 0.11 = 11%, 1 = 100%).
+  const pct = rawUtil <= 1 ? clampPct(rawUtil * 100) : clampPct(rawUtil);
+  const usedPct = Math.round(pct);
+  const leftPct = Math.round(100 - usedPct);
+  const resetsAt = extractResets(node);
+  return {
+    id,
+    label,
+    usedPct,
+    leftPct,
+    ...(resetsAt ? { resetsAt } : {}),
+    ...(observedAt ? { observedAt, source: 'event' as const } : {}),
+  };
+}
+
+/**
+ * Parses a Claude Code stream-json `rate_limit_event`'s `rate_limit_info` into canonical
+ * `ClaudeLimitWindow`s (5-hour, 7-day, 30-day, and any model-scoped `seven_day_*` windows).
+ */
+export function normalizeRateLimitEvent(info: unknown, now = Date.now()): ClaudeLimitWindow[] {
+  if (!isObj(info)) return [];
+  const out: ClaudeLimitWindow[] = [];
+  const seen = new Set<string>();
+  const add = (w: ClaudeLimitWindow | null) => {
+    if (!w || seen.has(w.id)) return;
+    seen.add(w.id);
+    out.push(w);
+  };
+
+  const windows = isObj(info.unifiedWindows) ? info.unifiedWindows : null;
+  const canonicalFor = (key: string): { id: string; label: string } | null => {
+    const nk = normKey(key);
+    if (nk === 'fivehour' || nk === '5h' || nk === 'session') return { id: 'five_hour', label: '5-hour' };
+    if (nk === 'sevenday' || nk === '7d' || nk === 'weekly') return { id: 'seven_day', label: '7-day' };
+    if (nk === 'thirtyday' || nk === '30d' || nk === 'monthly') return { id: 'thirty_day', label: '30-day' };
+    if (/^seven_day_.+/i.test(key) || /^sevenDay[A-Z].*/.test(key)) {
+      const suffix = key.replace(/^seven_day_/i, '').replace(/^sevenDay/i, '').trim();
+      const normSuffix = normKey(suffix);
+      if (!normSuffix || normSuffix === 'oauthapps' || normSuffix === 'cowork') return null;
+      return { id: `seven_day_${normSuffix}`, label: formatScopedLabel(suffix) };
+    }
+    return null;
+  };
+
+  if (windows) {
+    for (const [key, val] of Object.entries(windows)) {
+      const meta = canonicalFor(key);
+      if (!meta) continue;
+      add(rateLimitWindowFromObj(meta.id, meta.label, val, now));
+    }
+  }
+
+  if (typeof info.rateLimitType === 'string' && info.rateLimitType) {
+    const meta = canonicalFor(info.rateLimitType);
+    if (meta && !seen.has(meta.id)) {
+      add(rateLimitWindowFromObj(meta.id, meta.label, info, now));
+    }
+  }
+
+  return sortClaudeWindows(out);
+}
+
+const CORE_WINDOW_ORDER: Record<string, number> = {
+  five_hour: 0,
+  seven_day: 1,
+  thirty_day: 2,
+};
+
+function sortClaudeWindows(windows: ClaudeLimitWindow[]): ClaudeLimitWindow[] {
+  return [...windows].sort((a, b) => {
+    const oa = CORE_WINDOW_ORDER[a.id] ?? 10;
+    const ob = CORE_WINDOW_ORDER[b.id] ?? 10;
+    if (oa !== ob) return oa - ob;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+/**
+ * Merges incoming Claude limit windows with an existing set.
+ * - Full snapshots (`replaceAll: true`, e.g. from `get_usage`) replace the full set.
+ * - Partial snapshots (`replaceAll: false`, e.g. from `rate_limit_event` or log seed) update the
+ *   windows they carry while preserving any other non-expired windows (such as `seven_day_fable`).
+ */
+export function mergeClaudeWindows(
+  prev: readonly ClaudeLimitWindow[] | undefined,
+  incoming: readonly ClaudeLimitWindow[],
+  now: number,
+  opts?: { replaceAll?: boolean; defaultSource?: ClaudeLimitWindow['source'] }
+): ClaudeLimitWindow[] {
+  const stampedIncoming = incoming.map((w) => ({
+    ...w,
+    observedAt: w.observedAt ?? now,
+    source: w.source ?? opts?.defaultSource ?? 'usage',
+  }));
+  if (opts?.replaceAll || !prev?.length) {
+    return sortClaudeWindows(stampedIncoming);
+  }
+  const byId = new Map<string, ClaudeLimitWindow>();
+  for (const w of prev) {
+    const resetMs = w.resetsAt ? Date.parse(w.resetsAt) : NaN;
+    if (Number.isFinite(resetMs) && resetMs <= now) continue;
+    byId.set(w.id, w);
+  }
+  for (const w of stampedIncoming) {
+    const existing = byId.get(w.id);
+    if (existing && (existing.observedAt ?? 0) > (w.observedAt ?? now)) continue;
+    byId.set(w.id, w);
+  }
+  return sortClaudeWindows(Array.from(byId.values()));
+}
+
 // ── public API ───────────────────────────────────────────────────────────
 
 /** A reading from an idle chat process is reused this long. */
@@ -271,6 +402,53 @@ let inflight: Promise<ClaudeUsageSnapshot> | null = null;
 /** Read the existing usage cache without issuing any new request. */
 export function peekClaudeUsage(): ClaudeUsageSnapshot | null {
   return last?.snapshot ?? null;
+}
+
+/**
+ * Records a live `rate_limit_event` from a main-account Claude Code process.
+ * Updates the shared live cache (merging with any still-valid scoped windows like Fable)
+ * and clears transient `get_usage` failures so all callers get fresh live data immediately.
+ */
+export function recordClaudeRateLimitEvent(info: unknown, now = Date.now()): ClaudeUsageSnapshot | null {
+  const incoming = normalizeRateLimitEvent(info, now);
+  if (incoming.length === 0) return null;
+  const merged = mergeClaudeWindows(last?.snapshot.limits, incoming, now, {
+    replaceAll: false,
+    defaultSource: 'event',
+  });
+  const snapshot: ClaudeUsageSnapshot = {
+    ok: true,
+    source: 'live',
+    fetchedAt: new Date(now).toISOString(),
+    limits: merged,
+  };
+  last = { at: now, ttl: LIVE_TTL_MS, snapshot };
+  lastFailure = null;
+  return snapshot;
+}
+
+/**
+ * Seeds the in-memory cache on startup from persisted/logged readings when nothing fresher is in
+ * memory yet. Uses `ttl: 0` so the first `getClaudeUsage()` still tries live `get_usage`, falling
+ * back to this reading if `get_usage` fails.
+ */
+export function seedClaudeUsage(snapshot: ClaudeUsageSnapshot | null, now = Date.now()): void {
+  if (!snapshot || !snapshot.limits.length) return;
+  const fetchedAtMs = Date.parse(snapshot.fetchedAt);
+  const at = Number.isFinite(fetchedAtMs) ? fetchedAtMs : now;
+  if (last && last.at >= at) return;
+  const active = snapshot.limits.filter((w) => !w.resetsAt || Date.parse(w.resetsAt) > now);
+  if (active.length === 0) return;
+  last = {
+    at,
+    ttl: 0,
+    snapshot: {
+      ok: true,
+      source: now - at <= CLAUDE_USAGE_STALE_MAX_MS ? snapshot.source : 'cached',
+      fetchedAt: new Date(at).toISOString(),
+      limits: active,
+    },
+  };
 }
 
 /** `get_usage` from an idle Claude chat process: its `rate_limits` object, or null when none can answer. */
@@ -332,7 +510,8 @@ function startRead(): Promise<ClaudeUsageSnapshot> {
   const run: Promise<ClaudeUsageSnapshot> = readClaudeUsage().then(
     ({ limits, ttl }) => {
       const at = Date.now();
-      const snapshot: ClaudeUsageSnapshot = { ok: true, source: 'live', fetchedAt: new Date(at).toISOString(), limits };
+      const stamped = limits.map((w) => ({ ...w, observedAt: w.observedAt ?? at, source: w.source ?? ('usage' as const) }));
+      const snapshot: ClaudeUsageSnapshot = { ok: true, source: 'live', fetchedAt: new Date(at).toISOString(), limits: stamped };
       if (inflight === run) {
         last = { at, ttl, snapshot };
         lastFailure = null;

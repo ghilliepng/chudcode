@@ -44,6 +44,7 @@ import {
   resolveTurnCompletedAt,
 } from '../../shared/turnTimestamp';
 import { parseSyntheticUserMessage } from '../../shared/syntheticUserMessage';
+import { parseDotMessage } from '../../shared/dotMessage';
 import { composerConfigAfterSnapshot } from '../../shared/composerConfig';
 import { addConfirmation, removeConfirmation, type ConfirmationQueues } from '../../shared/confirmationQueue';
 import { ConfirmCard } from '../../src/components/ConfirmCard';
@@ -375,7 +376,8 @@ const MessageBubble: React.FC<{
   }, [msg.images, msg.blocks, msg.attachments, token, apiBase]);
 
   if (msg.role === 'user') {
-    const synthetic = imageList.length === 0 ? parseSyntheticUserMessage(msg) : null;
+    const dotMessage = parseDotMessage(msg);
+    const synthetic = !dotMessage && imageList.length === 0 ? parseSyntheticUserMessage(msg) : null;
     if (synthetic) {
       return (
         <div className="space-y-1.5">
@@ -468,7 +470,16 @@ const MessageBubble: React.FC<{
           }}
           className="max-w-[88%] rounded-2xl rounded-br-md border px-3.5 py-2.5 text-[14.5px] text-white whitespace-pre-wrap break-words leading-relaxed"
         >
-          {msg.content}
+          {dotMessage ? (
+            <>
+              {dotMessage.body}
+              <span className={`block text-[11.5px] text-slate-300/75 ${dotMessage.body ? 'mt-1.5' : ''}`}>
+                {dotMessage.displaySuffix}
+              </span>
+            </>
+          ) : (
+            msg.content
+          )}
         </div>
       </div>
     );

@@ -264,6 +264,86 @@ describe('getClaudeUsage', () => {
     const marked = (stale: boolean) => buildChudLimitPools(live.limits, [], clock, stale)[0].windows.map((w) => w.estimated === true);
     assert.deepEqual([marked(false)[0], marked(true)[0]], [false, true]);
   });
+
+  test('rate_limit_event updates live cache even when get_usage fails and preserves active Fable window', async () => {
+    const at = clock;
+    const fableReset = new Date(at + 3 * 86_400_000).toISOString();
+    probe = async () => ({
+      five_hour: { utilization: 3, resets_at: new Date(at + 4 * 3_600_000).toISOString() },
+      seven_day: { utilization: 43, resets_at: new Date(at + 4 * 86_400_000).toISOString() },
+      seven_day_fable: { utilization: 0, resets_at: fableReset },
+    });
+    await usage.getClaudeUsage();
+
+    // Now get_usage starts failing (e.g. rate_limits: null)
+    probe = failing;
+    clock = at + 20 * 60_000;
+    await assert.rejects(usage.getClaudeUsage());
+
+    // A live Claude turn emits rate_limit_event with five_hour & seven_day (0..1 fractions, Unix sec resetsAt)
+    const fiveHrResetSec = Math.floor((clock + 3 * 3_600_000) / 1000);
+    const sevenDayResetSec = Math.floor((clock + 4 * 86_400_000) / 1000);
+    const recorded = usage.recordClaudeRateLimitEvent(
+      {
+        status: 'allowed',
+        unifiedWindows: {
+          five_hour: { utilization: 0.11, resetsAt: fiveHrResetSec },
+          seven_day: { utilization: 0.44, resetsAt: sevenDayResetSec },
+        },
+      },
+      clock
+    );
+    assert.ok(recorded);
+    assert.equal(recorded!.source, 'live');
+    assert.deepEqual(
+      recorded!.limits.map((w) => [w.id, w.usedPct, w.leftPct]),
+      [
+        ['five_hour', 11, 89],
+        ['seven_day', 44, 56],
+        ['seven_day_fable', 0, 100],
+      ]
+    );
+    assert.equal(recorded!.limits.find((w) => w.id === 'seven_day_fable')?.resetsAt, fableReset);
+
+    // getClaudeUsage immediately serves the fresh live reading without re-hitting failing get_usage
+    const snap = await usage.getClaudeUsage();
+    assert.equal(snap.source, 'live');
+    assert.equal(snap.limits[0].usedPct, 11);
+    assert.equal(snap.limits[1].usedPct, 44);
+    noHttp();
+  });
+
+  test('normalizeRateLimitEvent parses top-level rateLimitType and scoped seven_day_fable windows', () => {
+    const t = clock;
+    const resetsAtSec = Math.floor((t + 2 * 86_400_000) / 1000);
+    const single = usage.normalizeRateLimitEvent(
+      { status: 'rejected', rateLimitType: 'five_hour', utilization: 1, resetsAt: resetsAtSec },
+      t
+    );
+    assert.deepEqual(
+      single.map((w) => [w.id, w.usedPct, w.leftPct]),
+      [['five_hour', 100, 0]]
+    );
+
+    const scopedEv = usage.normalizeRateLimitEvent(
+      {
+        status: 'allowed',
+        unifiedWindows: {
+          five_hour: { utilization: 0, resetsAt: resetsAtSec },
+          seven_day_fable: { utilization: 0.25, resetsAt: resetsAtSec },
+          seven_day_oauth_apps: { utilization: 0.5, resetsAt: resetsAtSec },
+        },
+      },
+      t
+    );
+    assert.deepEqual(
+      scopedEv.map((w) => [w.id, w.label, w.usedPct]),
+      [
+        ['five_hour', '5-hour', 0],
+        ['seven_day_fable', 'Weekly · Fable', 25],
+      ]
+    );
+  });
 });
 
 test('no source file knows a Claude token, credential file or private endpoint', () => {

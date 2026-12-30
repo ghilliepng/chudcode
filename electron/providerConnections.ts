@@ -181,6 +181,19 @@ export class ProviderConnectionService {
     return this.current();
   }
 
+  /**
+   * A live quota reading from this PC's own login proves the primary account is connected right now
+   * (recovers immediately if an earlier auth check timed out or ran mid-token-renewal).
+   */
+  noteLiveReading(provider: ProviderId): void {
+    const cur = this.connections.get(provider);
+    if (cur?.state === 'connected' && !cur.viaAddedProfile) {
+      this.lastConnectedAt[provider] = this.now();
+      return;
+    }
+    this.set(provider, 'connected', undefined, false);
+  }
+
   /** After a setup window opened: check that provider every few seconds until it connects (at most 10 minutes). */
   watch(provider: ProviderId): void {
     if (provider === 'ollama' || provider === 'gemini') return;
