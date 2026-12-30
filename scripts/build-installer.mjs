@@ -10,7 +10,7 @@ const APP_DIR = path.join(ROOT, 'release', 'Chud Code');
 const ICON_PATH = path.join(ROOT, 'build', 'icon.ico');
 const OUT_DIR = path.join(ROOT, 'release');
 
-export function findIsccExecutable(env = process.env): string | null {
+export function findIsccExecutable(env = process.env) {
   const candidates = [
     env.INNO_ISCC,
     path.join(env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Inno Setup 6', 'ISCC.exe'),
@@ -33,11 +33,11 @@ export function findIsccExecutable(env = process.env): string | null {
   return null;
 }
 
-export function installerFilenameForVersion(version: string): string {
+export function installerFilenameForVersion(version) {
   return `Chud-Code-v${version}-win-x64-Setup.exe`;
 }
 
-export function verifyInstalledDir(installDir: string, expectedCommit?: string): void {
+export function verifyInstalledDir(installDir, expectedCommit) {
   const required = [
     'Chud Code.exe',
     path.join('resources', 'app', 'package.json'),
@@ -134,12 +134,22 @@ async function main() {
         stdio: 'inherit',
         timeout: 120_000,
       });
-      if (fs.existsSync(path.join(tmpInstall, 'Chud Code.exe'))) {
+      // Inno Setup's unins000.exe spawns a temp copy and returns immediately while uninstalling asynchronously.
+      const exePath = path.join(tmpInstall, 'Chud Code.exe');
+      const deadline = Date.now() + 30_000;
+      while (Date.now() < deadline && (fs.existsSync(exePath) || fs.existsSync(uninstaller))) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      if (fs.existsSync(exePath)) {
         throw new Error('Chud Code.exe remained after silent uninstall');
       }
       console.log('Installer silent install & uninstall verification passed.');
     } finally {
-      fs.rmSync(tmpInstall, { recursive: true, force: true });
+      try {
+        fs.rmSync(tmpInstall, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
+      } catch {
+        // best-effort cleanup
+      }
     }
   }
 }

@@ -75,7 +75,10 @@ jobs:
             exit 1
           fi
           (cd release && 7z a -tzip -mx=7 "../$zip" "Chud Code" > /dev/null)
-          previous="$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_SHA^" 2>/dev/null || true)"
+          previous="$(gh release view --json tagName --jq .tagName 2>/dev/null || true)"
+          if [ -z "$previous" ] || [ "$previous" = "$TAG" ] || ! git rev-parse -q --verify "refs/tags/$previous" >/dev/null; then
+            previous="$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_SHA^" 2>/dev/null || true)"
+          fi
           {
             echo 'Run `Chud-Code-'"$TAG"'-win-x64-Setup.exe` for a per-user Windows install (recommended; no admin prompt needed, keeps automatic rolling updates enabled), or extract `Chud-Code-'"$TAG"'-win-x64.zip` and run `Chud Code/Chud Code.exe`.'
             if [ -n "$previous" ]; then
