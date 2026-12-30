@@ -12,6 +12,7 @@ import { saveRoadmap } from '../../electron/roadmap/store';
 import { git, admission, type Config } from '../../electron/roadmap/host';
 import { tick, type LaunchInput, type WorkerShell } from '../../electron/roadmap/runner';
 import { DEFAULT_LOAD_LIMITS, type LoadWindow } from '../../shared/roadmapLoad';
+import type { GateTurn } from '../../electron/heavyJobs';
 import type { PullRequestState } from '../../electron/roadmap/pullRequest';
 
 // Ported from the fork's roadmapRunner.test.ts. Adaptations: shells are WorkerShell (activity/provider),
@@ -128,6 +129,7 @@ describe('roadmap operations', () => {
           await commit();
         }
         const published: string[] = [];
+        let gateTurn: (key: string, label: string) => GateTurn | null = () => null;
         await writeFile(file, JSON.stringify({ version: 1, milestones: [{ tasks: [job] }] }));
         await writeFile(
           config,
@@ -139,7 +141,7 @@ describe('roadmap operations', () => {
                 mode: 'assisted',
                 allowedTasks: ['A'],
                 target: 'main',
-                gate: [process.execPath, '-e', 'process.exit(0)'],
+                gate: [process.execPath, '-e', 'process.stdout.write("x".repeat(20e6), () => process.exit(process.env.CHUD_HEAVY_LEASE === "turn" ? 0 : 1))'],
               },
             },
           }),
@@ -171,6 +173,10 @@ describe('roadmap operations', () => {
               return 'https://example.org/pull/1';
             },
             async () => prStateValue,
+            undefined,
+            undefined,
+            undefined,
+            { gamingMode: true, gateTurn: (key, label) => gateTurn(key, label) },
           );
           return JSON.parse(await readFile(file, 'utf8')).milestones[0].tasks[0] as Job;
         };
@@ -265,7 +271,21 @@ describe('roadmap operations', () => {
         const doc = JSON.parse(await readFile(file, 'utf8'));
         doc.milestones[0].tasks[0].approvedCommit = head;
         await writeFile(file, JSON.stringify(doc));
-        assert.equal((await step()).phase, 'integrated');
+        // Gaming Mode: the gate waits for its turn without holding the pass, and gives it back afterwards.
+        const asked: string[] = [];
+        gateTurn = (key, label) => (asked.push(key + label), null);
+        const waits = await step();
+        assert.deepEqual([waits.phase, waits.queueReason], ['ready to merge', 'Waiting for its turn to build (Gaming Mode)']);
+        assert.equal((await step()).phase, 'ready to merge');
+        assert.equal(asked.length, 2);
+        assert.equal(asked[0], asked[1], 'the same place in the queue');
+        assert.notEqual(await git(root, 'rev-parse', 'HEAD'), head);
+        let released = 0;
+        let pid: number | undefined;
+        gateTurn = () => ({ env: { ...process.env, CHUD_HEAVY_LEASE: 'turn' }, started: (p) => (pid = p), release: () => released++ });
+        const passed = await step();
+        assert.deepEqual([passed.phase, passed.queueReason, released], ['integrated', undefined, 1]);
+        assert.ok(pid);
         assert.equal((await step()).phase, 'done');
         assert.equal(await git(root, 'rev-parse', 'HEAD'), head);
       } finally {

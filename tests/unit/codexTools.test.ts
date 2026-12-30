@@ -66,6 +66,12 @@ test('context from disk: AGENTS.md anywhere from cwd up to the git root wins; sk
   assert.match(ctx.developerInstructions!, /Always build\./);
   assert.doesNotMatch(ctx.developerInstructions!, /keep edits small/, 'AGENTS.md at the git root: project CLAUDE.md not sent');
 
+  // Builds and in-game tests go through chud-heavy (Gaming Mode)
+  assert.doesNotMatch(ctx.developerInstructions!, /chud-heavy/);
+  const heavy = readCodexThreadContext({ home, cwd: sub, sessionTools: true, heavyNames: ['Soak.ps1'] }).developerInstructions!;
+  assert.match(heavy, /chud-heavy run --kind build -- /);
+  assert.match(heavy, /RunLanes\.ps1, Soak\.ps1/);
+
   // Edits apply to the next thread (read fresh each time)
   fs.writeFileSync(path.join(home, '.claude', 'CLAUDE.md'), 'Never build.');
   assert.match(readCodexThreadContext({ home, cwd: sub, sessionTools: false }).developerInstructions!, /Never build\./);

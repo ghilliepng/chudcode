@@ -109,6 +109,7 @@ const api: CommandDeckAPI = {
   importClaudeChats: (projectDirKeys?: string[], sources?: string[]) =>
     ipcRenderer.invoke('claude:import-chats', projectDirKeys, sources),
   updateSettings: (patch: Partial<AppSettings>) => ipcRenderer.invoke('settings:update', patch),
+  getHeavyJobs: () => ipcRenderer.invoke('heavy:status'),
   listClaudeMcpServers: () => ipcRenderer.invoke('mcp:claude-servers'),
   getModelCatalog: (force?: boolean) => ipcRenderer.invoke('models:catalog', force === true),
   getCodexStatus: (force?: boolean) => ipcRenderer.invoke('codex:status', force === true),

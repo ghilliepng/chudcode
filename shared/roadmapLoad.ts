@@ -132,8 +132,12 @@ export function evaluateLoad(input: {
   readonly running: readonly RunningWork[];
   readonly profile: LoadProfile;
   readonly now: number;
+  /** Gaming Mode: builds and in-game tests queue on their own, so what is left of any task is light work. */
+  readonly gamingMode?: boolean;
 }): LoadHold | null {
-  const { load, limits, running, profile, now } = input;
+  const { load, limits, now } = input;
+  const profile = input.gamingMode ? 'light' : input.profile;
+  const running = input.gamingMode ? input.running.map((w): RunningWork => ({ ...w, profile: 'light' })) : input.running;
   if (!load) {
     return { resource: 'measuring', reason: 'Measuring PC load', detail: 'Measuring PC load (takes about 30 seconds)' };
   }

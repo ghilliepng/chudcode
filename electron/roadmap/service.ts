@@ -60,6 +60,7 @@ import { publishWithGh, pullRequestStateWithGh, type PublishRequest, type PullRe
 import { reconcileTaskPullRequest, tick, type LaunchInput, type WorkerShell } from './runner';
 import type { GitPullRequestInfo } from '../../shared/gitActions';
 import type { TaskPrContext } from '../gitActions';
+import type { GateTurn } from '../heavyJobs';
 import { readRoadmap, saveRoadmap } from './store';
 import { RoadmapWatcher } from './watcher';
 
@@ -127,6 +128,10 @@ export interface RoadmapServiceDeps {
   policyPath?: string;
   /** Already-observed live provider remaining usage; never starts a model turn. */
   liveQuota?: () => Readonly<Record<string, number>>;
+  /** Gaming Mode is on: tasks are judged as light work, because their heavy commands queue (heavyJobs.ts). */
+  gamingMode?: () => boolean;
+  /** A regression gate's turn as a build; null while it waits. */
+  gateTurn?: (key: string, label: string) => GateTurn | null;
   /** Overrides for tests. */
   publish?: (req: PublishRequest) => Promise<string>;
   prState?: (url: string, cwd: string) => Promise<PullRequestState | null>;
@@ -642,7 +647,8 @@ export class RoadmapService {
       (url, cwd) => this.cachedPrState(url, cwd),
       (projectId, taskId) => this.plan.held(projectId, taskId),
       this.deps.liveQuota?.(),
-      (input) => this.resumeReviewRepair(input)
+      (input) => this.resumeReviewRepair(input),
+      this.deps.gateTurn && { gamingMode: this.deps.gamingMode?.() === true, gateTurn: this.deps.gateTurn }
     );
   }
 

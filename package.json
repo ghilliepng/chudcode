@@ -7,7 +7,7 @@
   "main": "dist-electron/main.cjs",
   "scripts": {
     "dev:renderer": "vite",
-    "build:electron": "esbuild electron/main.ts --bundle --platform=node --format=cjs --external:electron --minify --outfile=dist-electron/main.cjs && esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload.cjs && esbuild electron/usageWorker.ts --bundle --platform=node --format=cjs --outfile=dist-electron/usageWorker.cjs && esbuild electron/browserMcp.ts --bundle --platform=node --format=cjs --outfile=dist-electron/browserMcp.cjs",
+    "build:electron": "esbuild electron/main.ts --bundle --platform=node --format=cjs --external:electron --minify --outfile=dist-electron/main.cjs && esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload.cjs && esbuild electron/usageWorker.ts --bundle --platform=node --format=cjs --outfile=dist-electron/usageWorker.cjs && esbuild electron/browserMcp.ts --bundle --platform=node --format=cjs --outfile=dist-electron/browserMcp.cjs && esbuild electron/heavyCli.ts --bundle --platform=node --format=cjs --outfile=dist-electron/heavyCli.cjs",
     "build:renderer": "vite build",
     "build:mobile": "vite build --config vite.mobile.config.ts",
     "build": "npm run build:electron && npm run build:renderer && npm run build:mobile",

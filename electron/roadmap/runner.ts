@@ -40,6 +40,7 @@ import { derivePrDisplayState } from '../../shared/gitActions';
 import { mapRemoteMergeability } from '../../shared/pullRequests';
 import { readRoadmap, saveRoadmap } from './store';
 import { git, admission, integrate, telemetry, type Config } from './host';
+import type { GateTurn } from '../heavyJobs';
 import { commitLanding, mergeRefs, workerLanding, type Landing, type MergeRef } from './merged';
 import { prepareDelivery, checkDelivery, type PublishRequest, type Delivery, type PullRequestState } from './pullRequest';
 import {
@@ -468,7 +469,10 @@ export async function tick(
   held?: (projectId: string, taskId: string) => boolean,
   liveQuota?: Readonly<Record<string, number>>,
   resumeRepair?: (input: { projectId: string; taskId: string; workerId: string; provider: string; model: string; prompt: string }) => Promise<void>,
+  /** Gaming Mode (electron/heavyJobs.ts): whether it is on, and the turn a regression gate takes (null: not yet). */
+  heavy?: { gamingMode: boolean; gateTurn: (key: string, label: string) => GateTurn | null },
 ): Promise<void> {
+  const gaming = heavy?.gamingMode === true;
   if (configPath && !isAbsolute(configPath)) throw Error("Use an absolute host policy path");
   const ledger = await readLedger(approvalsPath);
   const cfg: Config | undefined = configPath
@@ -757,7 +761,7 @@ export async function tick(
           queued.push({ task: t, score, stageRank: 2, run: async () => {
             if (held?.(project.id, t.id)) return "held";
             const reason = cfg.paused ? "Queue paused" :
-              holdReason(t, local, busy) ?? admission(cfg, host, busy, t.resourceProfile) ??
+              holdReason(t, local, busy) ?? admission(cfg, host, busy, t.resourceProfile, undefined, gaming) ??
               (quota[t.model]! >= t.estimatedQuotaPercent ? null :
                 Object.hasOwn(live, t.model) ? "Waiting for provider usage allowance" : "Waiting for estimated quota budget");
             if (reason) { t.queueReason = reason; await save(); return; }
@@ -1235,7 +1239,11 @@ export async function tick(
                     score: 100000,
                     stageRank: 2,
                     run: async () => {
-                      const reason = admission(cfg, host, busy, "heavy");
+                      let reason = admission(cfg, host, busy, "heavy", undefined, gaming);
+                      if (!reason && (await readRoadmap(path)) !== raw) throw Error("Roadmap changed");
+                      // Never waited for in here: that would hold up the coding tasks behind this pass.
+                      const turn = reason ? undefined : heavy?.gateTurn([root, t.id, head].join("\n"), "Regression gate " + t.id);
+                      if (turn === null) reason = "Waiting for its turn to build (Gaming Mode)";
                       if (reason) {
                         if (t.queueReason !== reason) {
                           t.queueReason = reason;
@@ -1244,7 +1252,6 @@ export async function tick(
                         return;
                       }
                       delete t.queueReason;
-                      if ((await readRoadmap(path)) !== raw) throw Error("Roadmap changed");
                       try {
                         await integrate(root, dir, head, policy, async () => {
                           if (
@@ -1258,11 +1265,13 @@ export async function tick(
                             Date.parse(cfg.expiresAt) <= Date.now()
                           )
                             throw Error("Approval or policy changed during validation");
-                        });
+                        }, turn ?? undefined);
                         transition(t, "integrated", "Regression gate passed");
                       } catch (err) {
                         delete t.approvedCommit;
                         transition(t, "changes requested", String(err).slice(0, 500));
+                      } finally {
+                        turn?.release();
                       }
                       await save();
                     },
@@ -1337,7 +1346,7 @@ export async function tick(
             const reason =
               forced || isConflictRepairVerify
                 ? null
-                : (holdReason(t, local, busy) ?? admission(cfg, host, busy, t.resourceProfile));
+                : (holdReason(t, local, busy) ?? admission(cfg, host, busy, t.resourceProfile, undefined, gaming));
             const model = verify ? t.verifier : t.model;
             const route = roadmapRoute(model);
             const paceBlocked =

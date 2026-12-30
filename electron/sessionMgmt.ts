@@ -83,6 +83,8 @@ export interface SessionMgmtDeps {
   getDotName?: () => string | undefined;
   /** True when a provider is known to be signed out or not installed: its models are not offered. */
   isProviderDisconnected?: (provider: ProviderId) => boolean;
+  /** Gaming Mode: the PreToolUse answer for a Bash or PowerShell call (heavyJobs.ts); `{}` lets it run. */
+  guardCommand?: (input: Record<string, unknown>) => Record<string, unknown>;
   /** Where export_transcript writes (default: ~/Downloads). */
   exportDir?: string;
   /** Approval cards time out after this long (default 30 minutes). */
@@ -121,6 +123,7 @@ interface QueuedMessage {
 }
 
 const SEND_HOOK_ID = 'chud_session_send';
+const HEAVY_HOOK_ID = 'chud_heavy_guard';
 const MAX_AUTO_TURNS = 30;
 const MAX_LINK_DEPTH = 4;
 const PROPOSAL_TTL_MS = 7 * 24 * 3600_000;
@@ -341,7 +344,10 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
   // ── SDK hook: the built-in SendMessage with `to` = a local_… id ─────────
 
   hookMatchers(): { event: 'PreToolUse'; matcher: string; callbackId: string }[] {
-    return [{ event: 'PreToolUse', matcher: 'SendMessage', callbackId: SEND_HOOK_ID }];
+    return [
+      { event: 'PreToolUse', matcher: 'SendMessage', callbackId: SEND_HOOK_ID },
+      ...(this.deps.guardCommand ? [{ event: 'PreToolUse' as const, matcher: 'Bash|PowerShell', callbackId: HEAVY_HOOK_ID }] : []),
+    ];
   }
 
   /**
@@ -355,6 +361,7 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
     callbackId: string,
     input: Record<string, unknown>
   ): Promise<Record<string, unknown>> {
+    if (callbackId === HEAVY_HOOK_ID) return this.deps.guardCommand?.(input) ?? {};
     if (callbackId !== SEND_HOOK_ID || input.tool_name !== 'SendMessage') return {};
     const ti = (input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {}) as Record<string, unknown>;
     const to = typeof ti.to === 'string' ? ti.to.trim() : '';

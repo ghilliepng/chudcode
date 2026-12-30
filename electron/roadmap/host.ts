@@ -3,12 +3,13 @@
  * (ported from the fork's roadmapHost.ts). Git runs with the same hardening as the rest of Chud Code:
  * a repository's own config cannot start a program (core.fsmonitor off, no terminal prompts).
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { cpus, freemem, totalmem } from 'node:os';
 import { statfs } from 'node:fs/promises';
 import { type Job, costs, type Profile } from '../../shared/roadmap';
 import { DEFAULT_LOAD_LIMITS, evaluateLoad, normalizeLoadLimits, runningWork, type LoadLimits, type LoadWindow } from '../../shared/roadmapLoad';
+import type { GateTurn } from '../heavyJobs';
 
 export const run = promisify(execFile);
 
@@ -22,6 +23,47 @@ export async function git(cwd: string, ...args: string[]): Promise<string> {
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
     })
   ).stdout.trim();
+}
+
+const GATE_TIMEOUT_MS = 3600000;
+
+/**
+ * Runs the regression gate; rejects unless it exits with 0. Settles only when its output has closed, so
+ * not while something it started still writes there. After an hour the whole tree is stopped.
+ */
+function runGate(command: readonly string[], cwd: string, turn?: Pick<GateTurn, 'env' | 'started'>): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command[0]!, command.slice(1), { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: turn?.env ?? process.env });
+    turn?.started(child.pid);
+    let errors = '';
+    child.stdout.resume();
+    child.stderr.setEncoding('utf8').on('data', (d: string) => {
+      if (errors.length < 4000) errors += d;
+    });
+    let late = false;
+    const timer = setTimeout(() => {
+      late = true;
+      const letGo = () => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+      };
+      if (process.platform === 'win32' && child.pid) execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, letGo);
+      else {
+        child.kill();
+        letGo();
+      }
+    }, GATE_TIMEOUT_MS);
+    child.on('error', (err) => {
+      if (child.pid) return;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0 && !late) resolve();
+      else reject(Error(`Command failed${late ? ' (stopped after an hour)' : ''}: ${command.join(' ')}\n${errors}`));
+    });
+  });
 }
 
 export interface Policy {
@@ -144,7 +186,11 @@ async function sampleTelemetry(root: string): Promise<Telemetry> {
   };
 }
 
-export function admission(cfg: Config, host: Telemetry, busy: Job[], profile: Profile, now = new Date()): string | null {
+/**
+ * `gamingMode`: the task's builds and in-game tests wait for their own turn (electron/heavyJobs.ts), so
+ * its load is judged as light work. The user's schedule windows still go by the task's own profile.
+ */
+export function admission(cfg: Config, host: Telemetry, busy: Job[], profile: Profile, now = new Date(), gamingMode = false): string | null {
   const time = now.toTimeString().slice(0, 5);
   for (const w of cfg.windows) {
     const overnight = w.start >= w.end;
@@ -165,20 +211,21 @@ export function admission(cfg: Config, host: Telemetry, busy: Job[], profile: Pr
     host.diskGB < (cfg.minDiskGB ?? 10)
   )
     return 'Host under pressure';
+  const load: Profile = gamingMode ? 'light' : profile;
   if (
-    profile !== 'light' &&
+    load !== 'light' &&
     ((host.gpu ?? (cfg.maxGpu === undefined ? 0 : 100)) >= (cfg.maxGpu ?? unset ?? 95) || (host.vramMB ?? 0) < (cfg.minFreeVramMB ?? 0))
   )
     return 'GPU budget';
   if (limits) {
     const at = now.getTime();
-    return evaluateLoad({ load: host.load, limits, running: busy.map((t) => runningWork(t, at)), profile, now: at })?.reason ?? null;
+    return evaluateLoad({ load: host.load, limits, running: busy.map((t) => runningWork(t, at)), profile, now: at, gamingMode })?.reason ?? null;
   }
-  const cost = costs[profile];
+  const cost = costs[load];
   if (
     !cost ||
     cost.some(
-      (v, i) => !(busy.reduce<number>((n, t) => n + costs[t.operation ?? t.resourceProfile][i]!, v) <= cfg.capacity![i]!)
+      (v, i) => !(busy.reduce<number>((n, t) => n + costs[gamingMode ? 'light' : (t.operation ?? t.resourceProfile)][i]!, v) <= cfg.capacity![i]!)
     )
   )
     return 'Capacity reserved';
@@ -190,7 +237,9 @@ export async function integrate(
   worker: string,
   head: string,
   policy: Policy,
-  revalidate: () => Promise<void>
+  revalidate: () => Promise<void>,
+  /** The turn the gate holds (Gaming Mode). */
+  turn?: Pick<GateTurn, 'env' | 'started'>
 ): Promise<void> {
   if (!policy.gate?.length) throw Error('Configure a regression gate');
   const check = async () => {
@@ -205,12 +254,7 @@ export async function integrate(
     if (await git(root, 'diff', '--name-only', 'HEAD', head, '--', 'ROADMAP.json')) throw Error('Worker changed the shared roadmap');
   };
   await check();
-  await run(policy.gate[0]!, policy.gate.slice(1), {
-    cwd: worker,
-    windowsHide: true,
-    timeout: 3600000,
-    maxBuffer: 16777216,
-  });
+  await runGate(policy.gate, worker, turn);
   await check();
   await revalidate();
   await git(root, 'merge', '--ff-only', head);

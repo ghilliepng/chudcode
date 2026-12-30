@@ -86,6 +86,11 @@ describe("roadmapResources.logic", () => {
     assert.equal(held.allowed, false);
     assert.match(held.reason ?? "", /^RAM: 27\.0 GB in use/);
     assert.equal(check("light", "full", { ...pcLoad(10), load: null }).allowed, false);
+    // Gaming Mode: the same answer as the scheduler's admission()
+    const gaming = { ...pcLoad(27), gamingMode: true };
+    assert.equal(check("heavy", "full", gaming).allowed, true);
+    assert.equal(check("heavy", "light-only", gaming).allowed, false);
+    assert.equal(check("light", "exclusive", gaming).allowed, false);
   });
 
   test("settings saved before live load keep their mode and windows and get default limits", () => {

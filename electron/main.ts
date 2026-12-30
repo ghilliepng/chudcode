@@ -27,6 +27,8 @@ import { createWallpaperRequestHandler } from './wallpaperProtocol';
 import { sanitizeProjectGroups } from '../shared/projectGroups';
 import { settledTriagePatch } from '../shared/threadList';
 import { sanitizeIdleCompactTest } from '../shared/idleCompact';
+import { sanitizeHeavyNames } from '../shared/heavyJobs';
+import { HeavyJobsService } from './heavyJobs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LocalStore } from './store';
 import { acquireDataDirLock } from './instanceLock';
@@ -420,6 +422,18 @@ const dotsService = new DotsService({
   log: (msg) => logEvent('dots', msg),
 });
 const runner = new CliRunner(store, broadcast, browserBridge);
+// Gaming Mode: builds and in-game tests take turns (heavyJobs.ts). Straight to the window, like the account list.
+const heavyJobs = new HeavyJobsService({
+  dir: path.join(store.getDataDir(), 'heavy'),
+  cliSource: path.join(__dirname, 'heavyCli.cjs'),
+  gamingMode: () => store.getSettings().gamingMode === true,
+  extraNames: () => store.getSettings().heavyCommandNames ?? [],
+  onChange: (heavyStatus) => rendererEvents.push({ type: 'heavy-jobs', heavyStatus }),
+  onGateTurn: () => roadmap?.kick(),
+  log: (line) => logEvent('heavy', line),
+});
+void heavyJobs.start();
+runner.setHeavyJobs(heavyJobs);
 // GPT sessions: Codex CLI status, models and ChatGPT-plan rate limits (codexService.ts).
 const codexService = new CodexService({
   resolveBinary: (force) => resolveProviderBinary('codex', store.getSettings().customCliPaths.codex, force),
@@ -554,6 +568,7 @@ sessionMgmt = new SessionMgmtService(store, runner, broadcast, {
   getCodexBars: () => codexService.getRateLimitBars(),
   getDotName: () => dotsService.getState().dotName,
   isProviderDisconnected: (provider) => isProviderDisconnected(providerConnections.current(), provider),
+  guardCommand: (input) => heavyJobs.guard(input),
 });
 runner.setSdkMcpHost(sessionMgmt);
 // Roadmap dashboard host: ROADMAP.json access, start approvals and the background scheduler.
@@ -571,6 +586,8 @@ roadmap = new RoadmapService({
   stateDir: store.getDataDir(),
   policyPath: process.env.CHUD_ROADMAP_CONFIG?.trim() || undefined,
   liveQuota: () => liveClaudeRoadmapQuota(peekClaudeUsage()),
+  gamingMode: () => store.getSettings().gamingMode === true,
+  gateTurn: (key, label) => heavyJobs.gateTurn(key, label),
   log: (line) => logEvent('roadmap', line),
   // Test switch: push to origin (a local bare repo in tests) but never run `gh`.
   ...(process.env.CHUD_ROADMAP_PR_DRY_RUN === '1'
@@ -1902,6 +1919,7 @@ function registerIpcHandlers(): void {
       safeSources && safeSources.length > 0 ? safeSources : undefined
     );
   });
+  handle('heavy:status', () => heavyJobs.status());
   handle('mcp:claude-servers', () => listClaudeMcpServers(store.getSettings().geminiMcpShare));
   handle('models:catalog', (_e, force?: boolean) => (force === true || modelCatalog.get().updatedAt === 0 ? modelCatalog.refresh() : modelCatalog.get()));
   handle('codex:status', (_e, force?: boolean) => codexService.getStatus(force === true));
@@ -1920,6 +1938,12 @@ function registerIpcHandlers(): void {
     if ('claudeAppLabel' in safePatch && typeof safePatch.claudeAppLabel !== 'boolean') delete safePatch.claudeAppLabel;
     if ('leanSubSessions' in safePatch && typeof safePatch.leanSubSessions !== 'boolean') delete safePatch.leanSubSessions;
     if ('finishedToasts' in safePatch && typeof safePatch.finishedToasts !== 'boolean') delete safePatch.finishedToasts;
+    if ('gamingMode' in safePatch && typeof safePatch.gamingMode !== 'boolean') delete safePatch.gamingMode;
+    if ('heavyCommandNames' in safePatch) {
+      const names = sanitizeHeavyNames(safePatch.heavyCommandNames);
+      if (names) safePatch.heavyCommandNames = names;
+      else delete safePatch.heavyCommandNames;
+    }
     if ('sidebarMode' in safePatch && safePatch.sidebarMode !== 'threads' && safePatch.sidebarMode !== 'projects') {
       delete safePatch.sidebarMode;
     }
@@ -2011,6 +2035,7 @@ function registerIpcHandlers(): void {
       };
     }
     const updated = store.updateSettings(safePatch);
+    heavyJobs.settingsChanged();
     if ('raidenControlEnabled' in safePatch || 'raidenPreferredPermissions' in safePatch) void raidenBridge.sync(updated.raidenControlEnabled === true && updated.raidenPreferredPermissions === true);
     if (patch.autoResumeAfterLimit !== undefined || patch.autoResumeWeeklyLimit !== undefined) {
       autoResume?.settingsChanged();
@@ -3007,6 +3032,7 @@ app.on('before-quit', () => {
   autoResume?.stop();
   roadmap?.stop();
   restartResume?.capture();
+  heavyJobs.stop(); // before the chats, so a job they lose hands its turn to nobody
   runner.stopAll();
   contextInspector.dispose();
   store.saveNow();

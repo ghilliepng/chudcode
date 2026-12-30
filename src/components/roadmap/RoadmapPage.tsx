@@ -139,6 +139,7 @@ import { selectionKey, type RunSettings } from "./TaskActions";
 import { TaskDependencyMap } from "./TaskDependencyMap";
 import type { MapLaneAxis } from "./taskDependencyGraph.logic";
 import { TaskInspectorDrawer } from "./TaskInspectorDrawer";
+import { useHeavyJobs } from "../../utils/heavyJobs";
 
 type StatusFilter =
   | "active"
@@ -212,6 +213,7 @@ export const RoadmapPage = memo(function RoadmapPage() {
     }, 800);
   };
 
+  const { gamingMode } = useHeavyJobs();
   const [load, setLoad] = useState<LoadWindow | null>(null);
   useEffect(() => {
     let live = true;
@@ -925,8 +927,9 @@ export const RoadmapPage = memo(function RoadmapPage() {
       limits: pcSettings.limits,
       running: busy.map((t) => runningWork(t, loadAt)),
       now: loadAt,
+      gamingMode,
     }),
-    [load, pcSettings.limits, busy, loadAt],
+    [load, pcSettings.limits, busy, loadAt, gamingMode],
   );
   const activePcMode = useMemo(
     () => resolveActivePcMode(pcSettings, new Date(now)),

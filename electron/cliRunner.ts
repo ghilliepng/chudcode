@@ -81,6 +81,8 @@ import { cleanSessionTitle } from '../shared/sessionTitle';
 import { CodexSession, codexMcpKey, type CodexHost, type CodexMcpServer } from './codexRunner';
 import type { CodexService } from './codexService';
 import { readCodexThreadContext } from './codexContext';
+import type { HeavyJobsService } from './heavyJobs';
+import { heavyInstruction } from '../shared/heavyJobs';
 import { SESSION_TOOL_TOKEN_ENV, SessionToolBridge } from './sessionToolBridge';
 import { SESSION_MGMT_SERVER, SESSION_SERVER } from './sessionTools';
 import {
@@ -1108,6 +1110,7 @@ export class CliRunner {
   >();
   private sdkMcpHost: ClaudeSdkMcpHost | null = null;
   private sessionToolBridge: SessionToolBridge | null = null;
+  private heavyJobs: HeavyJobsService | null = null;
   private claudeMcpConfig: { key: string; path: string } | null = null;
   private readonly turnOrigins = new Map<string, TurnOrigin>();
   /** Sessions whose sendMessage is between its checks and registering the new process. */
@@ -1189,6 +1192,17 @@ export class CliRunner {
         })
       : null;
     void this.sessionToolBridge?.start().catch(() => {});
+  }
+
+  /** Gaming Mode's queue: every chat's shell commands get what `chud-heavy` needs (heavyJobs.ts). */
+  setHeavyJobs(service: HeavyJobsService | null): void {
+    this.heavyJobs = service;
+  }
+
+  /** Stopping a chat (or its crash) also ends its builds and tests, wherever they wait or run. */
+  private endHeavyJobsWith(child: { once(event: 'exit', fn: (code: number | null) => void): unknown }, env: NodeJS.ProcessEnv): void {
+    const jobs = this.heavyJobs;
+    if (jobs) child.once('exit', (code) => code !== 0 && jobs.chatEnded(env.CHUD_HEAVY_OWNER));
   }
 
   setAutoResumeHooks(hooks: AutoResumeHooks | null): void {
@@ -1826,6 +1840,8 @@ export class CliRunner {
         delete childEnv.DISABLE_AUTO_COMPACT;
       }
     }
+    await this.heavyJobs?.start();
+    this.heavyJobs?.applyEnv(childEnv, session.id, session.provider === 'claude');
     if (session.provider === 'antigravity') {
       // agy's own update check spawns a helper with a new, visible console (a cmd/Terminal flash on Windows).
       childEnv.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
@@ -2953,6 +2969,7 @@ ${effectivePrompt}`
     // Writes to a process that already exited fail asynchronously (EPIPE): without a listener that
     // would be an uncaught exception in the main process.
     guardStdin(child, `${session.provider} ${session.id}`);
+    this.endHeavyJobsWith(child, childEnv);
     // Claude names this uuid on the result of the turn it starts (see isLeftoverResult below).
     const firstTurnUuid = crypto.randomUUID();
     // - For Claude (`--input-format stream-json`), write the initial JSON user message to stdin and keep stdin OPEN
@@ -4902,6 +4919,7 @@ ${effectivePrompt}`
     }
     this.activeProcesses.set(session.id, child);
     guardStdin(child, `antigravity ${session.id}`);
+    this.endHeavyJobsWith(child, acpEnv);
 
     let reqSeq = 1;
     let stderrText = '';
@@ -5496,6 +5514,10 @@ ${effectivePrompt}`
       const textBody =
         isWarmTurn || resumedOk ? currentTurn.promptWithAttachments : currentTurn.effectivePrompt;
       const promptBlocks: Record<string, unknown>[] = [{ type: 'text', text: textBody }];
+      // Gemini takes no system prompt from a client: standing notes go with each process's first message.
+      if (!isWarmTurn && this.heavyJobs) {
+        promptBlocks.unshift({ type: 'text', text: `[Note from Chud Code: ${heavyInstruction(this.store.getSettings().heavyCommandNames)}]` });
+      }
       for (const att of currentTurn.cleanedAttachments) {
         if (!att.isImage) continue;
         try {
@@ -6268,9 +6290,20 @@ ${effectivePrompt}`
           mcpServers,
           mcpKey,
           // Re-read for every new process: edits to CLAUDE.md or skills apply without an app restart.
-          context: () => readCodexThreadContext({ home: os.homedir(), cwd: workingCwd, projectPath, sessionTools, role: this.codexRole(session.id) }),
+          context: () => readCodexThreadContext({ home: os.homedir(), cwd: workingCwd, projectPath, sessionTools, role: this.codexRole(session.id), heavyNames: this.heavyJobs ? (this.store.getSettings().heavyCommandNames ?? []) : undefined }),
           // A new session-tools token for every app-server spawn, revoked when that process ends.
-          processGrant: sessionTools ? () => this.sessionToolGrant(session.id) : undefined,
+          // The same for what it starts through `chud-heavy`.
+          processGrant: () => {
+            const tools = sessionTools ? this.sessionToolGrant(session.id) : null;
+            const heavy = this.heavyJobs?.newOwner();
+            return {
+              env: { ...tools?.env, ...heavy?.env },
+              release: () => {
+                tools?.release();
+                heavy?.release();
+              },
+            };
+          },
         },
         this.codexHost()
       );

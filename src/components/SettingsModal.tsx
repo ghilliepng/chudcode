@@ -39,6 +39,7 @@ import type { WallpaperThemeStatus } from '../utils/useWallpaperTheme';
 import { VoiceDictationCard } from './VoiceDictationCard';
 import { ClaudeAccountsCard } from './ClaudeAccountsCard';
 import { DotAvatarCard } from './DotAvatarCard';
+import { GamingModeCard } from './GamingMode';
 
 interface Props {
   initialTab: 'themes' | 'clis' | 'discord' | 'remote';
@@ -733,6 +734,8 @@ export const SettingsModal: React.FC<Props> = ({
                   />
                 </button>
               </div>
+
+              <GamingModeCard settings={settings} onUpdateSettings={onUpdateSettings} />
 
               {/* Threads Sidebar (T3 Code inbox layout, working shelf & auto-settle) */}
               <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-3">

@@ -19,6 +19,8 @@ export interface PcLoad {
   readonly limits: LoadLimits;
   readonly running: readonly RunningWork[];
   readonly now: number;
+  /** Gaming Mode: the scheduler judges every task as light work (its heavy commands queue on their own). */
+  readonly gamingMode?: boolean;
 }
 
 export const RESOURCE_PROFILE_ORDER: readonly ResourceProfile[] = ["light", "medium", "heavy"];

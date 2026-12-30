@@ -29,6 +29,7 @@ import {
   type ThreadTopStatus,
   type UnreadBadgeState,
 } from '../../../shared/threadList';
+import { waitingLabel, type HeavyKind } from '../../../shared/heavyJobs';
 import { formatResumeTime, isResumeScheduled } from '../../../shared/autoResume';
 import { ProviderIcon } from '../ProviderIcon';
 import { InlineTitleInput } from '../InlineTitleInput';
@@ -103,6 +104,8 @@ export interface ThreadRowProps {
   /** Subagents running under this thread, same number as the Subagents panel. */
   runningSubagentCount: number;
   runningDescendantStartedAt?: number | null;
+  /** Its build or in-game test waits for a turn (Gaming Mode). */
+  heavyWaiting?: HeavyKind | null;
   isRenaming: boolean;
   canRename: boolean;
   canSplit: boolean;
@@ -155,6 +158,7 @@ export const ThreadRow: React.FC<ThreadRowProps> = React.memo(function ThreadRow
   runningKidsCount,
   runningSubagentCount,
   runningDescendantStartedAt,
+  heavyWaiting,
   isRenaming,
   canRename,
   canSplit,
@@ -537,7 +541,12 @@ export const ThreadRow: React.FC<ThreadRowProps> = React.memo(function ThreadRow
                     : 'group-hover/row:pointer-events-none group-hover/row:absolute group-hover/row:right-0 group-hover/row:opacity-0'
                 }`}
               >
-                {topStatus ? (
+                {heavyWaiting && (!topStatus || topStatus.icon === 'working') ? (
+                  <span className="inline-flex items-center gap-1 font-medium text-brand-300">
+                    <Clock className="w-3 h-3" />
+                    <span>{waitingLabel(heavyWaiting)}</span>
+                  </span>
+                ) : topStatus ? (
                   <span
                     className={`inline-flex items-center gap-1 font-medium ${TONE_TEXT_CLASS[topStatus.tone]}`}
                   >

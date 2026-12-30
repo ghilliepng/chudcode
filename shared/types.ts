@@ -37,6 +37,7 @@ import type {
   RoadmapWriteResult,
 } from './roadmapIpc';
 import type { RoadmapTaskLink } from './roadmapTaskChat';
+import type { HeavyJobsStatus } from './heavyJobs';
 
 export type ProviderId = 'claude' | 'antigravity' | 'gemini' | 'ollama' | 'codex';
 
@@ -793,6 +794,10 @@ export interface AppSettings {
   leanSubSessions?: boolean;
   /** In-app cards when a chat finishes while another chat is open (src/components/FinishedToasts.tsx; default on). */
   finishedToasts?: boolean;
+  /** Builds and in-game tests take turns, one at a time across the PC (shared/heavyJobs.ts; default off). */
+  gamingMode?: boolean;
+  /** Script or program names that count as heavy besides the built-in ones. */
+  heavyCommandNames?: string[];
   /** Voice dictation in the composer (shared/voice.ts). */
   voiceDictation?: VoiceDictationSettings;
   /**
@@ -1045,6 +1050,7 @@ export interface StreamEventPayload {
     | 'roadmap-changed'
     | 'roadmap-plan-status'
     | 'dots-state'
+    | 'heavy-jobs'
     | 'claude-accounts-changed';
   session?: Session;
   project?: Project;
@@ -1078,6 +1084,8 @@ export interface StreamEventPayload {
   sessionApprovalId?: string;
   /** 'codex-status': Codex CLI path, version, sign-in, models and rate limits. */
   codexStatus?: CodexStatus;
+  /** 'heavy-jobs': Gaming Mode's queue (app windows only). */
+  heavyStatus?: HeavyJobsStatus;
   /** 'provider-status': every provider's CLI and connection, after one of them changed. */
   providerStatuses?: ProviderStatus[];
 }
@@ -1474,6 +1482,8 @@ export interface CommandDeckAPI {
     sources?: ImportSourceProvider[]
   ) => Promise<ImportClaudeChatsResult>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>;
+  /** Gaming Mode's queue; changes arrive as 'heavy-jobs' events. */
+  getHeavyJobs: () => Promise<HeavyJobsStatus>;
   /** Claude Code's user-scope stdio MCP servers and whether Gemini sessions get them. */
   listClaudeMcpServers: () => Promise<ClaudeMcpServerInfo[]>;
   /** Codex CLI status for GPT sessions (cached; `force` re-checks version, sign-in and models). */

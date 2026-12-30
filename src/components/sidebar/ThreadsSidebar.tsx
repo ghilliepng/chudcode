@@ -47,6 +47,8 @@ import { createInboxReturnTracker } from '../../utils/inboxReturnTracker';
 import { ProjectScopeMenu } from './ProjectScopeMenu';
 import { ProjectAvatar } from './ProjectAvatar';
 import { ProviderIcon } from '../ProviderIcon';
+import { GamingModeBar } from '../GamingMode';
+import { useHeavyJobs, waitingByRow } from '../../utils/heavyJobs';
 import { DotIcon } from '../DotIcon';
 import { SubagentCountBadge } from '../SubagentCountBadge';
 import {
@@ -389,6 +391,10 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
 
   // Aggregated descendant run metadata (keeps parent in Working while any sub-session is running)
   const descendantRuns = useMemo(() => computeDescendantRunSummary(sessions), [sessions]);
+
+  // Rows whose chat (or a sub-session of it) waits for its turn to build or test (Gaming Mode)
+  const heavyWaiting = useHeavyJobs().waiting;
+  const heavyWaitingByRow = useMemo(() => waitingByRow(heavyWaiting, sessions), [heavyWaiting, sessions]);
 
   // Same count the Subagents panel shows, for every thread at once
   const runningSubagentsByThread = useMemo(
@@ -1198,6 +1204,7 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
           kidsCount={kids?.length ?? 0}
           runningKidsCount={hasRunningDesc ? Math.max(1, runningKidsByParent.get(s.id) ?? 0) : 0}
           runningSubagentCount={runningSubagentsByThread.get(s.id) ?? 0}
+          heavyWaiting={heavyWaitingByRow.get(s.id) ?? null}
           runningDescendantStartedAt={descendantRuns.earliestRunningStartedAtByParent.get(s.id) ?? null}
           isRenaming={renamingId === s.id}
           canRename={canRename}
@@ -1690,6 +1697,8 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
           </button>
         </div>
       )}
+
+      <GamingModeBar sessions={sessions} onSelectSession={onSelectSession} />
 
       {/* Right-click context menu */}
       {contextMenu && (

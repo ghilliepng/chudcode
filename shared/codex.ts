@@ -1141,6 +1141,8 @@ export interface CodexRulesSources {
   memoryDir?: string | null;
   /** That folder's MEMORY.md index. */
   memoryIndex?: string | null;
+  /** How to run builds and in-game tests (shared/heavyJobs.ts). */
+  heavyInstruction?: string;
 }
 
 export interface CodexSessionRole {
@@ -1201,6 +1203,7 @@ export function codexDeveloperInstructions(src: CodexRulesSources): string | nul
       .join(' ')
   );
   if (src.role) parts.push(codexRoleLine(src.role));
+  if (src.heavyInstruction) parts.push(src.heavyInstruction);
   if (src.claudeSkills) {
     parts.push(
       'Skills: the user\'s Claude skills (~/.claude/skills, including the synced ones under ~/.claude/skills/synced/, and this project\'s .claude/skills) are loaded as your skills. ' +

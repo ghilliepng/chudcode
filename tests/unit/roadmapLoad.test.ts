@@ -300,4 +300,23 @@ describe('scheduler on live load', () => {
     assert.equal(admission({ ...cfg, limits: DEFAULT_LOAD_LIMITS }, { ...calm, load: pc() }, [], 'heavy'), null);
     assert.equal(admission({ ...cfg, limits: DEFAULT_LOAD_LIMITS, maxCpu: 4 }, { ...calm, load: pc() }, [], 'light'), 'Host under pressure');
   });
+
+  test('Gaming Mode judges a heavy task as light work, and keeps windows, pressure and pause as they are', async () => {
+    const at = new Date(2026, 0, 6, 12);
+    const live: Config = { projects: {}, limits: DEFAULT_LOAD_LIMITS, windows: [], quota: {}, expiresAt: '2099-01-01' };
+    const host = { ...telemetry(pc({ ram: mem(27, 32) })), cpu: 5, gpu: 5, vramMB: 9000 };
+    const check = (cfg: Config, gaming: boolean, h = host) => admission(cfg, h, [job()], 'heavy', at, gaming);
+    assert.equal(check(live, false), 'Waiting for free RAM');
+    assert.equal(check(live, true), null);
+    assert.equal(check(live, true, { ...host, load: pc({ ram: mem(31.5, 32) }) }), 'Waiting for free RAM', 'light work needs room too');
+    const fixed: Config = { ...live, limits: undefined, capacity: [3, 6, 10] };
+    assert.equal(check(fixed, false), 'Capacity reserved');
+    assert.equal(check(fixed, true), null);
+    assert.equal(check({ ...live, maxCpu: 4 }, true), 'Host under pressure');
+    for (const mode of ['light-only', 'exclusive'] as const) {
+      const cfg = { ...live, windows: [{ days: [2], start: '09:00', end: '17:00', mode }] };
+      assert.ok(check(cfg, true), mode);
+      assert.equal(check(cfg, true), check(cfg, false), 'the window goes by the task itself');
+    }
+  });
 });

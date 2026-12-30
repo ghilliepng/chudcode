@@ -17,6 +17,7 @@ import {
   CODEX_RULES_MAX_CHARS,
   type CodexSessionRole,
 } from '../shared/codex';
+import { heavyInstruction } from '../shared/heavyJobs';
 
 export interface CodexThreadContext {
   developerInstructions: string | null;
@@ -96,6 +97,8 @@ export function readCodexThreadContext(opts: {
   sessionTools: boolean;
   /** Main session or sub-session (the preamble says which; rules and skills branch on it). */
   role?: CodexSessionRole;
+  /** Set when `chud-heavy` is there: the user's extra heavy command names (Gaming Mode). */
+  heavyNames?: readonly string[];
 }): CodexThreadContext {
   const { home, cwd } = opts;
   const projectDirs = [cwd, ...(opts.projectPath ? [opts.projectPath] : [])];
@@ -117,6 +120,7 @@ export function readCodexThreadContext(opts: {
     projectHasAgentsMd: projectHasAgentsMd(cwd),
     sessionTools: opts.sessionTools,
     role: opts.role,
+    heavyInstruction: opts.heavyNames && heavyInstruction(opts.heavyNames),
     claudeSkills: skillRoots.length > 0,
     memoryDir,
     memoryIndex: memoryDir ? readText(path.join(memoryDir, 'MEMORY.md')) : null,
