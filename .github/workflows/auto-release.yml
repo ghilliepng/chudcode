@@ -68,6 +68,17 @@ jobs:
             if (fs.existsSync("dist-mobile")) {
               fs.cpSync("dist-mobile", path.join(stageDir, "dist-mobile"), { recursive: true });
             }
+            if (fs.existsSync(path.join("scripts", "raiden-ctl.mjs"))) {
+              fs.mkdirSync(path.join(stageDir, "scripts"), { recursive: true });
+              fs.copyFileSync(path.join("scripts", "raiden-ctl.mjs"), path.join(stageDir, "scripts", "raiden-ctl.mjs"));
+            }
+            if (fs.existsSync(path.join("electron", "native", "win32RestoreCloak.node"))) {
+              fs.mkdirSync(path.join(stageDir, "native"), { recursive: true });
+              fs.copyFileSync(
+                path.join("electron", "native", "win32RestoreCloak.node"),
+                path.join(stageDir, "native", "win32RestoreCloak.node")
+              );
+            }
           '
           (cd update-stage/app && zip -r -q ../../app-bundle.zip .)
           node -e '
@@ -129,7 +140,7 @@ jobs:
           {
             echo "The newest build, made automatically from every push to main. Chud Code downloads it by itself on launch."
             echo
-            echo "**For a fresh install, use the full Windows zip from the [latest version](https://github.com/$GITHUB_REPOSITORY/releases/latest).**"
+            echo "**For a fresh install, use the Windows installer or portable zip from the [latest version](https://github.com/$GITHUB_REPOSITORY/releases/latest).**"
             echo
             echo "Built $built from $COMMIT_SHA."
             if [ -n "$base" ]; then

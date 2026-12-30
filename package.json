@@ -1,6 +1,6 @@
 {
   "name": "chudcode",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "private": true,
   "license": "GPL-3.0-or-later",
   "description": "Multi-CLI desktop control center for Claude Code, Antigravity CLI (Neon), and Gemini CLI with nested sub-sessions and budget tracking.",
@@ -12,6 +12,7 @@
     "build:mobile": "vite build --config vite.mobile.config.ts",
     "build": "npm run build:electron && npm run build:renderer && npm run build:mobile",
     "build:exe": "npm run build && node scripts/build-exe.mjs",
+    "build:installer": "node scripts/build-installer.mjs",
     "typecheck": "tsc --noEmit",
     "limit:report": "esbuild scripts/limit-report.ts --bundle --platform=node --format=cjs --log-level=warning --outfile=node_modules/.cache/limit-report.cjs && node node_modules/.cache/limit-report.cjs",
     "test": "node tests/run.mjs unit",

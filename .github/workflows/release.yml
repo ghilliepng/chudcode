@@ -41,8 +41,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Typecheck
-        run: npm run typecheck
+      - name: Typecheck and unit tests
+        run: npm run typecheck && npm test
 
       - name: Build the app
         run: npm run build:exe -- --full
@@ -51,7 +51,7 @@ jobs:
         shell: pwsh
         run: |
           $app = 'release/Chud Code'
-          foreach ($f in 'Chud Code.exe', 'resources/app/dist/index.html', 'resources/app/dist-electron/main.cjs', 'resources/app/dist-electron/preload.cjs', 'resources/app/dist-mobile/index.html') {
+          foreach ($f in 'Chud Code.exe', 'resources/app/dist/index.html', 'resources/app/dist-electron/main.cjs', 'resources/app/dist-electron/preload.cjs', 'resources/app/dist-mobile/index.html', 'resources/app/scripts/raiden-ctl.mjs') {
             if (-not (Test-Path "$app/$f")) { throw "Missing $f" }
           }
           $info = Get-Content "$app/resources/app/build-info.json" -Raw | ConvertFrom-Json
@@ -59,19 +59,29 @@ jobs:
           $exe = (Get-Item "$app/Chud Code.exe").VersionInfo
           if ($exe.ProductName -ne 'Chud Code') { throw "The exe has no Chud Code icon or details ($($exe.ProductName))" }
 
-      - name: Zip and publish
+      - name: Build and verify Windows installer
+        shell: pwsh
+        run: |
+          node scripts/build-installer.mjs --verify
+
+      - name: Package portable zip and publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          installer="release/Chud-Code-$TAG-win-x64-Setup.exe"
           zip="Chud-Code-$TAG-win-x64.zip"
+          if [ ! -f "$installer" ]; then
+            echo "::error::Missing compiled installer $installer"
+            exit 1
+          fi
           (cd release && 7z a -tzip -mx=7 "../$zip" "Chud Code" > /dev/null)
           previous="$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_SHA^" 2>/dev/null || true)"
           {
-            echo 'Extract the zip and run `Chud Code/Chud Code.exe`. It checks for newer builds on launch.'
+            echo 'Run `Chud-Code-'"$TAG"'-win-x64-Setup.exe` for a per-user Windows install (recommended; no admin prompt needed, keeps automatic rolling updates enabled), or extract `Chud-Code-'"$TAG"'-win-x64.zip` and run `Chud Code/Chud Code.exe`.'
             if [ -n "$previous" ]; then
               echo
               echo "### Changes since $previous"
               git log --no-merges --pretty='- %s (%h)' "$previous..$GITHUB_SHA"
             fi
           } > notes.md
-          gh release create "$TAG" "$zip" --verify-tag --latest --title "Chud Code $TAG" --notes-file notes.md
+          gh release create "$TAG" "$installer" "$zip" --verify-tag --latest --title "Chud Code $TAG" --notes-file notes.md
