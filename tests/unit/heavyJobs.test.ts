@@ -95,6 +95,45 @@ describe('queue', () => {
     assert.deepEqual(q.grant(2), [{ member: 'inner', gaming: true, nested: true }]);
   });
 
+  it('runs what one job started side by side one after another, and nobody waits for its own caller', () => {
+    const q = new HeavyQueue(true);
+    q.ask(ask('script'), 1);
+    started(q);
+    for (const m of ['g1', 'g2']) q.ask(ask(m, { parents: ['lease-script'] }), 2);
+    q.ask(ask('other'), 2);
+    assert.deepEqual(started(q), ['g1']);
+    // Deeper still: a script inside g1, which starts two itself.
+    q.ask(ask('deep', { parents: ['lease-script', 'lease-g1'] }), 3);
+    assert.deepEqual(started(q), ['deep']);
+    for (const m of ['d1', 'd2']) q.ask(ask(m, { parents: ['lease-script', 'lease-g1', 'lease-deep'] }), 4);
+    assert.deepEqual(started(q), ['d1']);
+    q.end('d1');
+    assert.deepEqual(started(q), ['d2']);
+    q.end('d2');
+    q.end('deep');
+    assert.deepEqual(started(q), [], 'g2 waits for g1');
+    q.end('g1');
+    assert.deepEqual(started(q), ['g2']);
+    q.end('g2');
+    assert.deepEqual(started(q), [], 'the script still has the turn');
+    q.end('script');
+    assert.deepEqual(started(q), ['other']);
+  });
+
+  it('switching on in the middle starts nothing until all that runs is done, but its own work goes on', () => {
+    const q = new HeavyQueue(false);
+    for (const m of ['a', 'b']) q.ask(ask(m), 1);
+    started(q);
+    q.setGaming(true);
+    q.ask(ask('new'), 2);
+    q.ask(ask('inner', { parents: ['lease-a'] }), 2);
+    assert.deepEqual(started(q), ['inner']);
+    for (const m of ['a', 'b']) q.end(m);
+    assert.deepEqual(started(q), []);
+    q.end('inner');
+    assert.deepEqual(started(q), ['new']);
+  });
+
   it('keeps the place of a chat that asks again within two minutes', () => {
     const q = new HeavyQueue(true);
     q.ask(ask('run'), 0);
@@ -298,6 +337,27 @@ describe('chud-heavy', () => {
     assert.equal(t.waiting().length, 0);
     assert.deepEqual(await Promise.all(later.map((j) => j.exit)), [0, 0, 0]);
     assert.match(later[1]!.out.stderr, /waiting to build, \d ahead/);
+  });
+
+  it('chud-heavy status says what runs and who waits, without waiting itself', async () => {
+    const f = fixture(true);
+    await f.service.start();
+    const a = f.heavy(f.dummy('first', 60_000), { session: 's1' });
+    await waitFor(() => f.running().length === 1, 10_000);
+    const b = f.heavy(f.dummy('second', 10), { session: 's2' });
+    await waitFor(() => f.waiting().length === 1, 10_000);
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    f.service.applyEnv(env, 's1');
+    const status = spawn(process.execPath, [path.join(f.dir, 'chud-heavy.cjs'), 'status'], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+    let out = '';
+    status.stdout.setEncoding('utf8').on('data', (d) => (out += d));
+    assert.equal(await new Promise((r) => status.on('close', r)), 0);
+    assert.match(out, /^Gaming Mode is on/);
+    assert.match(out, /Running:\n {2}build first \(this chat\), running/);
+    assert.match(out, /Waiting:\n {2}1\. build second \(another chat\), waiting/);
+    a.child.kill();
+    b.child.kill();
+    await Promise.all([a.exit, b.exit]);
   });
 
   it('lets a wrapped script call chud-heavy itself without waiting for its own turn', async () => {
@@ -623,6 +683,12 @@ describe('sidebar', () => {
       [s('main'), s('kid', 'main'), s('other')]
     );
     assert.deepEqual([...rows], [['kid', 'test'], ['main', 'test']]);
+  });
+
+  it('shows no waiting on a chat whose job runs while its script has more in line', () => {
+    const job = (id: string, sessionId: string) => ({ id, kind: 'test' as const, label: 'x', sessionId, since: 1 });
+    const rows = waitingByRow([job('2', 'a'), job('3', 'b')], [{ id: 'a' }, { id: 'b' }] as Session[], [job('1', 'a')]);
+    assert.deepEqual([...rows.keys()], ['b']);
   });
 });
 

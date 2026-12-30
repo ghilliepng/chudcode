@@ -426,6 +426,7 @@ const runner = new CliRunner(store, broadcast, browserBridge);
 const heavyJobs = new HeavyJobsService({
   dir: path.join(store.getDataDir(), 'heavy'),
   cliSource: path.join(__dirname, 'heavyCli.cjs'),
+  gate: { addon: path.join(__dirname, 'heavyGate.node'), helper: path.join(__dirname, 'heavyGate.cjs') },
   gamingMode: () => store.getSettings().gamingMode === true,
   extraNames: () => store.getSettings().heavyCommandNames ?? [],
   onChange: (heavyStatus) => rendererEvents.push({ type: 'heavy-jobs', heavyStatus }),

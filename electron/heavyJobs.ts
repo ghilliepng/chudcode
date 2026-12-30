@@ -6,6 +6,9 @@
  * turns, it never runs a command. A turn ends when that connection is closed and the command is gone:
  * the wrapper says so itself, or, when it was killed, the process list does. Nothing expires by time.
  *
+ * Whatever a chat starts without the wrapper is stopped at its start by the gate (heavyGate.ts, Windows
+ * only) and waits in the same queue.
+ *
  * Next to the wrapper lie two files: endpoint.json (this start's address and pass, so a wrapper that
  * outlived the app finds the new one) and running.json (who holds a turn, so a restarted app doesn't
  * hand it out again).
@@ -26,6 +29,7 @@ import {
   type HeavyProcs,
   type ProcInfo,
 } from '../shared/heavyJobs';
+import { HeavyGate, type GateUnit, type GateWrapper } from './heavyGate';
 import { lowerChildPriority } from './lowPriority';
 
 const MAX_BODY = 64 * 1024;
@@ -36,6 +40,8 @@ const PING_MS = 60_000;
 const START_GRACE_MS = 5_000;
 /** A regression gate whose turn came but that no scheduler pass picked up loses it (nothing runs yet). */
 const GATE_CLAIM_MS = 2 * 60_000;
+/** How often to look whether a build or test from before a restart is gone. */
+const RECOVERED_CHECK_MS = 2_000;
 
 export interface HeavyJobsDeps {
   /** Folder for the wrapper, its launchers and the two files. */
@@ -44,6 +50,8 @@ export interface HeavyJobsDeps {
   cliSource: string;
   /** Runs the wrapper: Chud Code's own exe, as Node. */
   nodeExe?: string;
+  /** The gate's two bundled files (dist-electron/heavyGate.node and .cjs). Without them there is no gate. */
+  gate?: { addon: string; helper: string };
   gamingMode: () => boolean;
   extraNames: () => readonly string[];
   onChange: (status: HeavyJobsStatus) => void;
@@ -68,6 +76,22 @@ interface Member extends HeavyProcs {
   /** The chat process it was started from. */
   owner?: string;
   checking?: boolean;
+}
+
+/** A build or test that was started without `chud-heavy`. */
+interface Unit {
+  ask: HeavyAsk;
+  startedAt?: number;
+  /** Its process, for running.json. */
+  procs: { pid: number; created: number }[];
+}
+
+/** One process the app started for a chat, with everything below it. */
+interface Chat {
+  sessionId: string;
+  owner?: string;
+  /** The turn all of it runs in (a regression gate's command). */
+  lease?: string;
 }
 
 interface Gate {
@@ -149,6 +173,12 @@ export class HeavyJobsService {
   private readonly queue: HeavyQueue;
   private readonly members = new Map<string, Member>();
   private readonly gates = new Map<string, Gate>();
+  private readonly gate: HeavyGate | null = null;
+  private readonly units = new Map<string, Unit>();
+  /** `chud-heavy` processes as the gate saw them start. */
+  private readonly wrappers = new Map<string, GateWrapper>();
+  private readonly chats = new Map<number, Chat>();
+  private unenforced: string | undefined;
   /** Chat processes that ended, for a wrapper of theirs that only now gets through. */
   private readonly endedOwners = new Set<string>();
   private readonly timers = new Set<NodeJS.Timeout>();
@@ -160,6 +190,25 @@ export class HeavyJobsService {
     const grace = deps.startGraceMs ?? START_GRACE_MS;
     this.queue = new HeavyQueue(deps.gamingMode(), Date.now() + grace);
     this.after(grace + 50, () => this.advance());
+    if (deps.gate && process.platform === 'win32') {
+      this.gate = new HeavyGate({
+        dir: deps.dir,
+        addonSource: deps.gate.addon,
+        helperSource: deps.gate.helper,
+        nodeExe: deps.nodeExe ?? process.execPath,
+        gaming: deps.gamingMode,
+        names: deps.extraNames,
+        onUnit: (u) => this.unitStarted(u),
+        onWrapper: (w) => this.wrappers.set(w.id, w),
+        onGone: (id) => this.unitGone(id),
+        onEmpty: (key) => this.chats.delete(key),
+        onState: (problem) => {
+          this.unenforced = problem;
+          this.advance();
+        },
+        log: (line) => this.log(line),
+      });
+    }
   }
 
   // ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -174,7 +223,8 @@ export class HeavyJobsService {
 
   private async listen(): Promise<void> {
     fs.mkdirSync(this.deps.dir, { recursive: true });
-    this.restore();
+    this.restore(); // before anything can write running.json
+    await this.gate?.start();
     this.writeLaunchers();
     const srv = http.createServer((req, res) => {
       void this.handle(req, res).catch(() => {
@@ -205,6 +255,7 @@ export class HeavyJobsService {
   stop(): void {
     this.stopped = true;
     this.ready = false;
+    this.gate?.stop();
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
     // Whoever waits leaves: its chat ends with the app, and a turn is only given by a running app.
@@ -218,10 +269,26 @@ export class HeavyJobsService {
     setTimeout(() => srv?.closeAllConnections(), 1_000).unref();
   }
 
-  /** For a CLI process that is started again with the same environment. */
-  newOwner(): { env: Record<string, string>; release: () => void } {
+  /** For a CLI process that is started again with the same environment. `entered`: it was just started. */
+  newOwner(sessionId: string): { env: Record<string, string>; entered: (pid: number | undefined) => void; release: () => void } {
     const owner = newId();
-    return { env: { CHUD_HEAVY_OWNER: owner }, release: () => this.chatEnded(owner) };
+    return { env: { CHUD_HEAVY_OWNER: owner }, entered: (pid) => this.enter(pid, sessionId, owner), release: () => this.chatEnded(owner) };
+  }
+
+  /**
+   * A process that runs commands for a chat was just started: from here on, every build and in-game test
+   * it or anything below it starts waits for its turn. Call it right after `spawn`.
+   */
+  enter(pid: number | undefined, sessionId: string, owner?: string, lease?: string): void {
+    const key = this.gate?.enter(pid);
+    if (key) this.chats.set(key, { sessionId, ...(owner ? { owner } : {}), ...(lease ? { lease } : {}) });
+  }
+
+  /** The same for one shell command; the returned function ends what it left of builds and tests. */
+  enterShell(pid: number | undefined, sessionId: string): () => void {
+    const owner = newId();
+    this.enter(pid, sessionId, owner);
+    return () => this.chatEnded(owner);
   }
 
   /** A chat's CLI process was stopped or crashed: what it started through `chud-heavy` ends with it. */
@@ -230,6 +297,7 @@ export class HeavyJobsService {
     this.endedOwners.add(owner);
     if (this.endedOwners.size > 500) this.endedOwners.delete(this.endedOwners.values().next().value!);
     for (const m of this.members.values()) if (m.owner === owner) this.line(m, { t: 'stop' });
+    for (const [key, chat] of this.chats) if (chat.owner === owner) this.gate?.end(key);
   }
 
   get url(): string {
@@ -337,6 +405,7 @@ export class HeavyJobsService {
   // ── Mode and status ───────────────────────────────────────────────────────
 
   settingsChanged(): void {
+    this.gate?.settingsChanged();
     if (this.queue.gamingMode === this.deps.gamingMode()) return;
     this.queue.setGaming(this.deps.gamingMode());
     this.log(`Gaming Mode ${this.queue.gamingMode ? 'on' : 'off'}`);
@@ -344,7 +413,7 @@ export class HeavyJobsService {
   }
 
   status(): HeavyJobsStatus {
-    return this.queue.status();
+    return { ...this.queue.status(), ...(this.unenforced ? { unenforced: this.unenforced } : {}) };
   }
 
   /** Gives out the turns that are free, then tells everyone who follows the queue. */
@@ -361,6 +430,12 @@ export class HeavyJobsService {
         if (this.askingGate !== g.member) this.deps.onGateTurn?.();
         continue;
       }
+      const unit = this.units.get(g.member);
+      if (unit) {
+        unit.startedAt = Date.now();
+        this.gate?.go(g.member);
+        continue;
+      }
       const m = this.members.get(g.member);
       if (!m) {
         this.queue.end(g.member);
@@ -371,7 +446,7 @@ export class HeavyJobsService {
     }
     this.save();
     this.tellWaiting();
-    const status = this.queue.status();
+    const status = this.status();
     const text = JSON.stringify(status);
     if (text === this.lastStatus) return;
     this.lastStatus = text;
@@ -406,7 +481,10 @@ export class HeavyJobsService {
         childPid,
         childStart,
       }));
-    const text = JSON.stringify(list);
+    const units = [...this.units.values()]
+      .filter((u) => this.queue.stateOf(u.ask.member) === 'running')
+      .map((u) => ({ ask: { ...u.ask, lease: this.queue.leaseIdOf(u.ask.member) ?? u.ask.lease }, startedAt: u.startedAt, procs: u.procs }));
+    const text = JSON.stringify([...list, ...units]);
     if (text === this.saved) return;
     try {
       this.writeFile('running.json', text);
@@ -426,6 +504,10 @@ export class HeavyJobsService {
     for (const raw of Array.isArray(list) ? list.slice(0, 200) : []) {
       const r = (raw ?? {}) as Record<string, unknown>;
       const ask = readAsk(r.ask);
+      if (ask && Array.isArray(r.procs)) {
+        this.restoreUnit(ask, r.procs.slice(0, 50), r.startedAt);
+        continue;
+      }
       if (!ask || !isPid(r.wrapperPid) || !isTime(r.wrapperStart)) continue;
       if (r.wrapperStart < Date.now() - os.uptime() * 1000 - 60_000) continue; // from before Windows started
       const m: Member = {
@@ -440,6 +522,83 @@ export class HeavyJobsService {
       this.queue.adopt(ask, m.startedAt!);
       void this.checkLost(m);
     }
+  }
+
+  private restoreUnit(ask: HeavyAsk, raw: unknown[], startedAt: unknown): void {
+    const procs = raw.flatMap((p) => {
+      const { pid, created } = (p ?? {}) as Record<string, unknown>;
+      return isPid(pid) && isTime(created) ? [{ pid, created }] : [];
+    });
+    const unit: Unit = { ask, procs, startedAt: isTime(startedAt) ? startedAt : Date.now() };
+    this.units.set(ask.member, unit);
+    this.queue.adopt(ask, unit.startedAt!);
+    const check = async () => {
+      let list: ProcInfo[] | null = null;
+      let runs = false;
+      try {
+        for (const p of procs) {
+          const known = this.gate?.runs(p.pid, p.created) ?? null;
+          if (known === null) list ??= await (this.deps.processes ?? listProcesses)();
+          runs ||= known ?? list!.some((q) => q.pid === p.pid && Math.abs(q.created - p.created) < 2_000);
+        }
+      } catch {
+        runs = true; // no telling: look again
+      }
+      if (this.stopped) return;
+      if (runs) this.after(RECOVERED_CHECK_MS, () => void check());
+      else this.unitGone(ask.member);
+    };
+    // The native part tells at once; without it the slow process list has to.
+    void (this.gate?.start() ?? Promise.resolve()).then(check);
+  }
+
+  // ── Started without the wrapper ───────────────────────────────────────────
+
+  /** The turns a process runs inside, outermost first. */
+  private around(key: number, inside: readonly string[], leases: readonly string[] = []): string[] {
+    const chat = this.chats.get(key)?.lease;
+    const of = (id: string): string[] => {
+      if (this.units.has(id)) return [id];
+      const w = this.wrappers.get(id);
+      const m = w && this.memberOf(w);
+      return m ? [m.ask.lease] : [];
+    };
+    return [...(chat ? [chat] : []), ...leases, ...inside.flatMap(of)];
+  }
+
+  private memberOf(w: GateWrapper): Member | undefined {
+    return [...this.members.values()].find((m) => isWrapper(w, m.wrapperPid, m.wrapperStart));
+  }
+
+  private unitStarted(u: GateUnit): void {
+    const sessionId = this.chats.get(u.key)?.sessionId;
+    // Its own id is its turn too: only the helper and this process ever see it.
+    const ask: HeavyAsk = {
+      member: u.id,
+      lease: u.id,
+      parents: this.around(u.key, u.inside, u.leases),
+      kind: u.kind,
+      label: u.label.slice(0, 80),
+      ...(sessionId ? { sessionId } : {}),
+    };
+    this.units.set(u.id, { ask, procs: [{ pid: u.pid, created: u.created }], ...(u.held ? {} : { startedAt: Date.now() }) });
+    if (u.held) this.queue.ask(ask, Date.now());
+    else this.queue.adopt(ask, Date.now());
+    this.advance();
+  }
+
+  private unitGone(id: string): void {
+    const w = this.wrappers.get(id);
+    if (w) {
+      const m = this.memberOf(w);
+      this.wrappers.delete(id);
+      if (m?.done && !m.res) this.gone(m);
+      return;
+    }
+    if (!this.units.delete(id)) return;
+    this.queue.leave(id, Date.now());
+    this.queue.end(id);
+    this.advance();
   }
 
   // ── Requests ──────────────────────────────────────────────────────────────
@@ -461,7 +620,7 @@ export class HeavyJobsService {
     if (host !== `127.0.0.1:${this.port}` && host !== `localhost:${this.port}`) return this.send(res, 403, { error: 'Forbidden Host header' });
     if (req.headers.origin) return this.send(res, 403, { error: 'Forbidden' });
     const route = req.url || '';
-    if (req.method !== 'POST' || !['/turn', '/child', '/done'].includes(route)) return this.send(res, 404, { error: 'Not found' });
+    if (req.method !== 'POST' || !['/turn', '/child', '/done', '/status'].includes(route)) return this.send(res, 404, { error: 'Not found' });
     if (!this.authorized(req)) return this.send(res, 401, { error: 'Unauthorized' });
     const chunks: Buffer[] = [];
     let size = 0;
@@ -478,6 +637,7 @@ export class HeavyJobsService {
     }
     if (!body || typeof body !== 'object') return this.send(res, 400, { error: 'Bad request' });
     if (route === '/turn') return this.turn(res, body);
+    if (route === '/status') return this.send(res, 200, this.status());
 
     const m = typeof body.member === 'string' ? this.members.get(body.member) : undefined;
     if (!m || this.queue.stateOf(m.ask.member) !== 'running') return this.send(res, 404, { error: 'No such job' });
@@ -498,6 +658,11 @@ export class HeavyJobsService {
     const ask = readAsk({ ...body, sessionId: body.session });
     if (this.stopped || !ask || !isPid(body.pid) || !isTime(body.startedAt) || !pidAlive(body.pid)) return this.send(res, 400, { error: 'Bad request' });
     const running = body.running && typeof body.running === 'object' ? (body.running as Record<string, unknown>) : null;
+    // Started inside a build or test that has its turn, or in a regression gate: it belongs to that one.
+    const pid = body.pid;
+    const start = body.startedAt;
+    const seen = [...this.wrappers.values()].find((w) => isWrapper(w, pid, start));
+    if (seen) ask.parents = this.around(seen.key, seen.inside, ask.parents);
     let m = this.members.get(ask.member);
     if (!m) this.members.set(ask.member, (m = { ask, wrapperPid: body.pid, wrapperStart: body.startedAt }));
     const old = m.res;
@@ -544,7 +709,9 @@ export class HeavyJobsService {
       this.members.delete(id);
       return this.advance();
     }
-    if (m.done) return this.gone(m);
+    // With the gate, its turn lasts until what it left running is gone too: unitGone.
+    if (m.done && ![...this.wrappers.values()].some((w) => isWrapper(w, m.wrapperPid, m.wrapperStart))) return this.gone(m);
+    if (m.done) return;
     void this.checkLost(m);
   }
 
@@ -626,6 +793,7 @@ export class HeavyJobsService {
         if (!pid || this.gates.get(id) !== gate) return;
         gate.startedAt = gate.wrapperStart = Date.now();
         gate.wrapperPid = pid;
+        this.enter(pid, '', undefined, gate.ask.lease);
         this.save();
       },
       release: () => this.dropGate(id),
@@ -663,12 +831,16 @@ export class HeavyJobsService {
   }
 }
 
+/** The process the gate saw start is this wrapper (whose own idea of its start is a little late). */
+const isWrapper = (w: GateWrapper, pid: number, start: number) => w.pid === pid && Math.abs(w.created - start) < 20_000;
+
 function guardText(kind: HeavyKind, wrapped: string, tool: string): string {
   return (
     `Not run: Gaming Mode is on in Chud Code, so builds and automated in-game tests take turns, one at a time on this PC. ` +
     `Run exactly this command instead, with the ${tool} tool again, run_in_background: true and timeout: 7200000 (in the foreground it would be cut off after 10 minutes):\n\n${wrapped}\n\n` +
     `It waits for its turn, then runs the ${kind} and returns its exit code; exit code 75 means no turn came within an hour, so run it again. ` +
-    `The turn lasts as long as the command does, so it must not leave the work running after it returns. Carry on with other work until it finishes.`
+    `The turn lasts until everything it started is done. Carry on with other work until it finishes. ` +
+    `A build or test started some other way, from a script for example, is paused at its start until its turn comes: it is waiting, not stuck, so don't stop it, start it again or go around it. \`chud-heavy status\` shows what runs and what waits.`
   );
 }
 

@@ -339,13 +339,13 @@ interface Found {
  */
 type SegmentHit = Found & ({ at: number; from: number; to: number } | { whole: true });
 
-const baseName = (p: string) => p.replace(/["']/g, '').split(/[\\/]/).pop()!.trim();
-const bare = (name: string) => name.toLowerCase().replace(/\.(exe|com|cmd|bat|sh)$/, '');
+export const baseName = (p: string) => p.replace(/["']/g, '').split(/[\\/]/).pop()!.trim();
+export const bare = (name: string) => name.toLowerCase().replace(/\.(exe|com|cmd|bat|sh)$/, '');
 const ASSIGN_RE = /^([A-Za-z_]\w*)\+?=/;
 const BASH_KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', '{', 'time', 'exec', 'command', 'builtin']);
 /** Programs that run the program named after them. */
 const PREFIXES = new Set(['timeout', 'nohup', 'nice', 'env', 'sudo', 'winpty', 'stdbuf', 'setsid']);
-const INTERPRETERS = new Set(['python', 'python3', 'py', 'node', 'deno', 'bun', 'ruby', 'perl', 'dotnet', 'tsx', 'npx', 'uv']);
+export const INTERPRETERS = new Set(['python', 'python3', 'py', 'node', 'deno', 'bun', 'ruby', 'perl', 'dotnet', 'tsx', 'npx', 'uv']);
 const PLATFORM_RE = /^(win64|win32|linux|linuxarm64|mac|android|ios|hololens|xsx|xb1|ps4|ps5|switch)$/i;
 const CONFIG_RE = /^(debug|debuggame|development|test|shipping)$/i;
 const READERS = /^(rg|grep|findstr|git|sed|awk|ag)$/;
@@ -357,11 +357,26 @@ const MAX_LIST = 5_000;
 const PS_ONLY_ARG = /[,$]|^-\w+:|^@/;
 const MAX_DEPTH = 5;
 
-const customKind = (name: string): HeavyKind => (/test|run|play|soak|smoke|lane/i.test(name) ? 'test' : 'build');
+export const customKind = (name: string): HeavyKind => (/test|run|play|soak|smoke|lane/i.test(name) ? 'test' : 'build');
+
+/** Of those, the ones that only start others and wait for them: each of those takes its own turn. */
+export const ORCHESTRATORS = new Set(['runlanes.ps1']);
+
+/** Is a script or program of this name heavy? */
+export function namedHeavy(file: string, extra: readonly string[]): { kind: HeavyKind; label: string } | null {
+  const lower = file.toLowerCase();
+  if (Object.hasOwn(DEFAULT_SCRIPTS, lower)) return { kind: DEFAULT_SCRIPTS[lower]!, label: file };
+  const name = extra.find((n) => n.toLowerCase() === lower || n.toLowerCase() === bare(lower));
+  return name ? { kind: customKind(name), label: file } : null;
+}
 
 class Judge {
   private readonly vars = new Map<string, string>();
-  constructor(private readonly extra: readonly string[]) {}
+  /** `own`: only scripts the shell runs in its own process count, not the programs it starts. */
+  constructor(
+    private readonly extra: readonly string[],
+    private readonly own = false
+  ) {}
 
   /** Remembers the argument lists a command line builds first. */
   learn(src: string): void {
@@ -457,6 +472,7 @@ class Judge {
       return hit && { ...hit, whole: true };
     }
     if (name === 'start') {
+      if (this.own) return null;
       let s = 0;
       while (s < args.length && (/^\/\/?\w/.test(args[s]!.text) || (s === 0 && args[s]!.quoted))) s++;
       const hit = args[s] ? this.program(args[s]!, args.slice(s + 1), shell, depth) : null;
@@ -473,6 +489,7 @@ class Judge {
   }
 
   private startProcess(args: Word[], depth: number): SegmentHit | null {
+    if (this.own) return null;
     let file: Word | null = null;
     const rest: Word[] = [];
     for (let i = 0; i < args.length; i++) {
@@ -504,7 +521,8 @@ class Judge {
     if (name === 'chud-heavy' || name === 'chud-heavy.ps1') return null; // it takes the turn itself
     const has = (re: RegExp) => args.some((a) => re.test(a.text));
 
-    const script = this.script(file);
+    const script = namedHeavy(file, this.extra);
+    if (this.own && (ORCHESTRATORS.has(file.toLowerCase()) || !(shell === 'powershell' ? /\.ps1$/i : /^[^.]*$|\.(bat|cmd)$/i).test(file))) return null;
     if (script) return script;
     if (has(/^--?batchmode$/i) && !READERS.test(name) && !SHELLS.test(name) && !INTERPRETERS.has(name) && (/^unity/.test(name) || /\.exe$/i.test(file) || (program.variable && text === program.text))) {
       return { kind: has(/^--?run(editor)?tests$/i) || !(/^unity/.test(name) || program.variable) ? 'test' : 'build', label: /^\$|^$/.test(file) ? 'Unity' : file };
@@ -516,6 +534,7 @@ class Judge {
     if (/^build\.(bat|sh)$/i.test(file) && (/batchfiles[\\/]/i.test(text) || (has(PLATFORM_RE) && has(CONFIG_RE)))) {
       return { kind: 'build', label: file };
     }
+    if (this.own) return null;
 
     if (name === 'powershell' || name === 'pwsh') return this.powershell(name, args, depth);
     if (name === 'cmd') {
@@ -534,13 +553,6 @@ class Judge {
       return this.program(args[first]!, args.slice(first + 1), shell, depth + 1);
     }
     return null;
-  }
-
-  private script(file: string): Found | null {
-    const lower = file.toLowerCase();
-    if (Object.hasOwn(DEFAULT_SCRIPTS, lower)) return { kind: DEFAULT_SCRIPTS[lower]!, label: file };
-    const extra = this.extra.find((n) => n.toLowerCase() === lower || n.toLowerCase() === bare(lower));
-    return extra ? { kind: customKind(extra), label: file } : null;
   }
 
   private powershell(name: string, args: Word[], depth: number): Found | null {
@@ -570,7 +582,7 @@ function cmdLine(args: Word[]): string {
   return /^([a-z]:)?[\\/.][^&|"<>]*\.(exe|com|bat|cmd)$/i.test(t) && !/\s[-/]/.test(t) ? quote(t) : t;
 }
 
-function decodeUtf16(b64: string): string {
+export function decodeUtf16(b64: string): string {
   try {
     const raw = atob(b64);
     let out = '';
@@ -579,6 +591,16 @@ function decodeUtf16(b64: string): string {
   } catch {
     return '';
   }
+}
+
+/**
+ * The heavy script a shell with this command line runs in its own process. What it starts as a program
+ * doesn't count: that is judged when it starts (heavyLaunch.ts).
+ */
+export function heavyScriptWithin(text: string, shell: 'powershell' | 'cmd', extraNames: readonly string[]): { kind: HeavyKind; label: string } | null {
+  if (text.length > MAX_COMMAND) return null;
+  const hit = new Judge(extraNames, true).inside(text, shell, 0);
+  return hit && { kind: hit.kind, label: hit.label };
 }
 
 /** Longer than any command worth judging; a hook must stay quick. */

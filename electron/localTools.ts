@@ -316,7 +316,10 @@ export function powershellArgs(command: string): string[] {
   return ['-NoProfile', '-NonInteractive', '-Command', PS_UTF8_PREFIX + command];
 }
 
-export function runShell(command: string, cwd: string, timeoutMs: number, signal: AbortSignal): Promise<ToolResult> {
+/** Told the shell's pid the moment it was started; what it returns is called when the shell was stopped. */
+export type ShellStarted = (pid: number | undefined) => (() => void) | undefined;
+
+export function runShell(command: string, cwd: string, timeoutMs: number, signal: AbortSignal, onStart?: ShellStarted): Promise<ToolResult> {
   return new Promise((resolve) => {
     const child = spawn('powershell.exe', powershellArgs(command), {
       cwd,
@@ -324,6 +327,7 @@ export function runShell(command: string, cwd: string, timeoutMs: number, signal
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    const stopped = onStart?.(child.pid);
     let out = '';
     let done = false;
     const add = (d: string) => {
@@ -335,6 +339,7 @@ export function runShell(command: string, cwd: string, timeoutMs: number, signal
     child.stdout.on('data', add);
     child.stderr.on('data', add);
     const kill = () => {
+      stopped?.();
       try {
         if (child.pid) spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
       } catch {
@@ -366,7 +371,8 @@ export async function executeLocalTool(
   root: string,
   name: string,
   args: Record<string, unknown>,
-  signal: AbortSignal
+  signal: AbortSignal,
+  onShell?: ShellStarted
 ): Promise<ToolResult> {
   const str = (k: string) => (typeof args[k] === 'string' ? (args[k] as string) : undefined);
   const int = (k: string) => (Number.isFinite(Number(args[k])) ? Math.trunc(Number(args[k])) : undefined);
@@ -434,7 +440,7 @@ export async function executeLocalTool(
         const command = str('command');
         if (!command || !command.trim()) return { ok: false, output: 'command is required.' };
         const secs = Math.min(300, Math.max(1, int('timeout_seconds') ?? 60));
-        return await runShell(command, fs.realpathSync(root), secs * 1000, signal);
+        return await runShell(command, fs.realpathSync(root), secs * 1000, signal, onShell);
       }
       default:
         return { ok: false, output: `Unknown tool "${name}".` };

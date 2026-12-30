@@ -2,6 +2,7 @@
  * `chud-heavy`: runs one build or in-game test when its turn comes (Gaming Mode, shared/heavyJobs.ts).
  *
  *   chud-heavy run --kind build|test [--label x] -- <command...>
+ *   chud-heavy status      what runs and what waits
  *
  * Plain Node, run with Chud Code's own exe (ELECTRON_RUN_AS_NODE). It asks the app for a turn, waits,
  * runs the command itself (same folder, stdio and arguments) and returns its exit code. The app only
@@ -13,9 +14,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { GAVE_UP_EXIT, WAIT_LIMIT_MS, heavyLabel, type HeavyKind } from '../shared/heavyJobs';
+import { GAVE_UP_EXIT, WAIT_LIMIT_MS, heavyLabel, type HeavyJobView, type HeavyJobsStatus, type HeavyKind } from '../shared/heavyJobs';
 
-const USAGE = 'Usage: chud-heavy run --kind build|test [--label name] -- <command> [arguments...]';
+const USAGE = 'Usage: chud-heavy run --kind build|test [--label name] -- <command> [arguments...]\n       chud-heavy status';
 /** How long to look for an app that doesn't answer before running without a turn. */
 const FIRST_CONTACT_MS = 5_000;
 /** How long a place in the queue outlives the app. Then nothing is run: the others would start too. */
@@ -159,6 +160,52 @@ function post(e: Endpoint, route: string, body: unknown, onResponse: (res: http.
   return req;
 }
 
+/** `chud-heavy status`: for a chat that wonders why its build or test doesn't get on. */
+async function status(): Promise<number> {
+  for (const e of endpoints()) {
+    const s = await new Promise<HeavyJobsStatus | null>((resolve) => {
+      const req = post(
+        e,
+        '/status',
+        {},
+        (res) => {
+          let text = '';
+          res.setEncoding('utf8').on('data', (d: string) => (text += d));
+          res.on('error', () => resolve(null));
+          res.on('close', () => {
+            try {
+              resolve(res.statusCode === 200 ? (JSON.parse(text) as HeavyJobsStatus) : null);
+            } catch {
+              resolve(null);
+            }
+          });
+        },
+        () => resolve(null)
+      );
+      req.setTimeout(FIRST_CONTACT_MS, () => req.destroy());
+    });
+    if (!s) continue;
+    const line = (j: HeavyJobView, i: number, waits: boolean) => {
+      const min = Math.floor((Date.now() - j.since) / 60_000);
+      const whose = j.sessionId ? (j.sessionId === process.env.CHUD_HEAVY_SESSION ? 'this chat' : 'another chat') : 'Chud Code';
+      return `  ${waits ? `${i + 1}. ` : ''}${j.kind} ${j.label} (${whose}), ${waits ? 'waiting' : 'running'} for ${min < 1 ? 'less than a minute' : `${min} min`}`;
+    };
+    const list = (title: string, jobs: HeavyJobView[], waits: boolean) => [jobs.length ? `${title}:` : `${title}: nothing`, ...jobs.map((j, i) => line(j, i, waits))];
+    const out = [
+      s.gamingMode
+        ? 'Gaming Mode is on: builds and automated in-game tests run one at a time. One that waits is paused, not stuck: it starts by itself when its turn comes.'
+        : 'Gaming Mode is off: nothing waits.',
+      ...list('Running', s.running, false),
+      ...(s.gamingMode ? list('Waiting', s.waiting, true) : []),
+      ...(s.unenforced ? [s.unenforced] : []),
+    ];
+    fs.writeSync(1, out.join('\n') + '\n');
+    return 0;
+  }
+  say("Chud Code can't be reached.");
+  return 69;
+}
+
 const LEASES_ENV = 'CHUD_HEAVY_LEASE';
 
 async function main(): Promise<number> {
@@ -167,6 +214,7 @@ async function main(): Promise<number> {
     // From chud-heavy.ps1: the arguments as PowerShell has them, past its own and cmd's re-quoting.
     argv = JSON.parse(Buffer.from(process.env.CHUD_HEAVY_ARGS, 'base64').toString('utf8')) as string[];
   }
+  if (argv.length === 1 && argv[0] === 'status') return status();
   const opts = parseArgs(argv);
   if (typeof opts === 'string') {
     say(opts);

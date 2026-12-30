@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Gamepad2 } from 'lucide-react';
-import { HEAVY_DEFAULTS_TEXT, sanitizeHeavyNames, type HeavyJobView } from '../../shared/heavyJobs';
+import { HEAVY_DEFAULTS_TEXT, sanitizeHeavyNames, type HeavyJobsStatus, type HeavyJobView } from '../../shared/heavyJobs';
 import { formatWorkingDuration } from '../../shared/threadList';
 import type { AppSettings, Session } from '../../shared/types';
 import { setGamingMode, useHeavyJobs } from '../utils/heavyJobs';
@@ -21,77 +20,52 @@ const GamingModeSwitch: React.FC<{ on: boolean }> = ({ on }) => (
   </button>
 );
 
-/** Bottom of the Threads sidebar: the switch and, while it is on, what runs and who waits. */
-export const GamingModeBar: React.FC<{ sessions: Session[]; onSelectSession: (id: string) => void }> = ({ sessions, onSelectSession }) => {
-  const { gamingMode, running, waiting } = useHeavyJobs();
-  const [open, setOpen] = useState(false);
+/** What runs and who waits, while the mode is on. */
+const HeavyList: React.FC<{ jobs: HeavyJobsStatus; sessions: Session[]; onSelectSession: (id: string) => void }> = ({ jobs, sessions, onSelectSession }) => {
   const [now, setNow] = useState(() => Date.now());
-  const busy = gamingMode && running.length + waiting.length > 0;
   useEffect(() => {
-    if (!busy) return;
-    setNow(Date.now());
     const id = window.setInterval(() => setNow(Date.now()), 5_000);
     return () => window.clearInterval(id);
-  }, [busy]);
-
-  const nameOf = (job: HeavyJobView) => sessions.find((s) => s.id === job.sessionId)?.title || job.label;
+  }, []);
+  const line = (job: HeavyJobView, state: string) => {
+    const chat = sessions.find((s) => s.id === job.sessionId);
+    return (
+      <li key={job.id}>
+        <button
+          type="button"
+          disabled={!chat}
+          onClick={() => chat && onSelectSession(chat.id)}
+          title={chat ? `Open ${chat.title}` : undefined}
+          className="flex w-full items-center gap-2 rounded px-1.5 py-1 text-left enabled:hover:bg-white/[0.05]"
+        >
+          <span className="min-w-0 flex-1 truncate">
+            <span className="text-slate-200">{chat?.title || job.label}</span>
+            {chat && <span className="text-slate-500"> {job.label}</span>}
+          </span>
+          <span className="shrink-0 tabular-nums text-slate-400">
+            {state} {formatWorkingDuration(Math.max(0, now - job.since))}
+          </span>
+        </button>
+      </li>
+    );
+  };
   const kind = (job: HeavyJobView) => (job.kind === 'test' ? 'Test' : 'Build');
-  const line = (job: HeavyJobView, state: string) => (
-    <li key={job.id}>
-      <button
-        type="button"
-        disabled={!job.sessionId}
-        onClick={() => job.sessionId && onSelectSession(job.sessionId)}
-        title={`${nameOf(job)} — ${job.label}`}
-        className="flex w-full items-center gap-2 rounded px-1.5 py-1 text-left hover:bg-white/[0.05] disabled:hover:bg-transparent"
-      >
-        <span className="min-w-0 flex-1 truncate text-slate-200">{nameOf(job)}</span>
-        <span className="shrink-0 tabular-nums text-slate-400">
-          {state} {formatWorkingDuration(Math.max(0, now - job.since))}
-        </span>
-      </button>
-    </li>
-  );
-
+  if (!jobs.running.length && !jobs.waiting.length) return <p className="text-[11.5px] text-slate-500">Nothing is running or waiting.</p>;
   return (
-    <div className="shrink-0 border-t border-white/[0.06] px-2.5 py-1.5 text-[11.5px]">
-      {busy && open && (
-        <ul aria-label="Builds and tests" className="mb-1 max-h-48 overflow-y-auto">
-          {running.map((j) => line(j, kind(j)))}
-          {waiting.map((j, i) => line(j, `${i + 1}. ${kind(j)}, waiting`))}
-        </ul>
-      )}
-      <div className="flex h-6 items-center gap-2">
-        <Gamepad2 className={`h-3.5 w-3.5 shrink-0 ${gamingMode ? 'text-brand-300' : 'text-slate-500'}`} />
-        {busy ? (
-          <button
-            type="button"
-            aria-expanded={open}
-            onClick={() => setOpen((v) => !v)}
-            title={open ? 'Hide the list' : 'Show what runs and who waits'}
-            className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-slate-300 hover:text-white"
-          >
-            <span className="min-w-0 truncate">{running[0] ? nameOf(running[0]) : 'Starting'}</span>
-            <span className="shrink-0 tabular-nums text-slate-400">
-              {running[0] && `${kind(running[0])} ${formatWorkingDuration(Math.max(0, now - running[0].since))}`}
-              {running.length > 1 && ` +${running.length - 1}`}
-              {waiting.length > 0 && ` · ${waiting.length} waiting`}
-            </span>
-          </button>
-        ) : (
-          <span className="min-w-0 flex-1 truncate text-slate-400">Gaming Mode</span>
-        )}
-        <GamingModeSwitch on={gamingMode} />
-      </div>
-    </div>
+    <ul aria-label="Builds and tests" className="-mx-1.5 max-h-48 overflow-y-auto text-[11.5px]">
+      {jobs.running.map((j) => line(j, `${kind(j)}, running`))}
+      {jobs.waiting.map((j, i) => line(j, `${i + 1}. ${kind(j)}, waiting`))}
+    </ul>
   );
 };
 
 export const GamingModeCard: React.FC<{
   settings: AppSettings;
   onUpdateSettings: (patch: Partial<AppSettings>) => unknown;
-}> = ({ settings, onUpdateSettings }) => {
-  const { gamingMode } = useHeavyJobs();
+  sessions: Session[];
+  onSelectSession: (id: string) => void;
+}> = ({ settings, onUpdateSettings, sessions, onSelectSession }) => {
+  const jobs = useHeavyJobs();
   const saved = (settings.heavyCommandNames ?? []).join(', ');
   const [names, setNames] = useState(saved);
   useEffect(() => setNames(saved), [saved]);
@@ -110,8 +84,12 @@ export const GamingModeCard: React.FC<{
             carry on. Jobs already running finish first.
           </p>
         </div>
-        <GamingModeSwitch on={gamingMode} />
+        <GamingModeSwitch on={jobs.gamingMode} />
       </div>
+      {jobs.unenforced && (
+        <p className="rounded-md border border-amber-400/30 bg-amber-500/10 px-2.5 py-1.5 text-[11.5px] text-amber-200">{jobs.unenforced}</p>
+      )}
+      {jobs.gamingMode && <HeavyList jobs={jobs} sessions={sessions} onSelectSession={onSelectSession} />}
       <label className="block space-y-1.5">
         <span className="text-[11.5px] text-slate-400">
           More scripts or programs that count as heavy, by file name, separated by commas. Always included:{' '}

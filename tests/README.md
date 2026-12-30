@@ -38,6 +38,9 @@ launching `claude`, `agy`, terminals and similar) and replaces `electron` with `
 | `geminiCalibration` | calibration maths, labels, validation |
 | `crashLogger` | crash log writing and rotation |
 | `autoResume` | limit reset parsing, scheduling, restart, cancel, give-up; real runner with a fake CLI script |
+| `heavyCommand` | Gaming Mode: which typed commands are a build or an in-game test, and the `chud-heavy` command instead |
+| `heavyJobs` | the queue, the loopback server and real `chud-heavy` processes with dummy programs |
+| `heavyGate` | which started processes count, and holding them at their start, against a made-up process table |
 
 ## Live tests (`tests/live/`)
 
@@ -53,6 +56,8 @@ itself still saves its transcripts for those temp folders under `~/.claude`. A g
 | `interruptBackground` | `interrupt` with `spare_background_tasks` keeps background shell and agent |
 | `usage` | `get_usage` reply routed to `requestLiveClaudeUsage` (shape only) |
 | `aiTitle` | a new chat is named by Claude (`generate_session_title`); a renamed chat keeps its name |
+| `heavyGate` | Gaming Mode's gate with its native part and mock games: overlap on and off, nesting, crashes. Windows, no tokens |
+| `heavyGateProviders` | the same for a script run by Claude, GPT (sandboxed and not) and, with `TEST_GEMINI=1`, Gemini |
 
 Live tests depend on a model following instructions, so a single odd failure is worth one re-run
 before you dig in.

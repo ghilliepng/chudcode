@@ -3928,6 +3928,11 @@ export default function App() {
 <Suspense fallback={null}>
           <SettingsModal
             initialTab={settingsTab}
+            sessions={sessions}
+            onSelectSession={(id) => {
+              setSettingsTab(null);
+              selectSessionPrimary(id);
+            }}
             settings={settings}
             providerStatuses={providerStatuses}
             onClose={() => setSettingsTab(null)}

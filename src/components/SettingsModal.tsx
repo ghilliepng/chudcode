@@ -26,6 +26,7 @@ import type {
   ProviderStatus,
   RemoteControlSettings,
   RemoteControlStatus,
+  Session,
   ThemePresetId,
 } from '../../shared/types';
 import {
@@ -43,6 +44,9 @@ import { GamingModeCard } from './GamingMode';
 
 interface Props {
   initialTab: 'themes' | 'clis' | 'discord' | 'remote';
+  /** For the list of builds and tests: whose they are, and going there. */
+  sessions: Session[];
+  onSelectSession: (id: string) => void;
   settings: AppSettings;
   providerStatuses: ProviderStatus[];
   onClose: () => void;
@@ -134,6 +138,8 @@ const BACKDROPS: { id: BackdropStyle; label: string; desc: string }[] = [
 
 export const SettingsModal: React.FC<Props> = ({
   initialTab,
+  sessions,
+  onSelectSession,
   settings,
   providerStatuses,
   onClose,
@@ -735,7 +741,7 @@ export const SettingsModal: React.FC<Props> = ({
                 </button>
               </div>
 
-              <GamingModeCard settings={settings} onUpdateSettings={onUpdateSettings} />
+              <GamingModeCard settings={settings} onUpdateSettings={onUpdateSettings} sessions={sessions} onSelectSession={onSelectSession} />
 
               {/* Threads Sidebar (T3 Code inbox layout, working shelf & auto-settle) */}
               <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-3">

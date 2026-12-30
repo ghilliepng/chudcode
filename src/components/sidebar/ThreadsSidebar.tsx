@@ -47,7 +47,6 @@ import { createInboxReturnTracker } from '../../utils/inboxReturnTracker';
 import { ProjectScopeMenu } from './ProjectScopeMenu';
 import { ProjectAvatar } from './ProjectAvatar';
 import { ProviderIcon } from '../ProviderIcon';
-import { GamingModeBar } from '../GamingMode';
 import { useHeavyJobs, waitingByRow } from '../../utils/heavyJobs';
 import { DotIcon } from '../DotIcon';
 import { SubagentCountBadge } from '../SubagentCountBadge';
@@ -393,8 +392,8 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
   const descendantRuns = useMemo(() => computeDescendantRunSummary(sessions), [sessions]);
 
   // Rows whose chat (or a sub-session of it) waits for its turn to build or test (Gaming Mode)
-  const heavyWaiting = useHeavyJobs().waiting;
-  const heavyWaitingByRow = useMemo(() => waitingByRow(heavyWaiting, sessions), [heavyWaiting, sessions]);
+  const heavyJobs = useHeavyJobs();
+  const heavyWaitingByRow = useMemo(() => waitingByRow(heavyJobs.waiting, sessions, heavyJobs.running), [heavyJobs, sessions]);
 
   // Same count the Subagents panel shows, for every thread at once
   const runningSubagentsByThread = useMemo(
@@ -1697,8 +1696,6 @@ export const ThreadsSidebar: React.FC<ThreadsSidebarProps> = ({
           </button>
         </div>
       )}
-
-      <GamingModeBar sessions={sessions} onSelectSession={onSelectSession} />
 
       {/* Right-click context menu */}
       {contextMenu && (

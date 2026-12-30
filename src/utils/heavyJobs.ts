@@ -1,4 +1,4 @@
-// Gaming Mode's queue in the window: one copy for the sidebar, Settings and the dashboard, kept current
+// Gaming Mode's queue in the window: one copy for the chat rows, Settings and the dashboard, kept current
 // by the main process ('heavy-jobs' events). The main process owns the switch, so all of them agree.
 import { useSyncExternalStore } from 'react';
 import type { HeavyJobsStatus, HeavyKind } from '../../shared/heavyJobs';
@@ -43,12 +43,20 @@ export function setGamingMode(on: boolean): void {
   void window.commandDeck.updateSettings({ gamingMode: on }).catch(() => {});
 }
 
-/** What each sidebar row waits for: its own chat, or a sub-session under it. The first in the queue wins. */
-export function waitingByRow(waiting: HeavyJobsStatus['waiting'], sessions: readonly Session[]): Map<string, HeavyKind> {
+/**
+ * What each sidebar row waits for: its own chat, or a sub-session under it. The first in the queue wins.
+ * A chat whose job runs isn't waiting, even if its script has more in line behind that one.
+ */
+export function waitingByRow(
+  waiting: HeavyJobsStatus['waiting'],
+  sessions: readonly Session[],
+  running: HeavyJobsStatus['running'] = []
+): Map<string, HeavyKind> {
   const out = new Map<string, HeavyKind>();
   if (!waiting.length) return out;
   const parentOf = new Map(sessions.map((s) => [s.id, s.parentId]));
   for (const job of waiting) {
+    if (job.sessionId && running.some((r) => r.sessionId === job.sessionId)) continue;
     const seen = new Set<string>();
     for (let id = job.sessionId; id && !seen.has(id); id = parentOf.get(id)) {
       seen.add(id);

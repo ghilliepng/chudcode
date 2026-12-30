@@ -476,7 +476,8 @@ export interface CodexSessionConfig {
    * Per-process secrets: called on every spawn; `env` goes into that app-server's environment only,
    * and `release` runs once when the process exits or is closed (e.g. the session-tools token).
    */
-  processGrant?: () => { env: Record<string, string>; release: () => void };
+  /** `entered` is told the process's pid the moment it was started. */
+  processGrant?: () => { env: Record<string, string>; entered?: (pid: number | undefined) => void; release: () => void };
   /** Tests: fake process. */
   spawnFn?: ConstructorParameters<typeof CodexAppServer>[0]['spawnFn'];
 }
@@ -632,7 +633,7 @@ export class CodexSession {
     if (this.rpc) return;
     this.staleOverrides = staleCodexOverrides(this.cfg.env);
     if (this.booting) return this.booting;
-    let grant: { env: Record<string, string>; release: () => void } | null = null;
+    let grant: ReturnType<NonNullable<CodexSessionConfig['processGrant']>> | null = null;
     try {
       grant = this.cfg.processGrant?.() ?? null;
     } catch {
@@ -672,6 +673,7 @@ export class CodexSession {
       .finally(() => {
         this.booting = null;
       });
+    grant?.entered?.(rpc.pid);
     return this.booting;
   }
 

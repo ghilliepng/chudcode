@@ -1,4 +1,4 @@
-import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, execFile, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { parseResetTime } from './autoResume';
 import { promisify } from 'node:util';
 import fs from 'node:fs';
@@ -1199,10 +1199,15 @@ export class CliRunner {
     this.heavyJobs = service;
   }
 
-  /** Stopping a chat (or its crash) also ends its builds and tests, wherever they wait or run. */
-  private endHeavyJobsWith(child: { once(event: 'exit', fn: (code: number | null) => void): unknown }, env: NodeJS.ProcessEnv): void {
+  /**
+   * For every CLI process right after `spawn`: its builds and tests take turns from here on, whatever
+   * starts them. Stopping the chat (or its crash) also ends them, wherever they wait or run.
+   */
+  private gateHeavyJobs(child: ChildProcess, sessionId: string, env: NodeJS.ProcessEnv): void {
     const jobs = this.heavyJobs;
-    if (jobs) child.once('exit', (code) => code !== 0 && jobs.chatEnded(env.CHUD_HEAVY_OWNER));
+    if (!jobs) return;
+    jobs.enter(child.pid, sessionId, env.CHUD_HEAVY_OWNER);
+    child.once('exit', (code) => code !== 0 && jobs.chatEnded(env.CHUD_HEAVY_OWNER));
   }
 
   setAutoResumeHooks(hooks: AutoResumeHooks | null): void {
@@ -2269,6 +2274,7 @@ export class CliRunner {
     }
     ctl.child = child;
     guardStdin(child, `idle-compact ${session.id}`);
+    this.gateHeavyJobs(child, session.id, env);
     const write = (o: unknown) => {
       if (child.exitCode !== null || !child.stdin.writable) return;
       try {
@@ -2969,7 +2975,7 @@ ${effectivePrompt}`
     // Writes to a process that already exited fail asynchronously (EPIPE): without a listener that
     // would be an uncaught exception in the main process.
     guardStdin(child, `${session.provider} ${session.id}`);
-    this.endHeavyJobsWith(child, childEnv);
+    this.gateHeavyJobs(child, session.id, childEnv);
     // Claude names this uuid on the result of the turn it starts (see isLeftoverResult below).
     const firstTurnUuid = crypto.randomUUID();
     // - For Claude (`--input-format stream-json`), write the initial JSON user message to stdin and keep stdin OPEN
@@ -4669,7 +4675,7 @@ ${effectivePrompt}`
           if (d.action === 'allow_always') alwaysAllowed.add(call.name);
         }
         result = allowed
-          ? await executeLocalTool(workingCwd, call.name, args, ctl.signal)
+          ? await executeLocalTool(workingCwd, call.name, args, ctl.signal, (pid) => this.heavyJobs?.enterShell(pid, session.id))
           : { ok: false, output: feedback || 'The user denied this action.' };
       }
       activity.status = result.ok ? 'done' : 'error';
@@ -4919,7 +4925,7 @@ ${effectivePrompt}`
     }
     this.activeProcesses.set(session.id, child);
     guardStdin(child, `antigravity ${session.id}`);
-    this.endHeavyJobsWith(child, acpEnv);
+    this.gateHeavyJobs(child, session.id, acpEnv);
 
     let reqSeq = 1;
     let stderrText = '';
@@ -6295,9 +6301,10 @@ ${effectivePrompt}`
           // The same for what it starts through `chud-heavy`.
           processGrant: () => {
             const tools = sessionTools ? this.sessionToolGrant(session.id) : null;
-            const heavy = this.heavyJobs?.newOwner();
+            const heavy = this.heavyJobs?.newOwner(session.id);
             return {
               env: { ...tools?.env, ...heavy?.env },
+              entered: heavy?.entered,
               release: () => {
                 tools?.release();
                 heavy?.release();
