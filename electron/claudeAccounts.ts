@@ -520,8 +520,15 @@ export class ClaudeAccountsService {
         return normFsPath(other) === normFsPath(real);
       }
     };
+    const realHome = (() => {
+      try {
+        return fs.realpathSync.native(os.homedir());
+      } catch {
+        return os.homedir();
+      }
+    })();
     if (same(this.mainConfigDir()) || same(path.join(os.homedir(), '.claude'))) return "That is this PC's own Claude login. It is already in the list.";
-    if (isWithinRoot(os.homedir(), real)) return "Pick the account's own Claude config folder, not a folder that contains your profile.";
+    if (isWithinRoot(realHome, real)) return "Pick the account's own Claude config folder, not a folder that contains your profile.";
     const owner = claudeAccountProfiles(this.deps.getSettings()).find((a) => same(a.configDir));
     if (owner) return owner.removedAt ? `That folder belongs to the removed account "${owner.label}". Restore it instead.` : `That folder already belongs to "${owner.label}".`;
     return null;

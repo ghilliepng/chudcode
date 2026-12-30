@@ -1,6 +1,6 @@
 // Background-service hardening: usage worker lifecycle, usage cache keeps entries on read errors,
 // git untracked-file counting, subagent tail offsets, Claude usage request sharing.
-import { describe, test, before, beforeEach } from 'node:test';
+import { describe, test, before, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -31,6 +31,14 @@ describe('usage worker lifecycle', () => {
   });
   beforeEach(() => {
     errors.length = 0;
+  });
+  after(() => {
+    console.error = realError;
+    try {
+      fs.rmSync(workerFile, { force: true });
+    } catch {
+      // ignore cleanup errors
+    }
   });
 
   test('a worker that exits without a message rejects', async () => {

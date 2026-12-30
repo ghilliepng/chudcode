@@ -897,6 +897,8 @@ export class UsageAnalyticsService {
     if (!p) return;
     this.pendingRun = null;
     clearTimeout(p.watchdog);
+    // Allow process exit once no run is actively awaiting the long-lived worker.
+    this.worker?.unref();
     fn(p);
   }
 
@@ -1022,7 +1024,10 @@ export class UsageAnalyticsService {
       };
 
       try {
-        this.ensureWorker(workerPath).postMessage({
+        const worker = this.ensureWorker(workerPath);
+        // Keep the event loop alive while a run is actively in flight (unref'd again on settle).
+        worker.ref();
+        worker.postMessage({
           type: 'run',
           payload: {
             cachePath,

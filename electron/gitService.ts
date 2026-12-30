@@ -296,10 +296,18 @@ export function parseStatusV2(out: string): {
   return { branch, oid, upstream, ahead, behind, changedFiles };
 }
 
-export function parseWorktreeList(wtOut: string, projectPath: string): GitWorktreeInfo[] {
+export function normalizeFsPathForCompare(p: string): string {
+  try {
+    return fs.realpathSync.native(p).replace(/\\/g, '/').toLowerCase();
+  } catch {
+    return p.replace(/\\/g, '/').toLowerCase();
+  }
+}
+
+function parseWorktreeList(wtOut: string, projectPath: string): GitWorktreeInfo[] {
   const worktrees: GitWorktreeInfo[] = [];
   const blocks = wtOut.trim().split(/\r?\n\r?\n/);
-  const normCurrent = projectPath.replace(/\\/g, '/').toLowerCase();
+  const normCurrent = normalizeFsPathForCompare(projectPath);
   for (const block of blocks) {
     if (!block.trim()) continue;
     let wtPath = '';
@@ -315,7 +323,7 @@ export function parseWorktreeList(wtOut: string, projectPath: string): GitWorktr
         path: wtPath,
         branch,
         head,
-        isCurrent: wtPath.replace(/\\/g, '/').toLowerCase() === normCurrent,
+        isCurrent: normalizeFsPathForCompare(wtPath) === normCurrent,
       });
     }
   }
