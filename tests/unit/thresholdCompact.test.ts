@@ -29,7 +29,8 @@ process.stdin.on('data', (d) => {
     const m = JSON.parse(line);
     if (m.id === undefined) continue;
     if (m.method !== 'session/prompt') { say({ id: m.id, result: { protocolVersion: 1, sessionId: 'acp-1', agentCapabilities: {} } }); continue; }
-    const text = m.params.prompt[0].text.trim();
+    const textBlocks = (m.params.prompt || []).filter((b) => b && b.type === 'text');
+    const text = textBlocks[textBlocks.length - 1].text.trim();
     fs.appendFileSync(path.join(dir, 'prompts.log'), text.split('\n').pop() + '\n');
     const compact = text === '/compact';
     const mode = read('compact-mode', 'ok');
