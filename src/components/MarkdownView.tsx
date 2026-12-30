@@ -8,6 +8,7 @@ import { createMarkdownBlockRenderer } from '../utils/markdownBlocks';
 import { normalizeMarkdownLocalPaths } from '../utils/markdownLocalPaths';
 import { observeNearViewport, useNearViewport } from '../utils/viewportGate';
 import { resolveLocalImagePath } from '../../shared/imagePath';
+import { executableLinkLabel } from '../utils/launchExecutableRequest';
 
 const FILE_EXT_RE =
   /\.(?:tsx?|jsx?|mjs|cjs|json|css|scss|html?|md|mdx|py|cs|rs|go|java|cpp|c|h|hpp|yaml|yml|toml|sh|ps1|bat|sql|xml|svg|png|jpe?g|webp|gif|bmp|mp4|webm|mov|mkv|mp3|wav|ogg|flac|glb|gltf|fbx|obj|stl|vrm|blend|txt|log|env|config|lock|shader|hlsl|unity|prefab|asset|mat|asmdef|exe)(?::\d+(?::\d+)?|#L\d+(?:-L\d+)?)?$/i;
@@ -109,7 +110,12 @@ renderer.codespan = ({ text }) => {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
   if (looksLikeFilePath(text)) {
-    return `<code class="md-file-ref" data-file-path="${escapeAttr(text.trim())}" title="Open or view diff for ${escapeAttr(text.trim())}">${escaped}</code>`;
+    // Local .exe: show just the file name (the Yes/No launch dialog shows the full path).
+    const exeLabel = executableLinkLabel(text);
+    const shown = exeLabel
+      ? exeLabel.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      : escaped;
+    return `<code class="md-file-ref" data-file-path="${escapeAttr(text.trim())}" title="${exeLabel ? 'Launch' : 'Open or view diff for'} ${escapeAttr(text.trim())}">${shown}</code>`;
   }
   return `<code>${escaped}</code>`;
 };

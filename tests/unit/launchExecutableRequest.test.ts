@@ -2,6 +2,7 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   executableDisplayName,
+  executableLinkLabel,
   getLocalExecutableTarget,
   isExecutablePath,
   requestExecutableLaunch,
@@ -80,5 +81,18 @@ describe('requestExecutableLaunch', () => {
 describe('executableDisplayName', () => {
   test('returns the file name', () => {
     assert.equal(executableDisplayName('C:\\g\\Game.exe'), 'Game.exe');
+  });
+});
+
+describe('executableLinkLabel', () => {
+  test('shows only the file name for exe paths', () => {
+    assert.equal(executableLinkLabel('C:\\Demo Project\\Builds\\Prototype.exe'), 'Prototype.exe');
+    assert.equal(executableLinkLabel('C:/g/Game.exe:12'), 'Game.exe');
+    assert.equal(executableLinkLabel('Prototype.EXE'), 'Prototype.EXE');
+  });
+  test('is null for anything that is not an exe', () => {
+    assert.equal(executableLinkLabel('C:\\g\\readme.md'), null);
+    assert.equal(executableLinkLabel('C:\\g\\a.exe.txt'), null);
+    assert.equal(executableLinkLabel(undefined), null);
   });
 });

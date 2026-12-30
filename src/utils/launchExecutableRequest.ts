@@ -57,6 +57,17 @@ export function executableDisplayName(absPath: string): string {
   return absPath.split(/[\\/]/).pop() || absPath;
 }
 
+/**
+ * The short label a chat link/chip shows for an `.exe` path: just the file name (like a picture link
+ * shows a thumbnail, not its path). Null when `raw` is not an `.exe` path. The full path stays in
+ * `data-file-path` and in the launch dialog.
+ */
+export function executableLinkLabel(raw: unknown): string | null {
+  if (!isExecutablePath(raw)) return null;
+  const name = executableDisplayName(stripPathSuffix(raw as string));
+  return name || null;
+}
+
 type Listener = (path: string) => void;
 const listeners = new Set<Listener>();
 
