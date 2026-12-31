@@ -14,6 +14,14 @@ import {
 
 const GIT_AUTHOR = ['-c', 'user.name=Test User', '-c', 'user.email=test@example.org'];
 
+function normalizeRealPathForCompare(p: string): string {
+  try {
+    return normalizePathForCompare(fs.realpathSync.native(p));
+  } catch {
+    return normalizePathForCompare(p);
+  }
+}
+
 function makeSandbox(prefix: string): string {
   const base = process.env.CHUD_TEST_ROOT || os.tmpdir();
   fs.mkdirSync(base, { recursive: true });
@@ -446,14 +454,14 @@ describe('worktreeCleanup', () => {
       assert.equal(fs.existsSync(wtPath), false, 'original worktree path should be gone');
       assert.equal(fs.existsSync(res.parkedPath!), true, 'parked directory should exist in .trash');
       assert.equal(
-        normalizePathForCompare(path.dirname(res.parkedPath!)),
-        normalizePathForCompare(getWorktreeTrashDir(repoRoot))
+        normalizeRealPathForCompare(path.dirname(res.parkedPath!)),
+        normalizeRealPathForCompare(getWorktreeTrashDir(repoRoot))
       );
 
       // Git worktree registration must be pruned so the path/branch can be reused cleanly.
       const wtList = await runSafeWorktreeGit(repoRoot, ['worktree', 'list', '--porcelain']);
       assert.equal(
-        wtList.toLowerCase().includes(normalizePathForCompare(wtPath).replace(/\\/g, '/')),
+        wtList.toLowerCase().includes(normalizeRealPathForCompare(wtPath).replace(/\\/g, '/')),
         false
       );
 
