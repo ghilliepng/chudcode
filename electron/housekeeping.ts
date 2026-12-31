@@ -1,3 +1,9 @@
+import {
+  normalizePathForCompare,
+  sweepParkedWorktreeTrash,
+  type SweepTrashResult,
+} from './worktreeCleanup';
+
 /**
  * One timer for the main process's periodic chores (instead of one setInterval each). Every task runs
  * every `everyTicks` ticks; a task that only feeds the UI can pause while the window is hidden or
@@ -47,5 +53,37 @@ export function createHousekeeping(
       timer = null;
     },
     tick,
+  };
+}
+
+export const WORKTREE_TRASH_SWEEP_EVERY_TICKS = Math.round(300_000 / HOUSEKEEPING_TICK_MS);
+
+/**
+ * Creates a periodic housekeeping task that best-effort sweeps previously parked `.trash` worktree
+ * remnants across known project roots once Windows file locks are released.
+ */
+export function createWorktreeTrashSweepTask(
+  getProjectRoots: () => Iterable<string>,
+  opts?: {
+    everyTicks?: number;
+    sweep?: (repoRoot: string) => SweepTrashResult;
+    onResult?: (repoRoot: string, result: SweepTrashResult) => void;
+  }
+): HousekeepingTask {
+  const sweep = opts?.sweep ?? ((root: string) => sweepParkedWorktreeTrash(root));
+  return {
+    name: 'worktree-trash-sweep',
+    everyTicks: opts?.everyTicks ?? WORKTREE_TRASH_SWEEP_EVERY_TICKS,
+    run: () => {
+      const seen = new Set<string>();
+      for (const rawRoot of getProjectRoots()) {
+        if (!rawRoot || !rawRoot.trim()) continue;
+        const key = normalizePathForCompare(rawRoot);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const res = sweep(rawRoot);
+        opts?.onResult?.(rawRoot, res);
+      }
+    },
   };
 }

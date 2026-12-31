@@ -213,20 +213,25 @@ test('copyTextToClipboard writes Windows paths with spaces and rejects invalid i
 
 test('lightbox layering and context menu regression invariants', () => {
   const root = path.resolve(__dirname, '../..');
-  const zoomSrc = fs.readFileSync(path.join(root, 'src/components/ZoomableImage.tsx'), 'utf8');
+  const menuSrc = fs.readFileSync(path.join(root, 'src/components/ImageContextMenu.tsx'), 'utf8');
+  const cssSrc = fs.readFileSync(path.join(root, 'src/index.css'), 'utf8');
+  const dialogSrc = fs.readFileSync(path.join(root, 'src/components/MediaPreviewDialog.tsx'), 'utf8');
   const lightboxSrc = fs.readFileSync(path.join(root, 'src/components/ImageLightboxModal.tsx'), 'utf8');
+  const compareSrc = fs.readFileSync(path.join(root, 'src/components/ImageCompareModal.tsx'), 'utf8');
   const appSrc = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
 
   // Context menu must NOT unmount on capture-phase pointerdown inside menuRef
-  assert.match(zoomSrc, /menuRef\.current\.contains\(e\.target\)/);
-  // Context menu portals above the lightbox modal (z-[700] > z-[600])
-  assert.match(zoomSrc, /z-\[700\]/);
-  assert.match(zoomSrc, /createPortal\(menuNode,\s*document\.body\)/);
-  // Lightbox portals above all app overlays at z-[600]
-  assert.match(lightboxSrc, /z-\[600\]/);
-  assert.match(lightboxSrc, /createPortal\(modal,\s*document\.body\)/);
-  assert.match(lightboxSrc, /aria-modal="true"/);
-  // App occludes DotsFloatingWidget WebContentsView and marks workspace inert while lightbox is open
+  assert.match(menuSrc, /menuRef\.current\.contains\(e\.target\)/);
+  // Context menu portals above the media preview dialog
+  assert.match(menuSrc, /createPortal\(menuNode,\s*document\.body\)/);
+  assert.match(cssSrc, /\.t3-media-menu\s*\{[^}]*z-index:\s*700/);
+  // Shared media preview dialog portals above all app overlays
+  assert.match(cssSrc, /\.t3-media-root\s*\{[^}]*z-index:\s*600/);
+  assert.match(dialogSrc, /createPortal\(modal,\s*document\.body\)/);
+  assert.match(dialogSrc, /aria-modal="true"/);
+  assert.match(lightboxSrc, /<MediaPreviewDialog\b/);
+  assert.match(compareSrc, /<MediaPreviewDialog\b/);
+  // App occludes DotsFloatingWidget WebContentsView and marks workspace inert while lightbox/compare is open
   assert.match(appSrc, /dotsOccluded[\s\S]*lightboxTarget/);
   assert.match(appSrc, /el\.inert\s*=\s*true/);
 });

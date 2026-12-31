@@ -391,6 +391,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   claudeAppLabel: true,
   leanSubSessions: true,
   finishedToasts: true,
+  onDemandMcpServers: true,
   sidebarMode: 'threads',
   workingShelfEnabled: true,
   autoSettleAfterDays: 7,
@@ -400,6 +401,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   customCliPaths: {},
   budgets: DEFAULT_BUDGETS,
   pricing: DEFAULT_PRICING,
+  keepRunningInTray: false,
 };
 
 export function resolveModelPrice(

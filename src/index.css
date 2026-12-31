@@ -150,6 +150,609 @@ body,
   background-color: color-mix(in srgb, var(--text-primary) 19%, var(--surface-bg));
 }
 
+/*
+ * Media viewer, ported from T3 Code (pingdotgg/t3code, MIT): the `media` dialog variant, its
+ * `media-action` / `media-navigation` buttons and the zoomable image, with their Tailwind 4 classes
+ * written out. Layout and sizes are theirs; Chud Code's theme shows in the accent touches: a faint
+ * tint on the backdrop, the frame's edge and glow, the arrows and button states.
+ */
+.t3-media-root {
+  --media-accent-soft: color-mix(in srgb, var(--accent) 20%, transparent);
+  --media-accent-line: color-mix(in srgb, var(--accent) 34%, transparent);
+  --media-glass: color-mix(in srgb, var(--surface-bg) 70%, transparent);
+  position: fixed;
+  inset: 0;
+  z-index: 600;
+}
+.t3-media-backdrop {
+  position: absolute;
+  inset: 0;
+  /* T3's 75%, so the chat still reads through, with a breath of the accent in the black */
+  background-color: color-mix(in srgb, color-mix(in srgb, var(--accent) 6%, #000) 75%, transparent);
+  transition: opacity 200ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+@starting-style {
+  .t3-media-backdrop {
+    opacity: 0;
+  }
+}
+.t3-media-viewport {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-rows: repeat(1, minmax(0, 1fr));
+  justify-items: center;
+  place-items: center;
+  padding: min(calc(var(--t3-titlebar, 0px) + 1.5rem), 50dvh) 1rem 1.5rem;
+}
+.t3-media-drag {
+  position: absolute;
+  inset: 0 0 auto;
+  height: var(--t3-titlebar, 0px);
+  max-height: 50dvh;
+}
+.t3-media-popup {
+  --media-width: 92vw;
+  --media-height: min(
+    calc((100vh - var(--t3-titlebar, 0px)) * 0.86),
+    calc(100vh - var(--t3-titlebar, 0px) - 160px)
+  );
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 92vw;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  max-width: 92vw;
+  max-height: 92vh;
+  overflow: visible;
+  border: 1px solid transparent;
+  outline: none;
+  color: #fff;
+  -webkit-app-region: no-drag;
+  transition:
+    scale 200ms cubic-bezier(0.4, 0, 0.2, 1),
+    opacity 200ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+@starting-style {
+  .t3-media-popup {
+    scale: 0.98;
+    opacity: 0;
+  }
+}
+@media (min-width: 640px) {
+  .t3-media-popup {
+    --media-width: calc(92vw - 96px);
+  }
+}
+.t3-media-column {
+  position: relative;
+  isolation: isolate;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: var(--media-width);
+  max-height: 100%;
+}
+.t3-media-header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  min-width: min(14rem, var(--media-width));
+  margin-bottom: 0.5rem;
+  contain: inline-size;
+}
+.t3-media-title {
+  margin-right: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 500;
+  color: rgb(255 255 255 / 90%);
+}
+
+.t3-media-button {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  border: 1px solid transparent;
+  border-radius: 0.5rem;
+  color: rgb(255 255 255 / 90%);
+  cursor: pointer;
+  outline: none;
+  transition:
+    box-shadow 150ms cubic-bezier(0.4, 0, 0.2, 1),
+    scale 150ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+.t3-media-button svg {
+  width: 1.125rem;
+  height: 1.125rem;
+  flex-shrink: 0;
+  margin: 0 -0.125rem;
+  pointer-events: none;
+}
+@media (min-width: 640px) {
+  .t3-media-button {
+    width: 2rem;
+    height: 2rem;
+  }
+  .t3-media-button svg {
+    width: 1rem;
+    height: 1rem;
+  }
+}
+.t3-media-button:hover {
+  background-color: var(--media-accent-soft);
+  color: #fff;
+}
+.t3-media-button:active {
+  scale: 0.97;
+}
+.t3-media-button:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.t3-media-button:disabled {
+  opacity: 0.64;
+  pointer-events: none;
+}
+/* Tooltip above, as T3 places them on the header buttons */
+.t3-media-button[data-tooltip]::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  bottom: calc(100% + 4px);
+  left: 50%;
+  translate: -50% 0;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--media-accent-line);
+  border-radius: 0.375rem;
+  background-color: var(--surface-bg);
+  color: var(--text-primary);
+  box-shadow: 0 10px 15px -3px rgb(0 0 0 / 10%);
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 400;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+}
+.t3-media-button[data-tooltip]:hover::after,
+.t3-media-button[data-tooltip]:focus-visible::after {
+  opacity: 1;
+  transition: opacity 100ms linear 600ms;
+}
+.t3-media-button.t3-media-nav {
+  position: absolute;
+  z-index: 20;
+  bottom: 0;
+  border-color: var(--media-accent-line);
+  border-radius: 9999px;
+  background-color: var(--media-glass);
+  backdrop-filter: blur(8px);
+}
+.t3-media-button.t3-media-nav:hover {
+  background-color: color-mix(in srgb, var(--accent) 26%, var(--media-glass));
+}
+.t3-media-button.t3-media-nav-previous {
+  left: 0;
+}
+.t3-media-button.t3-media-nav-next {
+  right: 0;
+}
+.t3-media-button.t3-media-nav svg {
+  width: 1.25rem;
+  height: 1.25rem;
+}
+@media (min-width: 640px) {
+  .t3-media-button.t3-media-nav {
+    top: 50%;
+    bottom: auto;
+    translate: 0 -50%;
+  }
+}
+
+.t3-zoom-viewport {
+  max-width: var(--media-width);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-radius: 0.5rem;
+  background-color: #000;
+  box-shadow:
+    0 0 0 1px var(--media-accent-line),
+    0 0 48px -16px color-mix(in srgb, var(--accent) 45%, transparent),
+    0 25px 50px -12px rgb(0 0 0 / 25%);
+  outline: none;
+  scrollbar-width: auto;
+  scrollbar-color: auto;
+}
+.t3-zoom-viewport::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.t3-zoom-viewport::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background-color: rgb(255 255 255 / 36%);
+}
+.t3-zoom-viewport::-webkit-scrollbar-thumb:hover {
+  background-color: rgb(255 255 255 / 45%);
+}
+.t3-zoom-viewport img {
+  user-select: none;
+}
+.t3-zoom-viewport:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.t3-media-failure,
+.t3-media-empty-panel {
+  width: min(28rem, var(--media-width));
+  padding: 2rem;
+  border: 1px solid rgb(255 255 255 / 8%);
+  border-radius: 0.5rem;
+  background-color: var(--bg-base);
+  color: var(--text-primary);
+  box-shadow: 0 25px 50px -12px rgb(0 0 0 / 25%);
+  font-size: 0.875rem;
+  text-align: center;
+}
+.t3-media-empty-panel > svg {
+  width: 2rem;
+  height: 2rem;
+  margin: 0 auto 0.75rem;
+  opacity: 0.55;
+}
+.t3-media-empty-panel > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+.t3-media-empty-panel button {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0.5rem 0.875rem;
+  border: 1px solid rgb(255 255 255 / 8%);
+  border-radius: 0.5rem;
+  cursor: pointer;
+}
+.t3-media-empty-panel button:hover {
+  background-color: rgb(255 255 255 / 10%);
+}
+
+.t3-media-notice {
+  margin-top: 0.5rem;
+  padding: 0.25rem 0.75rem;
+  border-radius: 0.5rem;
+  background-color: rgb(0 0 0 / 70%);
+  color: #fff;
+  font-size: 0.75rem;
+}
+.t3-media-menu {
+  position: fixed;
+  z-index: 700;
+  width: 200px;
+  padding: 0.25rem;
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
+  border-radius: 0.5rem;
+  background-color: color-mix(in srgb, var(--sidebar-bg) 96%, var(--surface-bg));
+  color: var(--text-primary);
+  box-shadow: 0 10px 25px -5px rgb(0 0 0 / 40%);
+  font-size: 0.8125rem;
+  outline: none;
+}
+.t3-media-menu button {
+  display: block;
+  width: 100%;
+  padding: 0.3125rem 0.5rem;
+  border-radius: 0.25rem;
+  text-align: left;
+  cursor: default;
+  outline: none;
+}
+.t3-media-menu button:hover,
+.t3-media-menu button:focus-visible {
+  background-color: color-mix(in srgb, var(--text-primary) 11%, transparent);
+}
+
+.t3-media-count {
+  color: color-mix(in srgb, var(--accent) 70%, #fff);
+}
+
+/* Draw mode, as T3 lays it out: the picture stays put, the toolbar floats in the header's place */
+.t3-media-cancel {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 20;
+}
+.t3-annotate-spacer {
+  height: 2rem;
+}
+.t3-annotate-stage {
+  position: relative;
+}
+.t3-annotate-toolbar {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  z-index: 10;
+  translate: -50% 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  width: max-content;
+  max-width: calc(100vw - 7rem);
+  margin-bottom: 0.5rem;
+  padding: 0.25rem;
+  border: 1px solid var(--media-accent-line);
+  border-radius: 0.625rem;
+  background-color: color-mix(in srgb, var(--surface-bg) 88%, transparent);
+  backdrop-filter: blur(16px);
+  color: var(--text-primary);
+  box-shadow:
+    0 10px 15px -3px rgb(0 0 0 / 30%),
+    0 0 24px -10px color-mix(in srgb, var(--accent) 50%, transparent);
+}
+.t3-annotate-group {
+  display: flex;
+  align-items: center;
+  gap: 0.125rem;
+}
+.t3-annotate-group + .t3-annotate-group {
+  padding-left: 0.25rem;
+  border-left: 1px solid color-mix(in srgb, var(--text-primary) 12%, transparent);
+}
+.t3-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  min-width: 1.75rem;
+  height: 1.75rem;
+  padding: 0 0.5rem;
+  border-radius: 0.375rem;
+  color: color-mix(in srgb, var(--text-primary) 82%, transparent);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  outline: none;
+}
+.t3-tool svg {
+  width: 1rem;
+  height: 1rem;
+  flex-shrink: 0;
+}
+.t3-tool:hover:not(:disabled) {
+  background-color: var(--media-accent-soft);
+  color: var(--text-primary);
+}
+.t3-tool[aria-pressed='true'] {
+  background-color: color-mix(in srgb, var(--accent) 24%, transparent);
+  box-shadow: inset 0 0 0 1px var(--media-accent-line);
+  color: var(--text-primary);
+}
+.t3-tool[aria-pressed='true'] svg {
+  color: var(--accent);
+}
+.t3-tool:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.t3-tool:focus-visible,
+.t3-swatch:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.t3-tool.t3-tool-primary {
+  margin-left: 0.25rem;
+  padding: 0 0.75rem;
+  background-color: var(--accent);
+  color: rgb(var(--rm-primary-foreground));
+  font-weight: 600;
+}
+.t3-tool.t3-tool-primary:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent) 86%, #fff);
+  color: rgb(var(--rm-primary-foreground));
+}
+.t3-swatch {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 0.375rem;
+  cursor: pointer;
+  outline: none;
+}
+.t3-swatch span {
+  width: 1rem;
+  height: 1rem;
+  border-radius: 9999px;
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 25%);
+}
+.t3-swatch:hover,
+.t3-swatch[aria-checked='true'] {
+  background-color: var(--media-accent-soft);
+}
+.t3-swatch[aria-checked='true'] span {
+  outline: 2px solid var(--text-primary);
+  outline-offset: 1px;
+}
+.t3-annotate-frame {
+  position: relative;
+  border-radius: 0.5rem;
+  background-color: #000;
+  box-shadow:
+    0 0 0 1px var(--media-accent-line),
+    0 0 48px -16px color-mix(in srgb, var(--accent) 45%, transparent),
+    0 25px 50px -12px rgb(0 0 0 / 25%);
+}
+.t3-annotate-frame canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  cursor: crosshair;
+  touch-action: none;
+}
+.t3-annotate-label {
+  position: absolute;
+  z-index: 20;
+  translate: 0 -50%;
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--media-accent-line);
+  border-radius: 0.5rem;
+  background-color: var(--surface-bg);
+  color: var(--text-primary);
+  box-shadow: 0 10px 15px -3px rgb(0 0 0 / 40%);
+}
+.t3-annotate-label input {
+  width: 11rem;
+  background: transparent;
+  font-size: 0.8125rem;
+  outline: none;
+}
+.t3-annotate-label button {
+  padding: 0.125rem 0.5rem;
+  border-radius: 0.25rem;
+  color: #020617;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* Before / After slider inside the same viewer */
+.t3-compare {
+  position: relative;
+}
+.t3-zoom-viewport.t3-compare-viewport {
+  cursor: ew-resize;
+  user-select: none;
+  touch-action: none;
+}
+.t3-compare-content {
+  position: relative;
+  /* The handle is centred on the divider: at the right end its outer half must not scroll the frame. */
+  /* clip, not hidden: hidden would stop the handle sticking mid-frame while zoomed */
+  overflow: clip;
+  min-width: 1px;
+  min-height: 1px;
+}
+.t3-compare-content img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
+.t3-compare-before {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.t3-compare-divider {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  translate: -50% 0;
+  background-color: #fff;
+  box-shadow: 0 0 12px rgb(0 0 0 / 85%);
+  pointer-events: none;
+}
+/* Sticky keeps the handle mid-frame while a zoomed comparison scrolls */
+.t3-compare-handle {
+  position: sticky;
+  top: calc(50% - 1.125rem);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  margin-left: calc(1px - 1.125rem);
+  border: 2px solid var(--accent);
+  border-radius: 9999px;
+  background-color: color-mix(in srgb, var(--surface-bg) 82%, transparent);
+  color: #fff;
+  outline: none;
+}
+.t3-compare-handle:focus-visible {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.t3-compare-handle svg {
+  width: 1rem;
+  height: 1rem;
+}
+.t3-compare-badge {
+  position: absolute;
+  top: 0.75rem;
+  padding: 0.125rem 0.5rem;
+  border: 1px solid var(--media-accent-line);
+  border-radius: 0.375rem;
+  background-color: var(--media-glass);
+  color: rgb(255 255 255 / 90%);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  pointer-events: none;
+}
+.t3-compare-badge-before {
+  left: 0.75rem;
+}
+.t3-compare-badge-after {
+  right: 0.75rem;
+}
+.t3-media-pickers {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.25rem 2rem;
+  margin-top: 0.5rem;
+  font-size: 0.75rem;
+  color: rgb(255 255 255 / 90%);
+}
+.t3-media-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  min-width: 0;
+}
+.t3-media-select {
+  max-width: 220px;
+  height: 2rem;
+  padding: 0 0.25rem;
+  border: 1px solid transparent;
+  border-radius: 0.5rem;
+  background-color: transparent;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.t3-media-select:hover {
+  background-color: var(--media-accent-soft);
+}
+.t3-media-select option {
+  background-color: var(--sidebar-bg);
+  color: var(--text-primary);
+}
+
 /* Conversation reading/message column width (~41–42% of desktop viewport; composer keeps its own 740px constraint) */
 .chat-column-width {
   /* Stop any ancestor centering custom property from cascading into message/composer subtrees on resize */
@@ -315,11 +918,14 @@ body,
   text-decoration: underline;
 }
 .md-body img.md-inline-img {
-  display: block;
+  display: inline-block;
+  vertical-align: middle;
   max-width: 100%;
   max-height: 440px;
+  width: auto;
+  height: auto;
   object-fit: contain;
-  margin: 0.55em 0;
+  margin: 0.45em 0.5em 0.45em 0;
   border-radius: 10px;
   border: 1px solid rgba(255, 255, 255, 0.12);
   background: rgba(0, 0, 0, 0.3);
@@ -329,13 +935,34 @@ body,
   min-height: 120px;
   background: rgba(255, 255, 255, 0.04);
 }
+.md-body img.md-inline-img[data-img-error="1"] {
+  display: none;
+}
+.md-body .md-inline-img-fallback {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0.35em 0.4em 0.35em 0;
+  padding: 0.25rem 0.6rem;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: rgb(var(--slate-400));
+  font-size: 12px;
+  line-height: 1.4;
+}
 .md-body img.md-clickable-img {
-  cursor: pointer;
+  cursor: zoom-in;
   transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
 }
 .md-body img.md-clickable-img:hover {
   border-color: color-mix(in srgb, var(--accent) 65%, transparent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.md-body img.md-clickable-img:focus-visible {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 80%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent);
 }
 .md-body a.md-file-link:has(img.md-inline-img) {
   display: inline-block;
@@ -465,4 +1092,13 @@ body,
 .doc-hidden .animate-spin,
 .doc-hidden .animate-pulse {
   animation-play-state: paused !important;
+}
+
+/* Find in Thread: the matched words themselves (components/findHighlight.ts). */
+::highlight(find-match) {
+  background-color: rgb(250 204 21 / 0.38);
+}
+::highlight(find-active) {
+  background-color: #ff9f1a;
+  color: #111318;
 }

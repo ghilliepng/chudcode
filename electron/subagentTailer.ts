@@ -49,18 +49,21 @@ function summarizeSubagentTool(name: string, args: unknown): string {
   return name;
 }
 
-function getBrainRoot(): string {
+export function getBrainRoot(): string {
   return path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
 }
 
 /** agy conversation ids are UUID-like; anything else (e.g. `..\..`) must not become a path segment. */
-function isSafeConvId(convId: string): boolean {
+export function isSafeConvId(convId: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(convId);
 }
 
-function getTranscriptPathForConv(convId: string): string | null {
+export function getTranscriptPathForConv(convId: string, brainRoot?: string): string | null {
   if (!isSafeConvId(convId)) return null;
-  return path.join(getBrainRoot(), convId, '.system_generated', 'logs', 'transcript.jsonl');
+  const root = brainRoot ? path.resolve(brainRoot) : getBrainRoot();
+  if (/^[\\/]{2}/.test(root)) return null;
+  const candidate = path.join(root, convId, '.system_generated', 'logs', 'transcript.jsonl');
+  return confineToBrainRoot(candidate, root);
 }
 
 /**
@@ -68,9 +71,10 @@ function getTranscriptPathForConv(convId: string): string | null {
  * files inside agy's brain dir. This blocks reading arbitrary local files into the sidebar and
  * UNC paths (touching `\\host\share` would leak NTLM credentials).
  */
-function confineToBrainRoot(candidate: string): string | null {
+export function confineToBrainRoot(candidate: string, brainRoot?: string): string | null {
   if (/^[\\/]{2}/.test(candidate)) return null;
-  const root = getBrainRoot();
+  const root = brainRoot ? path.resolve(brainRoot) : getBrainRoot();
+  if (/^[\\/]{2}/.test(root)) return null;
   const resolved = path.resolve(candidate);
   const rel = path.relative(root, resolved);
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;

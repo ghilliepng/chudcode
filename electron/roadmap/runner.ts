@@ -55,6 +55,7 @@ import {
 } from './approvals';
 import { chargeEstimatedQuota } from './quota';
 import { normalizeReviewFindings } from './reviewFindings';
+import { removeWorktreeSafely, sweepParkedWorktreeTrash } from '../worktreeCleanup';
 
 export interface Project {
   id: string;
@@ -1287,16 +1288,23 @@ export async function tick(
               transition(t, "done", "Verified on " + policy.target);
               if (policy.cleanup && Date.parse(cfg.expiresAt) > Date.now()) {
                 await save();
-                // The fork passed "--porcelain --ignored" as one argument (which git rejects) and
-                // read review.worktreePath without a reviewer; both fixed here.
-                for (const cwd of [dir, review?.worktreePath])
-                  if (
-                    cwd &&
-                    cwd !== root &&
-                    (await git(cwd, "rev-parse", "HEAD").catch(() => "")) === head &&
-                    !(await git(cwd, "status", "--porcelain", "--ignored").catch(() => "dirty"))
-                  )
-                    await git(root, "worktree", "remove", cwd).catch(() => {});
+                // Protect any still-active reviewer worktree and clean up merged worktrees
+                // resiliently against Windows read-only/nested-repo/locked-DLL failures.
+                const activeCwds: string[] = [];
+                if (review?.worktreePath && active(review)) activeCwds.push(review.worktreePath);
+                for (const cwd of [dir, review?.worktreePath]) {
+                  if (!cwd) continue;
+                  await removeWorktreeSafely({
+                    repoRoot: root,
+                    worktreePath: cwd,
+                    expectedHead: head,
+                    requireMergedInto: "refs/heads/" + policy.target,
+                    allowDirty: false,
+                    checkIgnored: true,
+                    activeCwds,
+                  }).catch(() => {});
+                }
+                sweepParkedWorktreeTrash(root);
               }
               continue;
             }

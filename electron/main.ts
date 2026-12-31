@@ -14,6 +14,7 @@ import {
 
   session as electronSession,
   shell,
+  Tray,
 } from 'electron';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -97,7 +98,7 @@ import {
   isValidSetupAction,
   openProviderSetup,
 } from './providerSetup';
-import { listClaudeMcpServers, sanitizeGeminiMcpShare } from './claudeMcpServers';
+import { listClaudeMcpServers, sanitizeGeminiMcpShare, sanitizeMcpEagerServers } from './claudeMcpServers';
 import { isValidImportSource } from './providerImporter';
 import { ProviderConnectionService } from './providerConnections';
 import { isPrimaryProviderConfirmed, isProviderDisconnected } from '../shared/providerAvailability';
@@ -113,6 +114,7 @@ import {
   UsageAnalyticsService,
 } from './usageAnalytics';
 import { ContextInspectorService, findClaudeExecutable } from './contextInspector';
+import { disposeSharedWatchWorker } from './watchWorker';
 import { ClaudeAccountsService, parseClaudeAccountAction } from './claudeAccounts';
 import { ClaudePlanService, runClaudeAuthStatus } from './claudePlan';
 import { MAIN_CLAUDE_ACCOUNT } from '../shared/claudeAccounts';
@@ -132,13 +134,18 @@ import { LimitLog } from './limitLog';
 import { initCrashLogger, logEvent, watchWindow } from './crashLogger';
 import { installWin32RestoreCloak } from './win32RestoreCloak';
 import {
+  TrayLifecycleController,
+  defaultTrayIconCandidates,
+  resolveTrayIconImage,
+} from './trayLifecycle';
+import {
   createSessionCoalescer,
   isSessionWatched,
   prepareRendererSessionEvent,
   sessionUpdateIntervalMs,
   UNWATCHED_SUMMARY_FLUSH_MS,
 } from './sessionCoalescer';
-import { createHousekeeping, HOUSEKEEPING_TICK_MS } from './housekeeping';
+import { createHousekeeping, createWorktreeTrashSweepTask, HOUSEKEEPING_TICK_MS } from './housekeeping';
 import {
   launchValidatedExecutable,
   validateExecutableLaunchPath,
@@ -226,11 +233,23 @@ if (!dataDirLock.ok) {
 process.on('exit', () => {
   if (dataDirLock.ok) dataDirLock.release();
 });
+const trayLifecycle = new TrayLifecycleController({
+  platform: process.platform,
+  getMainWindow: () => mainWindow,
+  createTray: () => {
+    const icon = resolveTrayIconImage(defaultTrayIconCandidates(__dirname), {
+      createFromPath: (p) => nativeImage.createFromPath(p),
+    });
+    if (!icon) return null;
+    return new Tray(icon as Electron.NativeImage);
+  },
+  buildMenu: (template) => Menu.buildFromTemplate(template),
+  quitApp: () => app.quit(),
+  log: (msg) => logEvent('tray', msg),
+});
+
 app.on('second-instance', () => {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show();
-  mainWindow.focus();
+  trayLifecycle.handleSecondInstance();
 });
 
 const store = new LocalStore();
@@ -1195,6 +1214,15 @@ function createWindow(): void {
     syncWindowVisibility();
   });
 
+  // Windows sign-out / shutdown: bypass close-to-tray once logoff is final.
+  mainWindow.on('session-end', () => {
+    trayLifecycle.markQuitting();
+  });
+
+  mainWindow.on('close', (event) => {
+    trayLifecycle.handleWindowClose(event, mainWindow);
+  });
+
   mainWindow.on('closed', () => {
     watchedSessionsInitialized = false;
     watchedSessionRoots.clear();
@@ -2035,6 +2063,14 @@ function registerIpcHandlers(): void {
       if (share) safePatch.geminiMcpShare = share;
       else delete safePatch.geminiMcpShare;
     }
+    if ('onDemandMcpServers' in safePatch && typeof safePatch.onDemandMcpServers !== 'boolean') {
+      delete safePatch.onDemandMcpServers;
+    }
+    if ('mcpEagerServers' in safePatch) {
+      const eager = sanitizeMcpEagerServers(safePatch.mcpEagerServers);
+      if (eager) safePatch.mcpEagerServers = eager;
+      else delete safePatch.mcpEagerServers;
+    }
     if ('idleCompactStatus' in safePatch) {
       // Main owns this; the renderer may only turn idle compaction back on after a cache miss.
       const current = store.getSettings().idleCompactStatus;
@@ -2094,7 +2130,13 @@ function registerIpcHandlers(): void {
         pairedDevices: curRemote?.pairedDevices,
       };
     }
+    if ('keepRunningInTray' in safePatch && typeof safePatch.keepRunningInTray !== 'boolean') {
+      delete safePatch.keepRunningInTray;
+    }
     const updated = store.updateSettings(safePatch);
+    if ('geminiMcpShare' in safePatch || 'onDemandMcpServers' in safePatch || 'mcpEagerServers' in safePatch) {
+      runner.onMcpSettingsChanged();
+    }
     heavyJobs.settingsChanged();
     if ('raidenControlEnabled' in safePatch || 'raidenPreferredPermissions' in safePatch) void raidenBridge.sync(updated.raidenControlEnabled === true && updated.raidenPreferredPermissions === true);
     if (patch.autoResumeAfterLimit !== undefined || patch.autoResumeWeeklyLimit !== undefined) {
@@ -2108,6 +2150,9 @@ function registerIpcHandlers(): void {
     }
     if (patch.remoteControl !== undefined) {
       void remoteServer?.syncConfig();
+    }
+    if ('keepRunningInTray' in safePatch) {
+      trayLifecycle.setEnabled(updated.keepRunningInTray === true);
     }
     if ('autoSettleAfterDays' in safePatch) {
       for (const s of store.runAutoSettle()) broadcast({ type: 'session-updated', session: s });
@@ -2811,11 +2856,13 @@ function registerIpcHandlers(): void {
   handle('update:restart', () => {
     if (!autoUpdater.launchSwapAndRelaunch()) return false;
     logEvent('auto-update', 'restarting app to apply staged update');
+    trayLifecycle.markQuitting();
     void remoteServer?.stop();
     browserBridge.stop();
     discordRpc.disconnect(true);
     autoResume?.stop();
     roadmap?.stop();
+    disposeSharedWatchWorker();
     restartResume?.capture();
     runner.stopAll();
     contextInspector.dispose();
@@ -2908,12 +2955,14 @@ function registerIpcHandlers(): void {
   });
   handle('app:relaunch', () => {
     logEvent('app:relaunch', 'requested from the app (Relaunch button / Ctrl+Shift+R / command palette)');
+    trayLifecycle.markQuitting();
     void remoteServer?.stop();
     browserBridge.stop();
     dotsService.dispose();
     discordRpc.disconnect(true);
     autoResume?.stop();
     roadmap?.stop();
+    disposeSharedWatchWorker();
     restartResume?.capture();
     runner.stopAll();
     contextInspector.dispose();
@@ -3003,6 +3052,20 @@ app.whenReady().then(() => {
           }
         },
       },
+      // Deferred sweep of locked worktree remnants parked in `.claude/worktrees/.trash`.
+      createWorktreeTrashSweepTask(
+        () => store.getSnapshot().projects.map((p) => p.path),
+        {
+          onResult: (repoRoot, res) => {
+            if (res.removed > 0 || res.remaining > 0) {
+              logEvent(
+                'worktree:trash-sweep',
+                `repo=${repoRoot} removed=${res.removed} remaining=${res.remaining}`
+              );
+            }
+          },
+        }
+      ),
     ],
     () => windowHidden,
     (name, err) => logEvent('housekeeping', `${name} failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -3011,6 +3074,16 @@ app.whenReady().then(() => {
   // and whose Ctrl+R / Ctrl+Shift+R reload the page. Keeps edit, zoom, full screen and DevTools keys.
   Menu.setApplicationMenu(
     Menu.buildFromTemplate([
+      {
+        label: 'File',
+        submenu: [
+          {
+            label: 'Quit Chud Code',
+            accelerator: 'CmdOrCtrl+Q',
+            click: () => trayLifecycle.requestQuit(),
+          },
+        ],
+      },
       { role: 'editMenu' },
       {
         label: 'View',
@@ -3042,11 +3115,31 @@ app.whenReady().then(() => {
   dotsService.configureSession();
   // App window: chat HTML can hold <img src="file://host/..."> (or //host, /\host, which a file://
   // page resolves the same way): never let such a request reach SMB, which sends the NTLM hash.
+  // For image/media subresources, also enforce the same local-file access boundary (app assets,
+  // thumbnail cache, or canUserOpenPath) so untrusted Markdown cannot probe sensitive files.
   // 'file://*/*' matches every file URL, with or without a host (Chromium normalises them).
+  const appAssetRoot = path.resolve(__dirname, '..');
+  const thumbsCacheRoot = path.join(store.getDataDir(), 'thumbs');
   electronSession.defaultSession.webRequest.onBeforeRequest({ urls: ['file://*/*'] }, (details, callback) => {
-    const cancel = isUnsafeFileUrl(details.url);
-    if (cancel) logEvent('security', `blocked network file URL ${details.url.slice(0, 200)}`);
-    callback({ cancel });
+    if (isUnsafeFileUrl(details.url)) {
+      logEvent('security', `blocked network file URL ${details.url.slice(0, 200)}`);
+      callback({ cancel: true });
+      return;
+    }
+    if (details.resourceType === 'image' || details.resourceType === 'media') {
+      const fp = fileUrlToPathSafe(details.url);
+      const allowed =
+        Boolean(fp) &&
+        (isWithinRoot(fp!, appAssetRoot) ||
+          isWithinRoot(fp!, thumbsCacheRoot) ||
+          canUserOpenPath(fp!));
+      if (!allowed) {
+        logEvent('security', `blocked disallowed local media URL ${details.url.slice(0, 200)}`);
+        callback({ cancel: true });
+        return;
+      }
+    }
+    callback({ cancel: false });
   });
   electronSession.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {
     const isAppWin =
@@ -3078,6 +3171,7 @@ app.whenReady().then(() => {
 
   registerIpcHandlers();
   createWindow();
+  trayLifecycle.setEnabled(store.getSettings().keepRunningInTray === true);
 
   // Background services & cache warm-up start once the window has loaded (+1.5 s), so they don't
   // compete with the first paint. Anything the window asks for earlier is simply computed on
@@ -3126,6 +3220,7 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  trayLifecycle.markQuitting();
   void raidenBridge.sync(false);
   void remoteServer?.stop();
   browserBridge.stop();
@@ -3133,6 +3228,7 @@ app.on('before-quit', () => {
   discordRpc.disconnect(true);
   autoResume?.stop();
   roadmap?.stop();
+  disposeSharedWatchWorker();
   restartResume?.capture();
   heavyJobs.stop(); // before the chats, so a job they lose hands its turn to nobody
   runner.stopAll();
@@ -3142,9 +3238,11 @@ app.on('before-quit', () => {
 });
 
 app.on('will-quit', () => {
+  trayLifecycle.dispose();
   if (dataDirLock.ok) dataDirLock.release();
 });
 
 app.on('window-all-closed', () => {
+  if (trayLifecycle.shouldKeepAliveOnAllClosed()) return;
   if (process.platform !== 'darwin') app.quit();
 });

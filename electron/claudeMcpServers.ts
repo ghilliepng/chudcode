@@ -32,7 +32,9 @@ export interface AcpStdioServer {
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 /** Chud Code's own servers: never taken from Claude's config under these names. */
-const RESERVED = new Set(['chud-browser', 'ccd_session', 'ccd_session_mgmt']);
+export const RESERVED = new Set(['chud-browser', 'ccd_session', 'ccd_session_mgmt']);
+/** In-process / bridge-only session tools: never proxied as user command servers. */
+const SESSION_TOOL_ONLY = new Set(['ccd_session', 'ccd_session_mgmt']);
 const SECRET_ENV_RE = /key|token|secret|passw|auth|cred|cookie|bearer|session/i;
 const SECRET_ARG_RE = /(?:key|token|secret|passw|auth|bearer)\b|(?:^|[^a-z])(?:sk-|ghp_|gho_|xox[bp]-|AIza)/i;
 
@@ -157,6 +159,16 @@ export function sanitizeGeminiMcpShare(raw: unknown): Record<string, boolean> | 
   const out: Record<string, boolean> = {};
   for (const [k, v] of Object.entries(raw as Record<string, unknown>).slice(0, 200)) {
     if (NAME_RE.test(k) && typeof v === 'boolean') out[k] = v;
+  }
+  return out;
+}
+
+/** Settings patch for per-server eager startup overrides (allows `chud-browser` and Claude servers, never session tools). */
+export function sanitizeMcpEagerServers(raw: unknown): Record<string, boolean> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>).slice(0, 200)) {
+    if (NAME_RE.test(k) && !SESSION_TOOL_ONLY.has(k) && typeof v === 'boolean') out[k] = v;
   }
   return out;
 }

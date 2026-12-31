@@ -421,7 +421,7 @@ const LineageAgentPanelInner: React.FC<LineageAgentPanelProps> = ({
       </div>
 
       {/* Reused ChatCanvas renderer (matches RoadmapPmPane embedded chat layout & styling) */}
-      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div data-find-side-chat className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         {resizing && <div className="absolute inset-0 z-40 cursor-col-resize" />}
         <ErrorBoundary label="lineage chat" className="m-3 self-start flex-1">
           <ChatCanvas

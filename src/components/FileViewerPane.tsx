@@ -1,4 +1,5 @@
 import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Box,
@@ -29,6 +30,11 @@ import type { FilePreviewResult } from '../../shared/types';
 import { MarkdownView } from './MarkdownView';
 import { ZoomableImage } from './ZoomableImage';
 import { highlightCode } from '../utils/highlight';
+import {
+  canCaptureVideoFrame,
+  captureVideoFrameDataUrl,
+  copyVideoFrameToClipboard,
+} from '../utils/videoFrameCapture';
 
 /** file:/// URL for a Windows path (spaces, '#', '?' escaped). */
 function localFileUrl(p: string): string {
@@ -91,7 +97,14 @@ export const FileViewerPane: React.FC<Props> = ({
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [launchedAt, setLaunchedAt] = useState<string | null>(null);
   const [playbackRate, setPlaybackRate] = useState(1);
+  const [videoMenu, setVideoMenu] = useState<{ x: number; y: number } | null>(null);
+  const [videoFrameFeedback, setVideoFrameFeedback] = useState<{
+    kind: 'ok' | 'error';
+    message: string;
+  } | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoMenuRef = useRef<HTMLDivElement | null>(null);
+  const videoFeedbackTimerRef = useRef<number | null>(null);
   const highlightRowRef = useRef<HTMLDivElement | null>(null);
   const activeFilePathRef = useRef(filePath);
   activeFilePathRef.current = filePath;
@@ -107,6 +120,8 @@ export const FileViewerPane: React.FC<Props> = ({
     setLaunching(false);
     setLaunchError(null);
     setLaunchedAt(null);
+    setVideoMenu(null);
+    setVideoFrameFeedback(null);
     window.commandDeck
       .readFilePreview(filePath, projectPath)
       .then((res) => {
@@ -185,6 +200,79 @@ export const FileViewerPane: React.FC<Props> = ({
     [visibleHighlightedLines, highlightLine]
   );
 
+  useEffect(() => {
+    return () => {
+      if (videoFeedbackTimerRef.current !== null) {
+        window.clearTimeout(videoFeedbackTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Dismiss video right-click menu on outside pointerdown/wheel, Escape, or window blur.
+  // Pointerdown inside videoMenuRef is preserved so menu item onClick fires before unmounting.
+  useEffect(() => {
+    if (!videoMenu) return;
+    const close = () => setVideoMenu(null);
+    const onPointerDown = (e: PointerEvent) => {
+      if (videoMenuRef.current && e.target instanceof Node && videoMenuRef.current.contains(e.target)) {
+        return;
+      }
+      close();
+    };
+    const onWheel = (e: WheelEvent) => {
+      if (videoMenuRef.current && e.target instanceof Node && videoMenuRef.current.contains(e.target)) {
+        return;
+      }
+      close();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+        return;
+      }
+      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && videoMenuRef.current) {
+        const items = Array.from(
+          videoMenuRef.current.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')
+        );
+        if (items.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const curIdx = items.findIndex((el) => el === document.activeElement);
+        const nextIdx =
+          e.key === 'ArrowDown'
+            ? (curIdx + 1) % items.length
+            : curIdx <= 0
+              ? items.length - 1
+              : curIdx - 1;
+        items[nextIdx]?.focus();
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('blur', close);
+    window.addEventListener('wheel', onWheel, true);
+    videoMenuRef.current?.focus({ preventScroll: true });
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('blur', close);
+      window.removeEventListener('wheel', onWheel, true);
+    };
+  }, [videoMenu]);
+
+  const flashVideoFeedback = (kind: 'ok' | 'error', message: string) => {
+    if (videoFeedbackTimerRef.current !== null) {
+      window.clearTimeout(videoFeedbackTimerRef.current);
+    }
+    setVideoFrameFeedback({ kind, message });
+    videoFeedbackTimerRef.current = window.setTimeout(() => {
+      videoFeedbackTimerRef.current = null;
+      setVideoFrameFeedback(null);
+    }, 1800);
+  };
+
   const stepVideoFrame = (deltaFrames: number) => {
     const v = videoRef.current;
     if (!v) return;
@@ -192,22 +280,27 @@ export const FileViewerPane: React.FC<Props> = ({
     v.currentTime = Math.max(0, Math.min(v.duration || 0, v.currentTime + deltaFrames / 30));
   };
 
-  const grabVideoFrameToAnnotate = () => {
-    const v = videoRef.current;
-    if (!v || !onAnnotateImage || !v.videoWidth || !v.videoHeight) return;
-    v.pause();
-    try {
-      const canvas = document.createElement('canvas');
-      canvas.width = v.videoWidth;
-      canvas.height = v.videoHeight;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL('image/png');
-      onAnnotateImage(dataUrl, `${displayName}-frame.png`);
-    } catch {
-      // ignore if browser blocks cross-origin video frame export
+  const handleCopyVideoFrame = async () => {
+    setVideoMenu(null);
+    const result = await copyVideoFrameToClipboard(videoRef.current);
+    if (result.ok) {
+      flashVideoFeedback('ok', 'Frame copied');
+    } else {
+      flashVideoFeedback('error', result.error || "Couldn't copy video frame");
     }
+  };
+
+  const grabVideoFrameToAnnotate = () => {
+    setVideoMenu(null);
+    const v = videoRef.current;
+    if (!v || !onAnnotateImage) return;
+    v.pause();
+    const captured = captureVideoFrameDataUrl(v);
+    if (!captured.ok) {
+      flashVideoFeedback('error', captured.error || "Couldn't capture video frame");
+      return;
+    }
+    onAnnotateImage(captured.dataUrl, `${displayName}-frame.png`);
   };
 
   const isWindows =
@@ -519,13 +612,84 @@ export const FileViewerPane: React.FC<Props> = ({
             className="bg-black/25 p-4"
           />
         ) : data.kind === 'video' && data.fileUrl ? (
-          <div className="p-4 flex flex-col items-center gap-3 min-h-full bg-black/25">
+          <div className="relative p-4 flex flex-col items-center gap-3 min-h-full bg-black/25">
+            {videoFrameFeedback && (
+              <div
+                role="status"
+                aria-live="polite"
+                className={`absolute top-6 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/80 border text-[12px] pointer-events-none ${
+                  videoFrameFeedback.kind === 'error'
+                    ? 'border-rose-400/40 text-rose-200'
+                    : 'border-white/15 text-white'
+                }`}
+              >
+                {videoFrameFeedback.kind === 'error' ? (
+                  <AlertTriangle className="w-3.5 h-3.5 text-rose-300" />
+                ) : (
+                  <Check className="w-3.5 h-3.5 text-emerald-300" />
+                )}
+                <span>{videoFrameFeedback.message}</span>
+              </div>
+            )}
             <video
               ref={videoRef}
               src={data.fileUrl}
               controls
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setVideoMenu({ x: e.clientX, y: e.clientY });
+              }}
               className="w-full max-h-[68vh] rounded-xl border border-white/15 bg-black shadow-2xl"
             />
+            {videoMenu &&
+              (() => {
+                const frameAvailable = canCaptureVideoFrame(videoRef.current);
+                const menuNode = (
+                  <div
+                    ref={videoMenuRef}
+                    role="menu"
+                    tabIndex={-1}
+                    data-video-context-menu="true"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
+                    style={{
+                      position: 'fixed',
+                      left: Math.max(8, Math.min(videoMenu.x, window.innerWidth - 212)),
+                      top: Math.max(8, Math.min(videoMenu.y, window.innerHeight - 104)),
+                    }}
+                    className="z-[700] w-[200px] py-1 rounded-lg bg-sidebar border border-white/15 shadow-2xl text-[12.5px] text-slate-100 cursor-default focus:outline-none titlebar-no-drag"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={!frameAvailable}
+                      onClick={() => void handleCopyVideoFrame()}
+                      className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-white/10 focus:bg-white/10 focus:outline-none text-left disabled:opacity-40 disabled:pointer-events-none"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copy video frame</span>
+                    </button>
+                    {onAnnotateImage && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={!frameAvailable}
+                        onClick={grabVideoFrameToAnnotate}
+                        className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-white/10 focus:bg-white/10 focus:outline-none text-left disabled:opacity-40 disabled:pointer-events-none"
+                      >
+                        <Camera className="w-3.5 h-3.5" />
+                        <span>Grab frame → Annotate</span>
+                      </button>
+                    )}
+                  </div>
+                );
+                return typeof document !== 'undefined' ? createPortal(menuNode, document.body) : menuNode;
+              })()}
             <div className="flex items-center flex-wrap gap-2 text-[12px]">
               <button
                 type="button"
@@ -542,6 +706,19 @@ export const FileViewerPane: React.FC<Props> = ({
               >
                 <span>+1 frame</span>
                 <SkipForward className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyVideoFrame()}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.15] text-slate-200 transition-colors"
+                title="Copy current raw video frame to clipboard as PNG (without player controls)"
+              >
+                {videoFrameFeedback?.kind === 'ok' ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                <span>{videoFrameFeedback?.kind === 'ok' ? 'Copied!' : 'Copy Frame'}</span>
               </button>
               {onAnnotateImage && (
                 <button

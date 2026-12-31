@@ -23,6 +23,7 @@ import type { ToolRequestUserInputResponse } from './codexProtocol/generated/v2/
 import type { McpServerElicitationRequestParams } from './codexProtocol/generated/v2/McpServerElicitationRequestParams';
 import type { McpServerElicitationRequestResponse } from './codexProtocol/generated/v2/McpServerElicitationRequestResponse';
 import { DOT_SESSION_POLICY } from './dotMessage';
+import { CHUD_INLINE_IMAGE_NOTE } from './displayNote';
 import type {
   ClaudeLimitWindow,
   ConfirmationDecision,
@@ -1205,6 +1206,7 @@ export function codexDeveloperInstructions(src: CodexRulesSources): string | nul
   );
   if (src.role) parts.push(codexRoleLine(src.role));
   if (src.heavyInstruction) parts.push(src.heavyInstruction);
+  parts.push(CHUD_INLINE_IMAGE_NOTE);
   parts.push(DOT_SESSION_POLICY);
   if (src.claudeSkills) {
     parts.push(

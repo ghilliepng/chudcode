@@ -1,19 +1,27 @@
 /**
  * Watches every project's ROADMAP.json for the dashboard. The project's folder is watched rather than
  * the file, because most writers replace the file and a watch on it would go with the old one.
+ * On Windows, directory watches run inside an unref'd worker thread (electron/watchWorker.ts) so
+ * slow disk/SQLite flushes never stall the main Electron event loop.
  */
-import fs from 'node:fs';
 import path from 'node:path';
+import { watchDirectory, type DirectoryWatcher } from '../watchWorker';
 
 const DEBOUNCE_MS = 120;
 
+export type RoadmapWatchFn = typeof watchDirectory;
+
 export class RoadmapWatcher {
-  private readonly watched = new Map<string, { dir: string; watcher: fs.FSWatcher; timer: NodeJS.Timeout | null }>();
+  private readonly watched = new Map<string, { dir: string; watcher: DirectoryWatcher; timer: NodeJS.Timeout | null }>();
+  private readonly watchFn: RoadmapWatchFn;
 
   constructor(
     private readonly fileName: string,
-    private readonly onChange: (projectId: string) => void
-  ) {}
+    private readonly onChange: (projectId: string) => void,
+    watchFn: RoadmapWatchFn = watchDirectory
+  ) {
+    this.watchFn = watchFn;
+  }
 
   /** Follows the project list. A folder that can't be watched is tried again next time. */
   sync(projects: readonly { id: string; path: string }[]): void {
@@ -27,12 +35,23 @@ export class RoadmapWatcher {
     for (const id of [...this.watched.keys()]) this.drop(id);
   }
 
+  /** Closes every watch and resolves once the OS handles (and worker watches) have been released. */
+  async closeAsync(): Promise<void> {
+    const closing: Promise<void>[] = [];
+    for (const id of [...this.watched.keys()]) {
+      closing.push(this.drop(id));
+    }
+    await Promise.all(closing);
+  }
+
   private watch(id: string, dir: string): void {
     try {
-      const watcher = fs.watch(dir, { persistent: false }, (_event, name) => {
-        if (name === null || name.toString().toLowerCase() === this.fileName.toLowerCase()) this.changed(id);
+      const watcher = this.watchFn(dir, { persistent: false }, (_event, name) => {
+        if (name === null || name.toLowerCase() === this.fileName.toLowerCase()) this.changed(id);
       });
-      watcher.on('error', () => this.drop(id));
+      watcher.on('error', () => {
+        void this.drop(id);
+      });
       this.watched.set(id, { dir, watcher, timer: null });
     } catch {
       // the folder is missing
@@ -49,11 +68,11 @@ export class RoadmapWatcher {
     }, DEBOUNCE_MS);
   }
 
-  private drop(id: string): void {
+  private drop(id: string): Promise<void> {
     const entry = this.watched.get(id);
-    if (!entry) return;
+    if (!entry) return Promise.resolve();
     this.watched.delete(id);
     if (entry.timer) clearTimeout(entry.timer);
-    entry.watcher.close();
+    return entry.watcher.close();
   }
 }

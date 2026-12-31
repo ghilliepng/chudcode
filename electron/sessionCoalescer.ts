@@ -1,16 +1,22 @@
 import type { Session, StreamEventPayload } from '../shared/types';
+import { estimateSessionStreamSize } from './streamingText';
+
+/** Payload byte thresholds for adaptive coalescing intervals on long streaming sessions. */
+const LARGE_PAYLOAD_BYTES = 512 * 1024;
+const HUGE_PAYLOAD_BYTES = 2 * 1024 * 1024;
 
 /**
  * How long a session's 'session-updated' may wait before it is sent. Each update carries the whole
- * session, so big sessions (several MB) refresh less often. Size is approximated by messages plus
- * tool calls (each tool call carries input/output previews).
+ * session, so big sessions (many messages/tool calls OR several MB of streamed text) refresh less
+ * often. Both item count and JSON UTF-8 byte size are tracked incrementally in O(delta).
  */
 export function sessionUpdateIntervalMs(session: Session | undefined): number {
   const messages = session?.messages;
-  if (!messages) return 50;
-  let size = messages.length;
-  for (const m of messages) size += m.tools?.length || 0;
-  return size > 1500 ? 300 : size > 600 ? 150 : 50;
+  if (!messages || messages.length === 0) return 50;
+  const { itemCount, payloadBytes } = estimateSessionStreamSize(session);
+  if (itemCount > 1500 || payloadBytes > HUGE_PAYLOAD_BYTES) return 300;
+  if (itemCount > 600 || payloadBytes > LARGE_PAYLOAD_BYTES) return 150;
+  return 50;
 }
 
 /** The session an event is about, if any (used to keep a session's own events in order). */

@@ -60,6 +60,7 @@ import { Sidebar } from './components/Sidebar';
 import { ThemeBackdrop } from './components/ThemeBackdrop';
 import { ChatCanvas, type QueuedPromptItem } from './components/ChatCanvas';
 import { InspectorPanel } from './components/InspectorPanel';
+import { FIND_BAR_SLOT_ID } from './components/findBarSlot';
 import { LineageAgentPanel } from './components/LineageAgentPanel';
 import { InlineTitleInput } from './components/InlineTitleInput';
 import { NewProjectModal } from './components/NewProjectModal';
@@ -72,6 +73,7 @@ import { getProjectDisplayName } from '../shared/projectName';
 import type { DockTab } from './components/DockPanel';
 import type { CompareImageItem } from './components/ImageCompareModal';
 import { ImageLightboxModal, type LightboxImageTarget } from './components/ImageLightboxModal';
+import { collectImageGallery } from './components/imageGallery';
 import { COMPARE_IMAGES_EVENT, type CompareImagesDetail } from './components/MarkdownView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { DotsFloatingWidget } from './components/DotsFloatingWidget';
@@ -2479,16 +2481,16 @@ export default function App() {
       prevFocusBeforeLightboxRef.current = document.activeElement;
     }
     setOverflowMenuOpen(false);
-    setLightboxTarget({ src, caption, filePath });
+    setLightboxTarget({ src, caption, filePath, gallery: collectImageGallery({ src, filePath }) });
   }, []);
   const closeLightbox = useCallback(() => setLightboxTarget(null), []);
-  // While the enlarged image lightbox is open, make the entire underlying workspace shell inert
-  // without unmounting anything so composer drafts, Environment/usage drawers, and the floating
-  // Raiden widget keep their exact prior state and restore cleanly on close.
+  // While an expanded image preview or before/after comparison is open, make the underlying workspace
+  // shell inert without unmounting anything so composer drafts, drawers, and the floating Raiden
+  // widget keep their exact prior state and restore focus cleanly on close.
   useLayoutEffect(() => {
     const el = appShellRef.current as (HTMLDivElement & { inert: boolean }) | null;
     if (!el) return;
-    if (lightboxTarget) {
+    if (lightboxTarget || compareModal || annotateTarget) {
       el.inert = true;
       return () => {
         el.inert = false;
@@ -2497,7 +2499,7 @@ export default function App() {
     el.inert = false;
     const prev = prevFocusBeforeLightboxRef.current;
     prevFocusBeforeLightboxRef.current = null;
-    if (prev && prev.isConnected && !annotateTarget && !compareModal) {
+    if (prev && prev.isConnected) {
       prev.focus({ preventScroll: true });
     }
     return undefined;
@@ -3161,7 +3163,7 @@ export default function App() {
     <>
     <div
       ref={appShellRef}
-      aria-hidden={lightboxTarget ? true : undefined}
+      aria-hidden={lightboxTarget || compareModal ? true : undefined}
       className="relative h-screen w-screen flex overflow-hidden"
       style={{ backgroundColor: 'var(--bg-base)' }}
     >
@@ -3296,6 +3298,9 @@ export default function App() {
               </>
             )}
           </div>
+
+          {/* Find in Thread bar, when a chat pane has it open */}
+          <div id={FIND_BAR_SLOT_ID} className="relative top-[2px] flex flex-1 justify-end" />
 
           {/* Quick Icon Controls (File Browser, In-App Browser, Settings) + Contextual Overflow Menu */}
           <div ref={overflowMenuRef} className="relative top-[6px] flex items-center gap-0.5 shrink-0 titlebar-no-drag">
@@ -4107,24 +4112,6 @@ export default function App() {
 </ErrorBoundary>
       )}
 
-      {/* Before / After Image Compare Slider Modal */}
-      {compareModal && (
-        <ErrorBoundary label="modal" className="fixed bottom-4 right-4 z-[60]" onDismiss={() => setCompareModal(null)}>
-<Suspense fallback={null}>
-          <ImageCompareModal
-            initialBefore={compareModal.before}
-            initialAfter={compareModal.after}
-            gallery={compareModal.gallery}
-            onClose={() => setCompareModal(null)}
-            onAnnotate={(item) => {
-              setCompareModal(null);
-              setAnnotateTarget({ src: item.src, name: item.label });
-            }}
-          />
-        </Suspense>
-</ErrorBoundary>
-      )}
-
       {/* 1-Click Context Handoff Modal */}
       {handoffOpen && activeSession && (
         <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-6">
@@ -4276,9 +4263,29 @@ export default function App() {
         <ImageLightboxModal
           target={lightboxTarget}
           onClose={closeLightbox}
-          onAnnotate={annotateImage}
+          onAttachDrawing={(att) => setExternalAttachments([att])}
           onCompare={stableCompareImage}
+          onAttach={(filePath) => void dockAttachFile(filePath)}
+          onOpenFile={(filePath) => handleOpenFilePath(filePath, activeProject?.path)}
         />
+      </ErrorBoundary>
+    )}
+
+    {/* Top-layer Before / After Image Compare Slider (same unified media preview dialog layer) */}
+    {compareModal && (
+      <ErrorBoundary label="image compare" className="fixed bottom-4 right-4 z-[600]" onDismiss={() => setCompareModal(null)}>
+        <Suspense fallback={null}>
+          <ImageCompareModal
+            initialBefore={compareModal.before}
+            initialAfter={compareModal.after}
+            gallery={compareModal.gallery}
+            onClose={() => setCompareModal(null)}
+            onAnnotate={(item) => {
+              setCompareModal(null);
+              setAnnotateTarget({ src: item.src, name: item.label });
+            }}
+          />
+        </Suspense>
       </ErrorBoundary>
     )}
     </>

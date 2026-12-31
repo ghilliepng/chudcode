@@ -820,6 +820,16 @@ export interface AppSettings {
    * entry is shared unless its config looks like it holds a credential (electron/claudeMcpServers.ts).
    */
   geminiMcpShare?: Record<string, boolean>;
+  /**
+   * Start command-based stdio MCP servers lazily on first tool call instead of eagerly on session
+   * start (electron/onDemandMcp.ts; default true).
+   */
+  onDemandMcpServers?: boolean;
+  /**
+   * Per-server eager startup override (server name → true = start with every session, e.g. for
+   * watcher or port-opening servers). Only applies when `onDemandMcpServers` is enabled.
+   */
+  mcpEagerServers?: Record<string, boolean>;
   /** Folder the New project dialog last created a project in. */
   lastNewProjectParent?: string;
   /** Sidebar folders that group projects ("Game dev", "Software", ...). Order = display order. */
@@ -865,6 +875,8 @@ export interface AppSettings {
   customCliPaths: Partial<Record<ProviderId, string>>;
   budgets: Record<ProviderId, ProviderBudgetConfig>;
   pricing: Record<string, ModelPriceEntry>;
+  /** Opt-in (Windows only, default off): closing the main window hides Chud Code to the system tray instead of quitting. */
+  keepRunningInTray?: boolean;
 }
 
 export interface AppStateSnapshot {

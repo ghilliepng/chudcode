@@ -383,12 +383,15 @@ describe('Electron end-to-end integration: real MarkdownView + ImageLinkGrid + F
         .split('C:\\Users\\Developer\\Demo Project')
         .join(projectRoot);
 
-      // Additional message testing inline `![alt]`, relative backslash link, `file:///` URL, removed worktree, missing file
+      // Additional message testing inline `![alt]`, deduplication of same-path `file:///` link,
+      // distinct `file:///` link, relative backslash link, removed worktree, and missing file
       const fileUrlAll = `file:///${path.join(showDir, 'shot_all.png').replace(/\\/g, '/').replace(/ /g, '%20')}`;
+      const fileUrlFront = `file:///${path.join(showDir, 'shot_front.png').replace(/\\/g, '/').replace(/ /g, '%20')}`;
       const variantsMd = [
         `![Inline Preview](<${path.join(showDir, 'shot_all.png')}>)`,
+        `- [Duplicate Inline File URL](${fileUrlAll})`,
         `- [Relative Backslash](<Tools\\Render\\looks\\show\\shot_unit.png>)`,
-        `- [File URL](${fileUrlAll})`,
+        `- [File URL](${fileUrlFront})`,
         `- [Removed Worktree](<${projectRoot}\\.claude\\worktrees\\old-merged-wt\\Tools\\Render\\looks\\show\\shot_merged.png>)`,
         `- [Missing Picture](<${path.join(showDir, 'shot_does_not_exist.png')}>)`,
       ].join('\n');
@@ -456,7 +459,7 @@ function App() {
         <ImageLightboxModal
           target={lightbox}
           onClose={() => setLightbox(null)}
-          onAnnotate={() => {}}
+          onAttachDrawing={() => {}}
           onCompare={() => {}}
         />
       )}
@@ -646,14 +649,35 @@ window.__e2eConfig = \${JSON.stringify({ fixtureMd, variantsMd, baseDir, project
     const img = dlg?.querySelector('img');
     return {
       hasDialog: Boolean(dlg),
-      hasAnnotate: Boolean(dlg?.textContent?.includes('Annotate')),
-      hasCompare: Boolean(dlg?.textContent?.includes('Compare')),
+      hasAnnotate: Boolean(dlg?.querySelector('[data-lightbox-action="annotate"]')),
+      hasCompare: Boolean(dlg?.querySelector('[data-lightbox-action="compare"]')),
       w: img?.naturalWidth || 0,
       h: img?.naturalHeight || 0,
     };
   })()\`);
-  await win.webContents.executeJavaScript(\`document.querySelector('[role="dialog"] button[title="Close"]')?.click()\`);
+  await win.webContents.executeJavaScript(\`document.querySelector('[data-image-lightbox="true"] [data-lightbox-close="true"]')?.click()\`);
   await new Promise((r) => setTimeout(r, 200));
+  const closedAfterTileClick = await win.webContents.executeJavaScript(\`!document.querySelector('[data-image-lightbox="true"]')\`);
+
+  // 2b) Click the inline embedded Markdown image -> redesigned ImageLightboxModal (full-size preview)
+  await win.webContents.executeJavaScript(\`document.querySelector('#msg-variants .md-body img.md-inline-img')?.click()\`);
+  await new Promise((r) => setTimeout(r, 500));
+  const afterInlineClick = await win.webContents.executeJavaScript(\`(() => {
+    const dlg = document.querySelector('[data-image-lightbox="true"]');
+    const img = dlg?.querySelector('img');
+    return {
+      hasDialog: Boolean(dlg),
+      hasToolbar: Boolean(dlg?.querySelector('[data-lightbox-toolbar="true"]')),
+      hasCloseBtn: Boolean(dlg?.querySelector('[data-lightbox-close="true"]')),
+      hasAnnotate: Boolean(dlg?.querySelector('[data-lightbox-action="annotate"]')),
+      hasCompare: Boolean(dlg?.querySelector('[data-lightbox-action="compare"]')),
+      w: img?.naturalWidth || 0,
+      h: img?.naturalHeight || 0,
+    };
+  })()\`);
+  await win.webContents.executeJavaScript(\`document.querySelector('[data-image-lightbox="true"] [data-lightbox-close="true"]')?.click()\`);
+  await new Promise((r) => setTimeout(r, 200));
+  const closedAfterInlineClick = await win.webContents.executeJavaScript(\`!document.querySelector('[data-image-lightbox="true"]')\`);
 
   // 3) Click Removed Worktree history link -> resolves to merged file
   await win.webContents.executeJavaScript(\`Array.from(document.querySelectorAll('#msg-variants a.md-file-link')).find(a => a.textContent === 'Removed Worktree')?.click()\`);
@@ -691,6 +715,9 @@ window.__e2eConfig = \${JSON.stringify({ fixtureMd, variantsMd, baseDir, project
       initial,
       afterFixtureLinkClick,
       afterTileClick,
+      closedAfterTileClick,
+      afterInlineClick,
+      closedAfterInlineClick,
       afterHistoryClick,
       afterMissingClick,
       directFileUrl: { ok: directFileUrl.ok, kind: directFileUrl.kind, size: directFileUrl.size, dataUrl: directFileUrl.dataUrl },
@@ -739,15 +766,28 @@ window.__e2eConfig = \${JSON.stringify({ fixtureMd, variantsMd, baseDir, project
         assert.equal(img.h, 32, `thumbnail ${img.alt} height`);
       }
 
-      // 2) Variants: inline ![alt], relative backslash, file:///, removed worktree — missing file NOT shown as broken tile
+      // 2) Variants: inline ![alt], relative backslash, distinct file:///, removed worktree —
+      //    inline-embedded shot_all.png is NOT duplicated in bottom grid; missing file NOT shown as broken tile
       assert.equal(res.initial.varInlineImgs.length, 1);
       assert.equal(res.initial.varInlineImgs[0].w, 48);
       assert.equal(res.initial.varInlineImgs[0].h, 32);
       const gridAlts = res.initial.varGridImgs.map((x: { alt: string }) => x.alt);
       assert.ok(gridAlts.includes('shot_unit.png'), `expected relative backslash image in ${JSON.stringify(gridAlts)}`);
-      assert.ok(gridAlts.includes('shot_all.png'), `expected file:/// image in ${JSON.stringify(gridAlts)}`);
+      assert.ok(gridAlts.includes('shot_front.png'), `expected distinct file:/// image in ${JSON.stringify(gridAlts)}`);
+      assert.ok(!gridAlts.includes('shot_all.png'), `inline embedded image must not duplicate in bottom grid: ${JSON.stringify(gridAlts)}`);
       assert.ok(gridAlts.includes('shot_merged.png'), `expected removed-worktree merged image in ${JSON.stringify(gridAlts)}`);
       assert.ok(!gridAlts.includes('shot_does_not_exist.png'), 'missing image must not stay in thumbnail grid');
+
+      // 2b) Clicking the inline embedded Markdown image opens redesigned ImageLightboxModal with full-size PNG
+      assert.equal(res.closedAfterTileClick, true);
+      assert.equal(res.afterInlineClick.hasDialog, true);
+      assert.equal(res.afterInlineClick.hasToolbar, true);
+      assert.equal(res.afterInlineClick.hasCloseBtn, true);
+      assert.equal(res.afterInlineClick.hasAnnotate, true);
+      assert.equal(res.afterInlineClick.hasCompare, true);
+      assert.equal(res.afterInlineClick.w, 48);
+      assert.equal(res.afterInlineClick.h, 32);
+      assert.equal(res.closedAfterInlineClick, true);
 
       // 3) Clicking "Overview shot" link opens FileViewerPane with exact PNG bytes
       const expectedAllDataUrl = `data:image/png;base64,${pngBytesByName.get('shot_all.png')!.toString('base64')}`;

@@ -772,6 +772,97 @@ export async function listProjectFiles(projectPath: string): Promise<string[]> {
   return results;
 }
 
+/**
+ * Shared file-descriptor semaphore across all concurrent skill/plugin discoveries
+ * (adapted from T3 Code PR #65996, MIT License) so parallel session startups never exhaust
+ * OS file descriptors and silently drop skills.
+ */
+const DISCOVERY_CONCURRENCY = 16;
+const DISCOVERY_MAX_OPEN_FILES = 64;
+let discoveryOpenFiles = 0;
+const discoveryOpenWaiters: (() => void)[] = [];
+
+async function withDiscoveryPermit<T>(fn: () => Promise<T>): Promise<T> {
+  if (discoveryOpenFiles >= DISCOVERY_MAX_OPEN_FILES) {
+    await new Promise<void>((resolve) => discoveryOpenWaiters.push(resolve));
+  }
+  discoveryOpenFiles++;
+  try {
+    return await fn();
+  } finally {
+    discoveryOpenFiles--;
+    const next = discoveryOpenWaiters.shift();
+    if (next) next();
+  }
+}
+
+const SKILL_FILE_CACHE_MAX = 2000;
+const skillFileCache = new Map<string, { mtimeMs: number; size: number; raw: string }>();
+
+function cacheSkillFile(key: string, mtimeMs: number, size: number, raw: string): void {
+  skillFileCache.delete(key);
+  skillFileCache.set(key, { mtimeMs, size, raw });
+  if (skillFileCache.size > SKILL_FILE_CACHE_MAX) {
+    const oldest = skillFileCache.keys().next().value;
+    if (oldest !== undefined) skillFileCache.delete(oldest);
+  }
+}
+
+function readCachedTextSync(filePath: string): string | null {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return null;
+    const key = filePath.toLowerCase();
+    const hit = skillFileCache.get(key);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      skillFileCache.delete(key);
+      skillFileCache.set(key, hit);
+      return hit.raw;
+    }
+    const raw = fs.readFileSync(filePath, 'utf8');
+    cacheSkillFile(key, st.mtimeMs, st.size, raw);
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+async function readCachedTextAsync(filePath: string): Promise<string | null> {
+  return withDiscoveryPermit(async () => {
+    try {
+      const st = await fsp.stat(filePath);
+      if (!st.isFile()) return null;
+      const key = filePath.toLowerCase();
+      const hit = skillFileCache.get(key);
+      if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+        skillFileCache.delete(key);
+        skillFileCache.set(key, hit);
+        return hit.raw;
+      }
+      const raw = await fsp.readFile(filePath, 'utf8');
+      cacheSkillFile(key, st.mtimeMs, st.size, raw);
+      return raw;
+    } catch {
+      return null;
+    }
+  });
+}
+
+async function readDirEntriesAsync(dir: string): Promise<fs.Dirent[]> {
+  return withDiscoveryPermit(async () => {
+    try {
+      return await fsp.readdir(dir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** Clears the skill/command stat-mtime file cache (useful in unit tests and benchmarks). */
+export function clearSkillDiscoveryCache(): void {
+  skillFileCache.clear();
+}
+
 function parseFrontmatterField(raw: string, field: string): string | undefined {
   const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(raw);
   if (!fm) return undefined;
@@ -779,6 +870,170 @@ function parseFrontmatterField(raw: string, field: string): string | undefined {
   const m = re.exec(fm[1]);
   if (!m) return undefined;
   return m[1].trim().replace(/^["']|["']$/g, '');
+}
+
+function extractSkillDescription(raw: string, fallback: string): string {
+  return (
+    parseFrontmatterField(raw, 'description') ||
+    raw
+      .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^#+\s*/, '').trim())
+      .find(Boolean) ||
+    fallback
+  ).slice(0, 120);
+}
+
+interface SkillRootSpec {
+  readonly dir: string;
+  readonly source: string;
+  readonly descendSynced?: boolean;
+  readonly prefix?: string;
+}
+
+interface InstalledPluginRecord {
+  installPath?: unknown;
+  projectPath?: unknown;
+  scope?: unknown;
+}
+
+interface PluginManifestData {
+  name?: unknown;
+  skills?: unknown;
+}
+
+/**
+ * Discovers installed Claude plugin skill roots in parallel from `~/.claude/plugins/installed_plugins.json`
+ * and any local plugin directories under `~/.claude/plugins` / `<project>/.claude/plugins`.
+ */
+async function discoverPluginSkillRootsAsync(
+  home: string,
+  projectPath?: string
+): Promise<SkillRootSpec[]> {
+  const roots: SkillRootSpec[] = [];
+  const seenDirs = new Set<string>();
+  const addRoot = (spec: SkillRootSpec) => {
+    const key = `${path.resolve(spec.dir).toLowerCase()}\u0000${spec.prefix ?? ''}`;
+    if (seenDirs.has(key)) return;
+    seenDirs.add(key);
+    roots.push(spec);
+  };
+
+  const isUncPathLike = (p: string) => /^[\\/]{2}/.test(p.trim());
+  const resolveConfinedSkillDir = (baseDir: string, candidate: string): string | null => {
+    const trimmed = candidate.trim();
+    if (!trimmed || isUncPathLike(trimmed)) return null;
+    const baseResolved = path.resolve(baseDir);
+    const resolved = path.resolve(baseResolved, trimmed);
+    if (isUncPathLike(resolved)) return null;
+    const relCheck = path.relative(baseResolved, resolved);
+    if (relCheck === '..' || relCheck.startsWith(`..${path.sep}`) || path.isAbsolute(relCheck)) {
+      return null;
+    }
+    return resolved;
+  };
+
+  const pluginsDir = path.join(home, '.claude', 'plugins');
+  const installedRaw = await readCachedTextAsync(path.join(pluginsDir, 'installed_plugins.json'));
+  const resolvedProject = projectPath ? path.resolve(projectPath).toLowerCase() : undefined;
+
+  if (installedRaw) {
+    try {
+      const parsed = JSON.parse(installedRaw) as { plugins?: Record<string, unknown> };
+      const entries = Object.entries(parsed?.plugins ?? {}).sort(([a], [b]) => a.localeCompare(b));
+      const pluginRootsList = await mapLimit(entries, DISCOVERY_CONCURRENCY, async ([key, rawRecords]) => {
+        if (!Array.isArray(rawRecords)) return [] as SkillRootSpec[];
+        const applicable = (rawRecords as InstalledPluginRecord[]).filter((r) => {
+          if (!r || typeof r.installPath !== 'string' || !r.installPath.trim()) return false;
+          if (isUncPathLike(r.installPath)) return false;
+          if (r.scope === 'project' && typeof r.projectPath === 'string') {
+            return resolvedProject !== undefined && path.resolve(r.projectPath).toLowerCase() === resolvedProject;
+          }
+          return true;
+        });
+        const install = applicable[0];
+        if (!install || typeof install.installPath !== 'string' || isUncPathLike(install.installPath)) {
+          return [] as SkillRootSpec[];
+        }
+        const installPath = path.resolve(projectPath ?? home, install.installPath);
+        if (isUncPathLike(installPath)) return [] as SkillRootSpec[];
+        const manifestRaw = await readCachedTextAsync(path.join(installPath, '.claude-plugin', 'plugin.json'));
+        let manifest: PluginManifestData | undefined;
+        if (manifestRaw) {
+          try {
+            manifest = JSON.parse(manifestRaw) as PluginManifestData;
+          } catch {
+            // ignore malformed plugin manifest
+          }
+        }
+        const prefix =
+          typeof manifest?.name === 'string' && manifest.name.trim()
+            ? manifest.name.trim()
+            : key.split('@')[0]?.trim() || undefined;
+        if (!prefix) return [] as SkillRootSpec[];
+
+        const out: SkillRootSpec[] = [];
+        const declaredSkills = Array.isArray(manifest?.skills)
+          ? manifest.skills.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+          : [];
+        if (declaredSkills.length > 0) {
+          for (const rel of declaredSkills) {
+            const safeDir = resolveConfinedSkillDir(installPath, rel);
+            if (safeDir) out.push({ dir: safeDir, source: 'plugin', prefix });
+          }
+        } else {
+          out.push({ dir: path.join(installPath, 'skills'), source: 'plugin', prefix });
+          out.push({ dir: installPath, source: 'plugin', prefix });
+        }
+        return out;
+      });
+      for (const batch of pluginRootsList) {
+        for (const r of batch) addRoot(r);
+      }
+    } catch {
+      // ignore malformed installed_plugins.json
+    }
+  }
+
+  // Also scan any direct plugin folders in `<project>/.claude/plugins` (e.g. unpacked local plugins).
+  if (projectPath && !isUncPathLike(projectPath)) {
+    const projectPluginsDir = path.join(projectPath, '.claude', 'plugins');
+    const entries = await readDirEntriesAsync(projectPluginsDir);
+    const dirs = entries
+      .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const localPluginRoots = await mapLimit(dirs, DISCOVERY_CONCURRENCY, async (entry) => {
+      const pluginPath = path.join(projectPluginsDir, entry.name);
+      const manifestRaw = await readCachedTextAsync(path.join(pluginPath, '.claude-plugin', 'plugin.json'));
+      let prefix = entry.name;
+      let declaredSkills: string[] = [];
+      if (manifestRaw) {
+        try {
+          const manifest = JSON.parse(manifestRaw) as PluginManifestData;
+          if (typeof manifest.name === 'string' && manifest.name.trim()) prefix = manifest.name.trim();
+          if (Array.isArray(manifest.skills)) {
+            declaredSkills = manifest.skills.filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (declaredSkills.length > 0) {
+        const safeRoots: SkillRootSpec[] = [];
+        for (const rel of declaredSkills) {
+          const safeDir = resolveConfinedSkillDir(pluginPath, rel);
+          if (safeDir) safeRoots.push({ dir: safeDir, source: 'plugin', prefix });
+        }
+        return safeRoots;
+      }
+      return [{ dir: path.join(pluginPath, 'skills'), source: 'plugin', prefix }];
+    });
+    for (const batch of localPluginRoots) {
+      for (const r of batch) addRoot(r);
+    }
+  }
+
+  return roots;
 }
 
 export function listProjectCommands(projectPath?: string): ProjectCommandItem[] {
@@ -806,26 +1061,23 @@ export function listProjectCommands(projectPath?: string): ProjectCommandItem[] 
           const name = prefix ? `${prefix}:${base}` : base;
           if (seen.has(name.toLowerCase())) continue;
           seen.add(name.toLowerCase());
-          try {
-            const raw = fs.readFileSync(full, 'utf8');
-            const fmDesc = parseFrontmatterField(raw, 'description');
-            const body = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
-            const firstLine =
-              fmDesc ||
-              body
-                .split(/\r?\n/)
-                .map((l) => l.replace(/^#+\s*/, '').trim())
-                .find(Boolean) ||
-              'Custom slash command';
-            results.push({
-              name,
-              description: firstLine.slice(0, 120),
-              source,
-              content: body.slice(0, 20_000),
-            });
-          } catch {
-            // ignore
-          }
+          const raw = readCachedTextSync(full);
+          if (raw === null) continue;
+          const fmDesc = parseFrontmatterField(raw, 'description');
+          const body = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
+          const firstLine =
+            fmDesc ||
+            body
+              .split(/\r?\n/)
+              .map((l) => l.replace(/^#+\s*/, '').trim())
+              .find(Boolean) ||
+            'Custom slash command';
+          results.push({
+            name,
+            description: firstLine.slice(0, 120),
+            source,
+            content: body.slice(0, 20_000),
+          });
         }
       }
     };
@@ -837,30 +1089,26 @@ export function listProjectCommands(projectPath?: string): ProjectCommandItem[] 
     if (!fs.existsSync(baseDir)) return;
     const readSkillFolder = (folderPath: string, fallbackName: string) => {
       const skillFile = path.join(folderPath, 'SKILL.md');
-      if (!fs.existsSync(skillFile)) return;
-      try {
-        const raw = fs.readFileSync(skillFile, 'utf8');
-        const name = (parseFrontmatterField(raw, 'name') || fallbackName).trim();
-        if (!name || seen.has(name.toLowerCase())) return;
-        seen.add(name.toLowerCase());
-        const fmDesc = parseFrontmatterField(raw, 'description');
-        const body = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
-        const firstLine =
-          fmDesc ||
-          body
-            .split(/\r?\n/)
-            .map((l) => l.replace(/^#+\s*/, '').trim())
-            .find(Boolean) ||
-          'Claude Code skill command';
-        results.push({
-          name,
-          description: firstLine.slice(0, 120),
-          source,
-          content: body.slice(0, 20_000),
-        });
-      } catch {
-        // ignore
-      }
+      const raw = readCachedTextSync(skillFile);
+      if (raw === null) return;
+      const name = (parseFrontmatterField(raw, 'name') || fallbackName).trim();
+      if (!name || seen.has(name.toLowerCase())) return;
+      seen.add(name.toLowerCase());
+      const fmDesc = parseFrontmatterField(raw, 'description');
+      const body = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
+      const firstLine =
+        fmDesc ||
+        body
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^#+\s*/, '').trim())
+          .find(Boolean) ||
+        'Claude Code skill command';
+      results.push({
+        name,
+        description: firstLine.slice(0, 120),
+        source,
+        content: body.slice(0, 20_000),
+      });
     };
 
     let entries: fs.Dirent[];
@@ -901,10 +1149,283 @@ export function listProjectCommands(projectPath?: string): ProjectCommandItem[] 
   return results;
 }
 
-export function listProjectSkills(projectPath?: string): ProjectSkillItem[] {
+/**
+ * Parallelized async slash-command & skill-command discovery using bounded concurrent reads and
+ * the shared stat-mtime cache. Applies results in the same precedence order as `listProjectCommands`.
+ */
+export async function listProjectCommandsAsync(
+  projectPath?: string,
+  opts?: { homeDir?: string }
+): Promise<ProjectCommandItem[]> {
+  const home = opts?.homeDir ?? os.homedir();
+  interface CandidateFile {
+    kind: 'command' | 'skill';
+    filePath: string;
+    fallbackName: string;
+    source: 'project' | 'user';
+  }
+
+  const walkCommandsAsync = async (
+    baseDir: string,
+    source: 'project' | 'user'
+  ): Promise<CandidateFile[]> => {
+    const out: CandidateFile[] = [];
+    const walk = async (dir: string, prefix: string, depth: number): Promise<void> => {
+      if (depth > 3) return;
+      const entries = (await readDirEntriesAsync(dir)).sort((a, b) => a.name.localeCompare(b.name));
+      const subdirs: Promise<CandidateFile[]>[] = [];
+      for (const entry of entries) {
+        if (entry.name === '.trash') continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          const nextPrefix = prefix ? `${prefix}:${entry.name}` : entry.name;
+          subdirs.push(
+            (async () => {
+              const nested: CandidateFile[] = [];
+              const collect = async (d: string, p: string, dp: number) => {
+                if (dp > 3) return;
+                const es = (await readDirEntriesAsync(d)).sort((a, b) => a.name.localeCompare(b.name));
+                for (const e of es) {
+                  if (e.name === '.trash') continue;
+                  const f = path.join(d, e.name);
+                  if (e.isDirectory()) await collect(f, `${p}:${e.name}`, dp + 1);
+                  else if (e.isFile() && e.name.toLowerCase().endsWith('.md')) {
+                    nested.push({
+                      kind: 'command',
+                      filePath: f,
+                      fallbackName: `${p}:${e.name.replace(/\.md$/i, '')}`,
+                      source,
+                    });
+                  }
+                }
+              };
+              await collect(full, nextPrefix, depth + 1);
+              return nested;
+            })()
+          );
+        } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
+          const base = entry.name.replace(/\.md$/i, '');
+          out.push({
+            kind: 'command',
+            filePath: full,
+            fallbackName: prefix ? `${prefix}:${base}` : base,
+            source,
+          });
+        }
+      }
+      const nestedBatches = await Promise.all(subdirs);
+      for (const b of nestedBatches) out.push(...b);
+    };
+    await walk(baseDir, '', 0);
+    return out;
+  };
+
+  const listSkillCandidatesAsync = async (
+    baseDir: string,
+    source: 'project' | 'user',
+    descendSynced = false
+  ): Promise<CandidateFile[]> => {
+    const entries = (await readDirEntriesAsync(baseDir)).sort((a, b) => a.name.localeCompare(b.name));
+    const out: CandidateFile[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name === '.trash' || entry.name === 'synced') continue;
+      out.push({
+        kind: 'skill',
+        filePath: path.join(baseDir, entry.name, 'SKILL.md'),
+        fallbackName: entry.name,
+        source,
+      });
+    }
+    if (descendSynced) {
+      const syncedDir = path.join(baseDir, 'synced');
+      const buckets = (await readDirEntriesAsync(syncedDir))
+        .filter((b) => b.isDirectory() && !b.name.startsWith('.'))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      const bucketListings = await mapLimit(buckets, DISCOVERY_CONCURRENCY, async (bucket) => {
+        const bucketPath = path.join(syncedDir, bucket.name);
+        const skills = (await readDirEntriesAsync(bucketPath))
+          .filter((sk) => sk.isDirectory() && !sk.name.startsWith('.'))
+          .sort((a, b) => a.name.localeCompare(b.name));
+        return skills.map(
+          (sk): CandidateFile => ({
+            kind: 'skill',
+            filePath: path.join(bucketPath, sk.name, 'SKILL.md'),
+            fallbackName: sk.name,
+            source,
+          })
+        );
+      });
+      for (const batch of bucketListings) out.push(...batch);
+    }
+    return out;
+  };
+
+  const batches = await Promise.all([
+    projectPath ? walkCommandsAsync(path.join(projectPath, '.claude', 'commands'), 'project') : Promise.resolve([]),
+    projectPath ? listSkillCandidatesAsync(path.join(projectPath, '.claude', 'skills'), 'project') : Promise.resolve([]),
+    walkCommandsAsync(path.join(home, '.claude', 'commands'), 'user'),
+    listSkillCandidatesAsync(path.join(home, '.claude', 'skills'), 'user', true),
+  ]);
+  const candidates = batches.flat();
+  const raws = await mapLimit(candidates, DISCOVERY_CONCURRENCY, (c) => readCachedTextAsync(c.filePath));
+
+  const results: ProjectCommandItem[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < candidates.length; i++) {
+    const raw = raws[i];
+    if (raw === null) continue;
+    const c = candidates[i];
+    const name =
+      c.kind === 'skill'
+        ? (parseFrontmatterField(raw, 'name') || c.fallbackName).trim()
+        : c.fallbackName;
+    if (!name || seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    const body = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
+    results.push({
+      name,
+      description: extractSkillDescription(
+        raw,
+        c.kind === 'skill' ? 'Claude Code skill command' : 'Custom slash command'
+      ),
+      source: c.source,
+      content: body.slice(0, 20_000),
+    });
+  }
+  return results;
+}
+
+/**
+ * Parallelized async discovery for project, user, Claude plugin, Antigravity, and built-in skills
+ * (adapted from T3 Code PR #65996, MIT License). Reads up to 16 directories/files concurrently
+ * under a shared 64-FD semaphore with stat-mtime caching, preserving exact precedence order.
+ */
+export async function listProjectSkillsAsync(
+  projectPath?: string,
+  opts?: { homeDir?: string }
+): Promise<ProjectSkillItem[]> {
+  const home = opts?.homeDir ?? os.homedir();
+  const pluginRoots = await discoverPluginSkillRootsAsync(home, projectPath);
+
+  const roots: SkillRootSpec[] = [];
+  if (projectPath) {
+    roots.push(
+      { dir: path.join(projectPath, '.claude', 'skills'), source: 'project' },
+      { dir: path.join(projectPath, '.gemini', 'skills'), source: 'project' }
+    );
+  }
+  roots.push(
+    { dir: path.join(home, '.claude', 'skills'), source: 'claude', descendSynced: true },
+    ...pluginRoots,
+    { dir: path.join(home, '.gemini', 'antigravity', 'skills'), source: 'antigravity' },
+    { dir: path.join(home, '.gemini', 'antigravity-cli', 'builtin', 'skills'), source: 'builtin' }
+  );
+
+  interface SkillCandidate {
+    filePath: string;
+    fallbackName: string;
+    source: string;
+    prefix?: string;
+    singleSkill?: boolean;
+  }
+
+  const rootListings = await mapLimit(roots, DISCOVERY_CONCURRENCY, async (root): Promise<SkillCandidate[]> => {
+    const out: SkillCandidate[] = [];
+    // Plugin roots can either contain a single SKILL.md directly or subdirectories of skills.
+    if (root.prefix) {
+      const directSkill = path.join(root.dir, 'SKILL.md');
+      const hasDirect = await withDiscoveryPermit(async () => {
+        try {
+          return (await fsp.stat(directSkill)).isFile();
+        } catch {
+          return false;
+        }
+      });
+      if (hasDirect) {
+        return [
+          {
+            filePath: directSkill,
+            fallbackName: path.basename(root.dir),
+            source: root.source,
+            prefix: root.prefix,
+            singleSkill: true,
+          },
+        ];
+      }
+    }
+
+    const entries = (await readDirEntriesAsync(root.dir)).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name === '.trash' || entry.name === 'synced') continue;
+      out.push({
+        filePath: path.join(root.dir, entry.name, 'SKILL.md'),
+        fallbackName: entry.name,
+        source: root.source,
+        prefix: root.prefix,
+      });
+    }
+
+    if (root.descendSynced) {
+      const syncedDir = path.join(root.dir, 'synced');
+      const buckets = (await readDirEntriesAsync(syncedDir))
+        .filter((b) => b.isDirectory() && !b.name.startsWith('.'))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      const bucketListings = await mapLimit(buckets, DISCOVERY_CONCURRENCY, async (bucket) => {
+        const bucketPath = path.join(syncedDir, bucket.name);
+        const skills = (await readDirEntriesAsync(bucketPath))
+          .filter((sk) => sk.isDirectory() && !sk.name.startsWith('.'))
+          .sort((a, b) => a.name.localeCompare(b.name));
+        return skills.map(
+          (sk): SkillCandidate => ({
+            filePath: path.join(bucketPath, sk.name, 'SKILL.md'),
+            fallbackName: sk.name,
+            source: root.source,
+          })
+        );
+      });
+      for (const batch of bucketListings) out.push(...batch);
+    }
+
+    return out;
+  });
+
+  const candidates = rootListings.flat();
+  const raws = await mapLimit(candidates, DISCOVERY_CONCURRENCY, (c) => readCachedTextAsync(c.filePath));
+
   const results: ProjectSkillItem[] = [];
   const seen = new Set<string>();
-  const home = os.homedir();
+  for (let i = 0; i < candidates.length; i++) {
+    const raw = raws[i];
+    if (raw === null) continue;
+    const c = candidates[i];
+    const declaredName = parseFrontmatterField(raw, 'name');
+    let name: string;
+    if (c.prefix) {
+      const base = (c.singleSkill && declaredName ? declaredName : c.fallbackName).trim();
+      const unprefixed = base.startsWith(`${c.prefix}:`) ? base.slice(c.prefix.length + 1) : base;
+      name = `${c.prefix}:${unprefixed}`;
+    } else {
+      name = (declaredName || c.fallbackName).trim();
+    }
+    if (!name || seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    results.push({
+      name,
+      description: extractSkillDescription(raw, 'Local skill'),
+      source: c.source,
+    });
+  }
+  return results;
+}
+
+/** Synchronous skill discovery kept for callers/tests requiring synchronous results. */
+export function listProjectSkillsSync(
+  projectPath?: string,
+  opts?: { homeDir?: string }
+): ProjectSkillItem[] {
+  const results: ProjectSkillItem[] = [];
+  const seen = new Set<string>();
+  const home = opts?.homeDir ?? os.homedir();
 
   const roots: { dir: string; source: string; descendSynced?: boolean }[] = [];
   if (projectPath) {
@@ -921,31 +1442,19 @@ export function listProjectSkills(projectPath?: string): ProjectSkillItem[] {
 
   const readSkill = (folderPath: string, fallbackName: string, source: string) => {
     const skillFile = path.join(folderPath, 'SKILL.md');
-    if (!fs.existsSync(skillFile)) return;
-    try {
-      const raw = fs.readFileSync(skillFile, 'utf8');
-      const name = parseFrontmatterField(raw, 'name') || fallbackName;
-      if (seen.has(name.toLowerCase())) return;
-      seen.add(name.toLowerCase());
-      const desc =
-        parseFrontmatterField(raw, 'description') ||
-        raw
-          .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
-          .split(/\r?\n/)
-          .map((l) => l.replace(/^#+\s*/, '').trim())
-          .find(Boolean) ||
-        'Local skill';
-      results.push({ name, description: desc.slice(0, 120), source });
-    } catch {
-      // ignore
-    }
+    const raw = readCachedTextSync(skillFile);
+    if (raw === null) return;
+    const name = (parseFrontmatterField(raw, 'name') || fallbackName).trim();
+    if (!name || seen.has(name.toLowerCase())) return;
+    seen.add(name.toLowerCase());
+    results.push({ name, description: extractSkillDescription(raw, 'Local skill'), source });
   };
 
   for (const { dir, source, descendSynced } of roots) {
     if (!fs.existsSync(dir)) continue;
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     } catch {
       continue;
     }
@@ -957,10 +1466,10 @@ export function listProjectSkills(projectPath?: string): ProjectSkillItem[] {
       const syncedDir = path.join(dir, 'synced');
       if (fs.existsSync(syncedDir)) {
         try {
-          for (const bucket of fs.readdirSync(syncedDir, { withFileTypes: true })) {
+          for (const bucket of fs.readdirSync(syncedDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
             if (!bucket.isDirectory() || bucket.name.startsWith('.')) continue;
             const bucketPath = path.join(syncedDir, bucket.name);
-            for (const sk of fs.readdirSync(bucketPath, { withFileTypes: true })) {
+            for (const sk of fs.readdirSync(bucketPath, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
               if (!sk.isDirectory() || sk.name.startsWith('.')) continue;
               readSkill(path.join(bucketPath, sk.name), sk.name, source);
             }
@@ -972,4 +1481,9 @@ export function listProjectSkills(projectPath?: string): ProjectSkillItem[] {
     }
   }
   return results;
+}
+
+/** Async entry point used by `ipcMain.handle('project:list-skills', ...)` in `electron/main.ts`. */
+export function listProjectSkills(projectPath?: string): Promise<ProjectSkillItem[]> {
+  return listProjectSkillsAsync(projectPath);
 }

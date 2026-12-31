@@ -62,7 +62,12 @@ export function DictationButton({ owner, active, voice, target }: Props) {
     let startedByPress = false;
     const onDown = (e: KeyboardEvent) => {
       const st = dictation.getState();
-      if (e.key === 'Escape' && st.owner === owner && st.phase !== 'idle') {
+      if (
+        e.key === 'Escape' &&
+        st.owner === owner &&
+        st.phase !== 'idle' &&
+        !document.querySelector('[data-media-preview-dialog="true"], [data-image-lightbox="true"]')
+      ) {
         e.preventDefault();
         e.stopPropagation();
         startedByPress = false;

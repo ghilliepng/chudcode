@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { MoveHorizontal } from 'lucide-react';
-import { marked, Renderer } from 'marked';
+import { marked, Renderer, type Token, type Tokens } from 'marked';
 import { highlightCode, normalizeLang } from '../utils/highlight';
 import { isNetworkPathUrl, sanitizeHtml } from '../utils/sanitizeHtml';
 import { fetchLocalImageThumb, localFileUrl, peekLocalImageThumb, useLocalImageThumb } from '../utils/localImageThumbs';
@@ -60,10 +61,24 @@ function isLocalFileHref(raw: string): boolean {
   const s = (raw || '').trim();
   if (!s) return false;
   if (/^file:\/\//i.test(s)) return !isNetworkPathUrl(s);
+  if (/^\/[a-zA-Z]:[\\/]/.test(s)) return true;
   if (/^[\\/]/.test(s)) return false;
   if (/^[a-zA-Z]:[\\/]/.test(s)) return true;
   if (/^(?:https?:|data:|mailto:|tel:|#)/i.test(s)) return false;
   return looksLikeFilePath(s);
+}
+
+const INLINE_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|svg|avif|ico)$/i;
+
+/** True for local image destinations in `![alt](dest)`, including bare filenames with spaces (`<shot (1).png>`). */
+function isLocalImageHref(raw: string): boolean {
+  const s = (raw || '').trim();
+  if (!s || s.length > 260 || /[\r\n]/.test(s)) return false;
+  if (isLocalFileHref(s)) return true;
+  if (isNetworkPathUrl(s) || /^[\\/]/.test(s)) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s) || s.startsWith('#')) return false;
+  if (/[|;&<>]/.test(s)) return false;
+  return INLINE_IMAGE_EXT_RE.test(s);
 }
 
 /** `Saved/shots`, `./shots/`, `assets\ui`: a relative path with no URL scheme and no file extension. */
@@ -83,8 +98,9 @@ function toLocalImgSrc(raw: string): string {
     if (resolved) return localFileUrl(resolved) || s;
     return s.replace(/ /g, '%20');
   }
-  if (/^[a-zA-Z]:[\\/]/.test(s)) {
-    return localFileUrl(s) || `file:///${s.replace(/\\/g, '/').replace(/ /g, '%20')}`;
+  const driveStripped = s.replace(/^\/([a-zA-Z]:[\\/])/, '$1');
+  if (/^[a-zA-Z]:[\\/]/.test(driveStripped)) {
+    return localFileUrl(driveStripped) || `file:///${driveStripped.replace(/\\/g, '/').replace(/ /g, '%20')}`;
   }
   return s;
 }
@@ -123,14 +139,15 @@ renderer.codespan = ({ text }) => {
 renderer.image = function ({ href, title, text }) {
   const safeHref = (href || '').trim();
   const altText = escapeAttr(text || '');
-  if (isLocalFileHref(safeHref)) {
+  if (isLocalImageHref(safeHref)) {
     const cleanPath = normalizeLocalHref(safeHref);
     const imgSrc = toLocalImgSrc(safeHref);
-    const tip = escapeAttr(title || `Click to open ${cleanPath}`);
-    return `<img src="${escapeAttr(imgSrc)}" alt="${altText}" title="${tip}" loading="lazy" decoding="async" class="md-inline-img md-clickable-img" data-file-path="${escapeAttr(cleanPath)}" />`;
+    const tip = escapeAttr(title || text || `Click to preview ${cleanPath}`);
+    return `<img src="${escapeAttr(imgSrc)}" alt="${altText}" title="${tip}" loading="lazy" decoding="async" tabindex="0" role="button" class="md-inline-img md-clickable-img" data-file-path="${escapeAttr(cleanPath)}" />`;
   }
-  const titleAttr = title ? ` title="${escapeAttr(title)}"` : '';
-  return `<img src="${escapeAttr(safeHref)}" alt="${altText}"${titleAttr} loading="lazy" decoding="async" class="md-inline-img" />`;
+  const tip = title || text;
+  const titleAttr = tip ? ` title="${escapeAttr(tip)}"` : '';
+  return `<img src="${escapeAttr(safeHref)}" alt="${altText}"${titleAttr} loading="lazy" decoding="async" tabindex="0" role="button" class="md-inline-img md-clickable-img" />`;
 };
 
 renderer.link = function ({ href, title, text, tokens }) {
@@ -262,6 +279,36 @@ function fetchResolvedPaths(
   return job;
 }
 
+const inlineResolvedCache = new Map<string, TimedEntry<string>>();
+const inlineDataUrlCache = new Map<string, TimedEntry<string>>();
+const INLINE_DATA_URL_CACHE_MAX = 64;
+
+function inlineResolvedKey(fp: string, baseDir?: string, projectRoot?: string): string {
+  return `${(baseDir || '').toLowerCase()}|${(projectRoot || '').toLowerCase()}|${fp.toLowerCase()}`;
+}
+
+function peekInlineResolved(fp: string, baseDir?: string, projectRoot?: string): string | undefined {
+  return lruGet(inlineResolvedCache, inlineResolvedKey(fp, baseDir, projectRoot));
+}
+
+function rememberInlineResolved(fp: string, baseDir: string | undefined, projectRoot: string | undefined, abs: string): void {
+  lruSet(inlineResolvedCache, inlineResolvedKey(fp, baseDir, projectRoot), abs);
+}
+
+function peekInlineDataUrl(absPath: string): string | undefined {
+  return lruGet(inlineDataUrlCache, absPath.replace(/\\/g, '/').toLowerCase());
+}
+
+function rememberInlineDataUrl(absPath: string, dataUrl: string): void {
+  const key = absPath.replace(/\\/g, '/').toLowerCase();
+  inlineDataUrlCache.delete(key);
+  inlineDataUrlCache.set(key, { value: dataUrl, expiresAt: Date.now() + IPC_CACHE_TTL_MS * 2 });
+  if (inlineDataUrlCache.size > INLINE_DATA_URL_CACHE_MAX) {
+    const oldest = inlineDataUrlCache.keys().next().value;
+    if (oldest !== undefined) inlineDataUrlCache.delete(oldest);
+  }
+}
+
 function unescapeAttr(s: string): string {
   return s
     .replace(/&quot;/g, '"')
@@ -271,8 +318,89 @@ function unescapeAttr(s: string): string {
     .replace(/&amp;/g, '&');
 }
 
-/** Image files referenced as links or `code` paths (not already shown inline as <img>). */
-function collectLinkedImagePaths(html: string): string[] {
+/** Canonical case-insensitive key for comparing local image paths across inline embeds, links, and attachments. */
+export function normalizeComparableImagePath(raw: string, baseDir?: string): string {
+  const abs = resolveImagePath(raw, baseDir);
+  const base = abs || normalizeLocalHref(raw);
+  return base.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '').toLowerCase();
+}
+
+/** Local image paths already embedded inline as `<img data-file-path="...">` in rendered HTML. */
+export function collectInlineImagePaths(html: string): string[] {
+  if (!html || !html.includes('<img ') || !html.includes('data-file-path=')) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const re = /<img\b[^>]*\bdata-file-path="([^"]+)"[^>]*>/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html))) {
+    const p = unescapeAttr(m[1] || '').trim();
+    if (!p) continue;
+    const key = p.replace(/\\/g, '/').toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(p);
+  }
+  return out;
+}
+
+/**
+ * Extracts local image paths embedded inline via Markdown `![alt](path)` syntax, skipping fenced
+ * code blocks and inline code spans. Uses `marked.lexer` directly (no DOM/DOMPurify dependency) so
+ * it works identically in browser and Node tests and never duplicates full HTML rendering.
+ */
+export function extractInlineMarkdownImagePaths(markdown: string): string[] {
+  if (!markdown || !markdown.includes('![')) return [];
+  const normalized = normalizeMarkdownLocalPaths(markdown);
+  const tokens = marked.lexer(normalized, { breaks: true, gfm: true });
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const visit = (list: readonly Token[] | undefined): void => {
+    if (!list) return;
+    for (const tok of list) {
+      if (tok.type === 'code' || tok.type === 'codespan') continue;
+      if (tok.type === 'image') {
+        const href = ((tok as Tokens.Image).href || '').trim();
+        if (href && isLocalImageHref(href)) {
+          const clean = normalizeLocalHref(href);
+          const key = clean.replace(/\\/g, '/').toLowerCase();
+          if (clean && !seen.has(key)) {
+            seen.add(key);
+            out.push(clean);
+          }
+        }
+      }
+      const anyTok = tok as {
+        tokens?: Token[];
+        items?: Array<{ tokens?: Token[] }>;
+        header?: Array<{ tokens?: Token[] }>;
+        rows?: Array<Array<{ tokens?: Token[] }>>;
+      };
+      if (anyTok.tokens) visit(anyTok.tokens);
+      if (anyTok.items) {
+        for (const item of anyTok.items) visit(item.tokens);
+      }
+      if (anyTok.header) {
+        for (const cell of anyTok.header) visit(cell.tokens);
+      }
+      if (anyTok.rows) {
+        for (const row of anyTok.rows) {
+          for (const cell of row) visit(cell.tokens);
+        }
+      }
+    }
+  };
+  visit(tokens);
+  return out;
+}
+
+/** Image files referenced as links or `code` paths (excluding images already embedded inline as `<img>`). */
+export function collectLinkedImagePaths(html: string, baseDir?: string): string[] {
+  if (!html || !html.includes('md-file-')) return [];
+  const embedded = new Set<string>();
+  for (const p of collectInlineImagePaths(html)) {
+    embedded.add(p.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase());
+    embedded.add(normalizeComparableImagePath(p, baseDir));
+  }
   const out: string[] = [];
   const seen = new Set<string>();
   const re = /<(?:a|code)\b[^>]*\bclass="(?:md-file-link|md-file-ref)"[^>]*>/g;
@@ -281,9 +409,11 @@ function collectLinkedImagePaths(html: string): string[] {
     const attr = /\bdata-file-path="([^"]+)"/.exec(m[0]);
     const p = unescapeAttr(attr?.[1] || '').trim();
     if (!p || !IMAGE_LINK_EXT_RE.test(p)) continue;
-    const key = p.replace(/\\/g, '/').toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const rawKey = p.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+    const cmpKey = normalizeComparableImagePath(p, baseDir);
+    if (embedded.has(rawKey) || embedded.has(cmpKey)) continue;
+    if (seen.has(cmpKey)) continue;
+    seen.add(cmpKey);
     out.push(p);
   }
   return out;
@@ -433,6 +563,45 @@ export function findComparePairs(paths: string[]): ComparePair[] {
     .map((g) => ({ before: g.before!, after: g.after!, label: g.label }));
 }
 
+const INLINE_IMG_TAG_RE = /<img\b[^>]*\bdata-file-path="([^"]+)"[^>]*>/g;
+
+/** Whether `index` falls between an opening `<tag` and its closing tag. */
+function insideTag(html: string, index: number, tag: string): boolean {
+  const open = Math.max(html.lastIndexOf(`<${tag} `, index), html.lastIndexOf(`<${tag}>`, index));
+  return open !== -1 && open > html.lastIndexOf(`</${tag}>`, index);
+}
+
+/**
+ * Before/after pairs among the images embedded in a message's text: the first of the two gives way to
+ * an empty slot for the compare tile and the other is removed, so each picture still shows once.
+ * Images inside a link or a table stay as written, as do names in `skip` (files that wouldn't load).
+ */
+export function slotInlineComparePairs(
+  html: string,
+  skip: ReadonlySet<string> = new Set()
+): { html: string; pairs: ComparePair[] } {
+  if (!html.includes('data-file-path=')) return { html, pairs: [] };
+  const tags = [...html.matchAll(INLINE_IMG_TAG_RE)]
+    .filter((m) => !insideTag(html, m.index, 'a') && !insideTag(html, m.index, 'table'))
+    .map((m) => ({ start: m.index, end: m.index + m[0].length, path: unescapeAttr(m[1]) }));
+  const pairs = findComparePairs(tags.map((t) => t.path).filter((p) => !skip.has(p)));
+  if (pairs.length === 0) return { html, pairs };
+
+  const edits: { start: number; end: number; text: string }[] = [];
+  pairs.forEach((pair, i) => {
+    const before = tags.find((t) => t.path === pair.before)!;
+    const after = tags.find((t) => t.path === pair.after)!;
+    const [first, second] = before.start < after.start ? [before, after] : [after, before];
+    edits.push({ ...first, text: `<span class="md-compare-slot" data-compare-slot="${i}" data-find-skip></span>` });
+    edits.push({ ...second, text: '' });
+  });
+  let out = html;
+  for (const e of edits.sort((a, b) => b.start - a.start)) out = out.slice(0, e.start) + e.text + out.slice(e.end);
+  // What the removed picture leaves behind: a dangling line break, or a paragraph with nothing in it.
+  out = out.replace(/(?:<br\s*\/?>\s*)+<\/p>/g, '</p>').replace(/<p>(?:\s|<br\s*\/?>)*<\/p>\n?/g, '');
+  return { html: out, pairs };
+}
+
 /**
  * For `x_before.png` named without its `x_after.png` (or the reverse): the path the other half would
  * have, next to it with the same extension and letter case. Halves already paired are skipped.
@@ -566,6 +735,55 @@ const ImageTiles: React.FC<{
   );
 };
 
+/**
+ * A compare tile standing where an inline pair was written. The files are looked up like other image
+ * links; `onMissing` hands back a name that leads nowhere, and its pair returns to plain images.
+ */
+const InlineComparePair: React.FC<{
+  pair: ComparePair;
+  baseDir?: string;
+  projectRoot?: string;
+  hintDirs: readonly string[];
+  onMissing: (path: string) => void;
+}> = ({ pair, baseDir, projectRoot, hintDirs, onMissing }) => {
+  const [files, setFiles] = useState<ComparePair | null>(null);
+  useEffect(() => {
+    let active = true;
+    const roots = [baseDir, projectRoot].filter((x): x is string => Boolean(x));
+    const written = [pair.before, pair.after];
+    const direct = written.map((p) => (isAbsLocal(p) ? resolveImagePath(p, baseDir) : null));
+    const lookup =
+      roots.length && typeof window.commandDeck?.resolveLocalPaths === 'function'
+        ? fetchResolvedPaths(written, roots, [...hintDirs])
+        : Promise.resolve(written.map((p) => resolveImagePath(p, baseDir)));
+    void lookup.then((found) => {
+      if (!active) return;
+      const before = found[0] || direct[0];
+      const after = found[1] || direct[1];
+      if (before && after) setFiles({ ...pair, before, after });
+      else onMissing(before ? pair.after : pair.before);
+    });
+    return () => {
+      active = false;
+    };
+    // The paths stand in for `pair`
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pair.before, pair.after, baseDir, projectRoot]);
+
+  return (
+    <span className="grid w-full max-w-[420px] my-1.5 whitespace-normal">
+      {files ? (
+        <ComparePairTile
+          pair={files}
+          onFailed={(abs) => onMissing(abs === files.before ? pair.before : pair.after)}
+        />
+      ) : (
+        <span aria-hidden className="aspect-[4/3] rounded-lg bg-white/[0.04]" />
+      )}
+    </span>
+  );
+};
+
 /** Grid column classes for a set of tiles (a pair counts as one tile). */
 function gridCols(paths: string[]): string {
   const n = paths.length - findComparePairs(paths).length;
@@ -586,6 +804,9 @@ const ImageLinkTile: React.FC<{
       type="button"
       // The viewer gets the original, not the tile-sized copy
       onClick={() => onZoomImage(dataUrl || toLocalImgSrc(absPath), name, absPath)}
+      data-gallery-item
+      data-gallery-path={absPath}
+      data-gallery-name={name}
       title={absPath}
       className="group relative aspect-[4/3] rounded-lg overflow-hidden border border-white/[0.1] bg-black/30 hover:border-white/30 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
     >
@@ -611,8 +832,9 @@ const FolderImageGrid: React.FC<{
   folder: string;
   baseDir?: string;
   projectRoot?: string;
+  excludePaths?: readonly string[];
   onZoomImage: (src: string, caption?: string, filePath?: string) => void;
-}> = ({ folder, baseDir, projectRoot, onZoomImage }) => {
+}> = ({ folder, baseDir, projectRoot, excludePaths, onZoomImage }) => {
   const lookup = useMemo(() => {
     const abs = resolveImagePath(folder, baseDir);
     if (!abs || !projectRoot) return null;
@@ -655,7 +877,14 @@ const FolderImageGrid: React.FC<{
     };
   }, [lookup, nearViewport]);
 
-  const visible = useMemo(() => (images || []).filter((p) => !failed.has(p)), [images, failed]);
+  const excludeSet = useMemo(
+    () => new Set((excludePaths || []).map((p) => p.replace(/\\/g, '/').toLowerCase())),
+    [excludePaths]
+  );
+  const visible = useMemo(
+    () => (images || []).filter((p) => !failed.has(p) && !excludeSet.has(p.replace(/\\/g, '/').toLowerCase())),
+    [images, failed, excludeSet]
+  );
   if (!lookup) return null;
   if (!nearViewport && images === null) {
     return <div ref={gateRef} aria-hidden className="h-px w-full pointer-events-none" />;
@@ -681,8 +910,9 @@ const ImageLinkGrid: React.FC<{
   baseDir?: string;
   projectRoot?: string;
   hintDirs: string[];
+  excludePaths?: readonly string[];
   onZoomImage: (src: string, caption?: string, filePath?: string) => void;
-}> = ({ paths, baseDir, projectRoot, hintDirs, onZoomImage }) => {
+}> = ({ paths, baseDir, projectRoot, hintDirs, excludePaths, onZoomImage }) => {
   const [failed, setFailed] = useState<Set<string>>(() => new Set());
   const pathsKey = paths.join('\n');
   const hintKey = hintDirs.join('\n');
@@ -752,17 +982,24 @@ const ImageLinkGrid: React.FC<{
     };
   }, [pathsKey, baseDir, roots, hintKey, nearViewport]);
 
+  const excludeSet = useMemo(
+    () => new Set((excludePaths || []).map((p) => p.replace(/\\/g, '/').toLowerCase())),
+    [excludePaths]
+  );
+
   const resolved = useMemo(() => {
     const out: string[] = [];
     const seen = new Set<string>();
     for (const p of paths) {
       const abs = found[p] || (isAbsLocal(p) ? resolveImagePath(p, baseDir) : null);
-      if (!abs || seen.has(abs.toLowerCase())) continue;
-      seen.add(abs.toLowerCase());
+      if (!abs) continue;
+      const key = abs.replace(/\\/g, '/').toLowerCase();
+      if (excludeSet.has(key) || seen.has(key)) continue;
+      seen.add(key);
       out.push(abs);
     }
     return out;
-  }, [paths, baseDir, found]);
+  }, [paths, baseDir, found, excludeSet]);
 
   // Only one half of a before/after pair named: show the other half too if it sits next to it.
   const [partners, setPartners] = useState<string[]>([]);
@@ -786,10 +1023,13 @@ const ImageLinkGrid: React.FC<{
   }, [resolvedKey, roots, nearViewport]);
 
   const visible = useMemo(() => {
-    const seen = new Set(resolved.map((p) => p.toLowerCase()));
-    const extra = partners.filter((p) => !seen.has(p.toLowerCase()));
+    const seen = new Set(resolved.map((p) => p.replace(/\\/g, '/').toLowerCase()));
+    const extra = partners.filter((p) => {
+      const key = p.replace(/\\/g, '/').toLowerCase();
+      return !seen.has(key) && !excludeSet.has(key);
+    });
     return [...resolved, ...extra].filter((p) => !failed.has(p));
-  }, [resolved, partners, failed]);
+  }, [resolved, partners, failed, excludeSet]);
 
   if (!nearViewport && !initialCached) {
     return <div ref={gateRef} aria-hidden className="h-px w-full pointer-events-none" />;
@@ -831,25 +1071,62 @@ export function renderMarkdownHtml(content: string, breaks = true, baseDir = '')
 
 const MarkdownViewInner: React.FC<Props> = ({ content, onOpenFilePath, breaks = true, onZoomImage, baseDir, projectRoot }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const [resolvedInlineMap, setResolvedInlineMap] = useState<Record<string, string>>({});
+  const scopePrefix = `${baseDir || ''}\0${projectRoot || ''}\0`;
 
   const html = useMemo(() => renderMarkdownHtml(content, breaks, baseDir || ''), [content, breaks, baseDir]);
-  // Swap local inline <img> tags to cached thumbnails or deferred pending placeholders so Chromium
-  // never decodes full-res 4K screenshots in the chat stream; data-file-path stays original for clicks.
+  const inlineImagePaths = useMemo(() => collectInlineImagePaths(html), [html]);
+
+  // Swap local inline <img> tags to cached thumbnails, cached data URLs, or deferred pending
+  // placeholders so Chromium never decodes full-res 4K screenshots in the chat stream and
+  // streaming updates do not flicker already-resolved images; data-file-path stays original.
+  // Inline before/after pairs become the compare tile (needs the viewer, so only where images open).
+  const [missingPairImages, setMissingPairImages] = useState<ReadonlySet<string>>(() => new Set());
+  const canCompare = Boolean(onZoomImage);
+  const paired = useMemo(
+    () => (canCompare ? slotInlineComparePairs(html, missingPairImages) : { html, pairs: [] as ComparePair[] }),
+    [html, missingPairImages, canCompare]
+  );
+
   const renderedHtml = useMemo(() => {
+    const html = paired.html;
     if (!html.includes('<img ') || !html.includes('data-file-path=')) return html;
     return html.replace(
       /<img src="([^"]*)"([^>]*\bdata-file-path="([^"]*)")/g,
-      (tag, origSrc: string, rest: string, attr: string) => {
-        const abs = resolveImagePath(unescapeAttr(attr), baseDir);
-        if (!abs || !THUMBNAILABLE_EXT_RE.test(abs)) return tag;
-        const cached = peekLocalImageThumb(abs, 'inline');
-        if (cached) {
-          return `<img src="${escapeAttr(cached)}" data-thumb-revalidate="1" data-orig-src="${origSrc}"${rest}`;
+      (_tag, origSrc: string, rest: string, attr: string) => {
+        const fp = unescapeAttr(attr);
+        const abs =
+          resolvedInlineMap[`${scopePrefix}${fp}`] ||
+          peekInlineResolved(fp, baseDir, projectRoot) ||
+          resolveImagePath(fp, baseDir);
+        if (!abs) {
+          return `<img data-thumb-pending="1" data-orig-src="${origSrc}"${rest}`;
         }
-        return `<img data-thumb-pending="1" data-orig-src="${origSrc}"${rest}`;
+        const resolvedAttr = ` data-resolved-path="${escapeAttr(abs)}"`;
+        const cachedData = peekInlineDataUrl(abs);
+        if (cachedData) {
+          return `<img src="${escapeAttr(cachedData)}" data-orig-src="${origSrc}"${resolvedAttr}${rest}`;
+        }
+        if (THUMBNAILABLE_EXT_RE.test(abs)) {
+          const cached = peekLocalImageThumb(abs, 'inline');
+          if (cached) {
+            return `<img src="${escapeAttr(cached)}" data-thumb-revalidate="1" data-orig-src="${origSrc}"${resolvedAttr}${rest}`;
+          }
+          return `<img data-thumb-pending="1" data-orig-src="${origSrc}"${resolvedAttr}${rest}`;
+        }
+      return `<img src="${escapeAttr(toLocalImgSrc(abs))}" data-orig-src="${origSrc}"${resolvedAttr}${rest}`;
       }
     );
-  }, [html, baseDir]);
+  }, [paired, baseDir, projectRoot, scopePrefix, resolvedInlineMap]);
+
+  // The slots are part of the injected HTML, so find them again after every change to it.
+  const [compareSlots, setCompareSlots] = useState<readonly HTMLElement[]>([]);
+  useLayoutEffect(() => {
+    const found = paired.pairs.length
+      ? [...(containerRef.current?.querySelectorAll<HTMLElement>('[data-compare-slot]') ?? [])]
+      : [];
+    setCompareSlots((prev) => (prev.length === found.length && found.every((el, i) => el === prev[i]) ? prev : found));
+  }, [renderedHtml, paired]);
 
   const hintDirs = useMemo(() => collectHintDirs(content), [content]);
   const lookupRef = useRef({ baseDir, projectRoot, hintDirs });
@@ -872,50 +1149,126 @@ const MarkdownViewInner: React.FC<Props> = ({ content, onOpenFilePath, breaks = 
     const root = containerRef.current;
     if (!root || typeof window === 'undefined') return;
     let cancelled = false;
-    const imgs = Array.from(root.querySelectorAll<HTMLImageElement>('img[data-file-path]'));
     const cleanups: (() => void)[] = [];
 
-    for (const img of imgs) {
+    const markUnavailable = (img: HTMLImageElement, labelPath?: string) => {
+      if (cancelled || img.dataset.imgError === '1') return;
+      delete img.dataset.thumbPending;
+      delete img.dataset.thumbRevalidate;
+      img.dataset.imgError = '1';
+      if (img.nextElementSibling?.classList.contains('md-inline-img-fallback')) return;
+      const alt = (img.getAttribute('alt') || '').trim();
+      const name = labelPath ? labelPath.split(/[\\/]/).pop() || labelPath : '';
+      const label = [alt, !alt ? name : ''].filter(Boolean).join('');
+      const badge = document.createElement('span');
+      badge.className = 'md-inline-img-fallback';
+      badge.setAttribute('role', 'note');
+      badge.setAttribute('data-thread-find-ignore', 'true');
+      badge.textContent = label ? `Image unavailable · ${label}` : 'Image unavailable';
+      if (labelPath) badge.title = labelPath;
+      img.insertAdjacentElement('afterend', badge);
+    };
+
+    const allImgs = Array.from(root.querySelectorAll<HTMLImageElement>('img.md-inline-img'));
+    for (const img of allImgs) {
       const fp = img.getAttribute('data-file-path');
-      if (!fp) continue;
-      const abs = resolveImagePath(fp, baseDir);
+      if (!fp) {
+        const srcAttr = img.getAttribute('src');
+        if (!srcAttr) {
+          markUnavailable(img);
+          continue;
+        }
+        const onRemoteError = () => markUnavailable(img);
+        img.addEventListener('error', onRemoteError, { once: true });
+        cleanups.push(() => img.removeEventListener('error', onRemoteError));
+        if (img.complete && img.naturalWidth === 0) markUnavailable(img);
+        continue;
+      }
+
+      const abs =
+        img.getAttribute('data-resolved-path') ||
+        peekInlineResolved(fp, baseDir, projectRoot) ||
+        resolveImagePath(fp, baseDir);
       const origSrc = img.getAttribute('data-orig-src') || img.getAttribute('src') || '';
 
       const loadFallback = () => {
-        if (cancelled || img.dataset.fallbackTried === '1' || !window.commandDeck?.loadLocalImage) return;
+        if (cancelled || img.dataset.fallbackTried === '1') return;
         img.dataset.fallbackTried = '1';
-        void window.commandDeck
-          .loadLocalImage(abs || fp)
-          .then(async (dataUrl) => {
-            if (cancelled) return;
-            if (!dataUrl) {
-              // Not where the link says: look for it (folders this message names, ignored folders)
-              const resolved = await resolveLink(fp);
-              dataUrl = resolved && !cancelled ? await window.commandDeck.loadLocalImage(resolved) : null;
+        const loader = window.commandDeck?.loadLocalImage;
+        void (async () => {
+          let resolvedAbs = abs;
+          let dataUrl: string | null = null;
+          if (resolvedAbs && loader) {
+            dataUrl = await loader(resolvedAbs).catch(() => null);
+          }
+          if (!dataUrl && !cancelled) {
+            // Not where the path says (bare filename, subfolder hint, removed worktree): resolve safely
+            const found = await resolveLink(fp);
+            if (found && !cancelled) {
+              resolvedAbs = found;
+              rememberInlineResolved(fp, baseDir, projectRoot, found);
+              img.dataset.resolvedPath = found;
+              const mapKey = `${scopePrefix}${fp}`;
+              setResolvedInlineMap((prev) => (prev[mapKey] === found ? prev : { ...prev, [mapKey]: found }));
+              if (loader) {
+                dataUrl = await loader(found).catch(() => null);
+              } else {
+                const fileUrl = localFileUrl(found);
+                if (fileUrl) {
+                  delete img.dataset.thumbPending;
+                  delete img.dataset.thumbRevalidate;
+                  img.src = fileUrl;
+                  return;
+                }
+              }
             }
-            if (!cancelled && dataUrl) {
-              delete img.dataset.thumbPending;
-              img.src = dataUrl;
-            }
-          })
-          .catch(() => {});
+          }
+          if (cancelled) return;
+          if (dataUrl) {
+            if (resolvedAbs) rememberInlineDataUrl(resolvedAbs, dataUrl);
+            delete img.dataset.thumbPending;
+            delete img.dataset.thumbRevalidate;
+            img.src = dataUrl;
+          } else {
+            markUnavailable(img, fp);
+          }
+        })();
       };
 
+      const onLoad = () => {
+        if (cancelled) return;
+        delete img.dataset.thumbPending;
+        delete img.dataset.thumbRevalidate;
+      };
+      img.addEventListener('load', onLoad);
       img.addEventListener('error', loadFallback, { once: true });
-      cleanups.push(() => img.removeEventListener('error', loadFallback));
+      cleanups.push(() => {
+        img.removeEventListener('load', onLoad);
+        img.removeEventListener('error', loadFallback);
+      });
 
       const needsThumb = img.dataset.thumbPending === '1' || img.dataset.thumbRevalidate === '1';
-      if (needsThumb && abs) {
+      if (needsThumb) {
         const unobserve = observeNearViewport(img, () => {
           if (cancelled) return;
+          if (!abs) {
+            loadFallback();
+            return;
+          }
           void fetchLocalImageThumb(abs, 'inline')
             .then((thumbUrl) => {
               if (cancelled) return;
               const nextSrc = thumbUrl || origSrc;
               delete img.dataset.thumbPending;
               delete img.dataset.thumbRevalidate;
-              if (nextSrc && img.getAttribute('src') !== nextSrc) {
-                img.src = nextSrc;
+              if (nextSrc) {
+                if (img.getAttribute('src') !== nextSrc) {
+                  img.src = nextSrc;
+                } else if (img.complete && img.naturalWidth === 0) {
+                  loadFallback();
+                }
+              } else {
+                loadFallback();
               }
             })
             .catch(() => {
@@ -923,10 +1276,11 @@ const MarkdownViewInner: React.FC<Props> = ({ content, onOpenFilePath, breaks = 
               delete img.dataset.thumbPending;
               delete img.dataset.thumbRevalidate;
               if (origSrc && !img.getAttribute('src')) img.src = origSrc;
+              else loadFallback();
             });
         });
         cleanups.push(unobserve);
-      } else if (img.getAttribute('src') && img.complete && img.naturalWidth === 0) {
+      } else if (!img.getAttribute('src') || (img.complete && img.naturalWidth === 0)) {
         loadFallback();
       }
     }
@@ -935,7 +1289,46 @@ const MarkdownViewInner: React.FC<Props> = ({ content, onOpenFilePath, breaks = 
       cancelled = true;
       for (const fn of cleanups) fn();
     };
-  }, [renderedHtml, baseDir, resolveLink]);
+  }, [renderedHtml, baseDir, projectRoot, resolveLink]);
+
+  const openInlineImage = useCallback(
+    (imgEl: HTMLImageElement) => {
+      if (!onZoomImage || imgEl.dataset.imgError === '1') return false;
+      const fp = imgEl.getAttribute('data-file-path');
+      if (fp) {
+        const knownAbs =
+          imgEl.getAttribute('data-resolved-path') ||
+          peekInlineResolved(fp, baseDir, projectRoot) ||
+          (isAbsLocal(fp) ? resolveImagePath(fp, baseDir) : null);
+        const alt = (imgEl.getAttribute('alt') || '').trim();
+        const openWithPath = (absPath: string) => {
+          const caption = alt || absPath.split(/[\\/]/).pop() || fp;
+          const original = localFileUrl(absPath) || imgEl.getAttribute('data-orig-src') || imgEl.currentSrc || imgEl.src;
+          const loader = window.commandDeck?.loadLocalImage;
+          if (loader) {
+            void loader(absPath)
+              .then((url) => onZoomImage(url || original, caption, absPath))
+              .catch(() => onZoomImage(original, caption, absPath));
+          } else {
+            onZoomImage(original, caption, absPath);
+          }
+        };
+        if (knownAbs) {
+          openWithPath(knownAbs);
+        } else {
+          void resolveLink(fp).then((found) => openWithPath(found || resolveImagePath(fp, baseDir) || fp));
+        }
+        return true;
+      }
+      const remoteSrc = imgEl.currentSrc || imgEl.getAttribute('src') || '';
+      if (remoteSrc) {
+        onZoomImage(remoteSrc, imgEl.getAttribute('alt')?.trim() || undefined);
+        return true;
+      }
+      return false;
+    },
+    [onZoomImage, baseDir, projectRoot, resolveLink]
+  );
 
   const handleClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
@@ -983,6 +1376,20 @@ const MarkdownViewInner: React.FC<Props> = ({ content, onOpenFilePath, breaks = 
         return;
       }
 
+      // Inline embedded images open the full-size lightbox preview when onZoomImage is available,
+      // unless wrapped in a local link pointing to a different non-image file.
+      const imgEl = target.closest<HTMLImageElement>('img.md-inline-img');
+      if (imgEl && onZoomImage && imgEl.dataset.imgError !== '1') {
+        const parentFileLink = imgEl.closest<HTMLElement>('a.md-file-link[data-file-path]');
+        const linkPath = parentFileLink?.getAttribute('data-file-path') || '';
+        const wrapsDifferentNonImage = Boolean(linkPath && !INLINE_IMAGE_EXT_RE.test(linkPath));
+        if (!wrapsDifferentNonImage && openInlineImage(imgEl)) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+      }
+
       const fileEl = target.closest<HTMLElement>('[data-file-path]');
       if (fileEl && onOpenFilePath) {
         e.preventDefault();
@@ -999,40 +1406,94 @@ const MarkdownViewInner: React.FC<Props> = ({ content, onOpenFilePath, breaks = 
         void resolveLink(fp).then((abs) => onOpenFilePath(abs ? `${abs}${suffix}` : fp));
       }
     },
-    [onOpenFilePath, resolveLink, baseDir]
+    [onOpenFilePath, onZoomImage, openInlineImage, resolveLink, baseDir]
+  );
+
+  const handleKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const target = e.target as HTMLElement | null;
+      if (!target || target.tagName !== 'IMG' || !target.classList.contains('md-inline-img')) return;
+      const imgEl = target as HTMLImageElement;
+      if (openInlineImage(imgEl)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    },
+    [openInlineImage]
   );
 
   // Keyed on whether a zoom handler exists (not its identity): callers often pass fresh closures
   const hasZoom = Boolean(onZoomImage);
-  const linkedImages = useMemo(() => (hasZoom ? collectLinkedImagePaths(html) : []), [html, hasZoom]);
+  const linkedImages = useMemo(
+    () => (hasZoom ? collectLinkedImagePaths(html, baseDir) : []),
+    [html, baseDir, hasZoom]
+  );
   const linkedFolders = useMemo(
     () => (hasZoom && projectRoot ? collectFolderMentions(content, collectLinkedFolders(html)) : []),
     [html, content, hasZoom, projectRoot]
   );
+  const excludedGalleryPaths = useMemo(() => {
+    if (inlineImagePaths.length === 0) return undefined;
+    const out: string[] = [];
+    for (const p of inlineImagePaths) {
+      out.push(normalizeComparableImagePath(p, baseDir));
+      const dyn = resolvedInlineMap[`${scopePrefix}${p}`] || peekInlineResolved(p, baseDir, projectRoot);
+      if (dyn) out.push(dyn.replace(/\\/g, '/').toLowerCase());
+    }
+    return out;
+  }, [inlineImagePaths, baseDir, projectRoot, scopePrefix, resolvedInlineMap]);
 
   const body = (
     <div
       ref={containerRef}
       onClick={handleClick}
+      onKeyDown={handleKeyDown}
       className="md-body"
       dangerouslySetInnerHTML={{ __html: renderedHtml }}
     />
   );
-  if (!onZoomImage || (linkedImages.length === 0 && linkedFolders.length === 0)) return body;
+  const compareTiles = compareSlots.map((slot) => {
+    const pair = paired.pairs[Number(slot.dataset.compareSlot)];
+    return (
+      pair &&
+      createPortal(
+        <InlineComparePair
+          pair={pair}
+          baseDir={baseDir}
+          projectRoot={projectRoot}
+          hintDirs={hintDirs}
+          onMissing={(path) => setMissingPairImages((prev) => new Set(prev).add(path))}
+        />,
+        slot,
+        `${pair.before}|${pair.after}`
+      )
+    );
+  });
+  if (!onZoomImage) return body;
   return (
     <>
       {body}
+      {compareTiles}
       {linkedImages.length > 0 && (
         <ImageLinkGrid
           paths={linkedImages}
           baseDir={baseDir}
           projectRoot={projectRoot}
           hintDirs={hintDirs}
+          excludePaths={excludedGalleryPaths}
           onZoomImage={onZoomImage}
         />
       )}
       {linkedFolders.map((f) => (
-        <FolderImageGrid key={f} folder={f} baseDir={baseDir} projectRoot={projectRoot} onZoomImage={onZoomImage} />
+        <FolderImageGrid
+          key={f}
+          folder={f}
+          baseDir={baseDir}
+          projectRoot={projectRoot}
+          excludePaths={excludedGalleryPaths}
+          onZoomImage={onZoomImage}
+        />
       ))}
     </>
   );

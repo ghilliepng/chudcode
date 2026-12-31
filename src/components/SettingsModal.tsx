@@ -61,7 +61,7 @@ interface Props {
   onOpenImportClaude: () => void;
 }
 
-/** Which of Claude Code's MCP servers Gemini (Antigravity) sessions get too (electron/claudeMcpServers.ts). */
+/** Which of Claude Code's MCP servers Gemini (Antigravity) and GPT (Codex) sessions get, plus on-demand startup settings. */
 const GeminiMcpShareCard: React.FC<{
   settings: AppSettings;
   onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>;
@@ -78,8 +78,67 @@ const GeminiMcpShareCard: React.FC<{
     };
   }, [settings.geminiMcpShare]);
 
+  const onDemandEnabled = settings.onDemandMcpServers !== false;
+  const eagerMap = settings.mcpEagerServers || {};
+  const toggleEager = (name: string) =>
+    void onUpdateSettings({ mcpEagerServers: { ...eagerMap, [name]: !eagerMap[name] } });
+
   return (
-    <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2.5">
+    <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-3">
+      {/* On-demand MCP command server startup */}
+      <div className="flex items-center justify-between gap-4 pb-2.5 border-b border-white/[0.06]">
+        <div className="space-y-0.5 min-w-0">
+          <div className="font-semibold text-white text-[13px]">Start MCP command servers on first use</div>
+          <p className="text-[11.5px] text-slate-400">
+            Caches discovered tool lists and starts stdio MCP command servers only when an agent actually calls a tool,
+            cutting idle RAM and startup latency across sessions. Turn on{' '}
+            <span className="text-slate-200">Start eagerly</span> below for servers that watch files or open a port.
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-label="Start MCP command servers on first use"
+          aria-checked={onDemandEnabled}
+          onClick={() => void onUpdateSettings({ onDemandMcpServers: !onDemandEnabled })}
+          style={onDemandEnabled ? { backgroundColor: 'var(--accent)' } : undefined}
+          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+            onDemandEnabled ? '' : 'bg-white/[0.14]'
+          }`}
+        >
+          <span
+            className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+              onDemandEnabled ? 'translate-x-5' : 'translate-x-0.5'
+            }`}
+          />
+        </button>
+      </div>
+
+      {onDemandEnabled && (
+        <div className="flex items-center justify-between gap-4 pb-2.5 border-b border-white/[0.06]">
+          <div className="min-w-0">
+            <div className="text-[12.5px] text-white font-mono truncate">chud-browser</div>
+            <p className="text-[11px] text-slate-500 truncate">
+              Built-in browser MCP · {eagerMap['chud-browser'] ? 'starts with every session' : 'starts on first tool call'}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Start chud-browser eagerly with every session"
+            aria-checked={Boolean(eagerMap['chud-browser'])}
+            onClick={() => toggleEager('chud-browser')}
+            className={`px-2 py-0.5 rounded-md border text-[11px] font-medium shrink-0 transition-colors ${
+              eagerMap['chud-browser']
+                ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
+                : 'border-white/10 bg-white/[0.04] text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            {eagerMap['chud-browser'] ? 'Eager' : 'On first use'}
+          </button>
+        </div>
+      )}
+
       <div className="space-y-0.5 min-w-0">
         <div className="font-semibold text-white text-[13px]">Claude MCP servers in Gemini and GPT sessions</div>
         <p className="text-[11.5px] text-slate-400">
@@ -93,36 +152,60 @@ const GeminiMcpShareCard: React.FC<{
       ) : servers.length === 0 ? (
         <p className="text-[11.5px] text-slate-500">No local (stdio) MCP servers in your Claude Code setup.</p>
       ) : (
-        servers.map((s) => (
-          <div key={s.name} className="flex items-center justify-between gap-4">
-            <div className="min-w-0">
-              <div className="text-[12.5px] text-white font-mono truncate">{s.name}</div>
-              <p className="text-[11px] text-slate-500 truncate">
-                {s.command}
-                {s.looksSecret ? ' · may hold a key or token' : ''}
-              </p>
+        servers.map((s) => {
+          const isEager = Boolean(eagerMap[s.name]);
+          return (
+            <div key={s.name} className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-[12.5px] text-white font-mono truncate">{s.name}</div>
+                <p className="text-[11px] text-slate-500 truncate">
+                  {s.command}
+                  {s.looksSecret ? ' · may hold a key or token' : ''}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {onDemandEnabled && s.shared && (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-label={`Start ${s.name} eagerly with every session`}
+                    aria-checked={isEager}
+                    onClick={() => toggleEager(s.name)}
+                    title="Toggle between starting on first tool call vs. starting eagerly with every session"
+                    className={`px-2 py-0.5 rounded-md border text-[11px] font-medium transition-colors ${
+                      isEager
+                        ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
+                        : 'border-white/10 bg-white/[0.04] text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {isEager ? 'Eager' : 'On first use'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label={`Give Gemini and GPT sessions ${s.name}`}
+                  aria-checked={s.shared}
+                  onClick={() =>
+                    void onUpdateSettings({
+                      geminiMcpShare: { ...(settings.geminiMcpShare || {}), [s.name]: !s.shared },
+                    })
+                  }
+                  style={s.shared ? { backgroundColor: 'var(--accent)' } : undefined}
+                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                    s.shared ? '' : 'bg-white/[0.14]'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                      s.shared ? 'translate-x-5' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-label={`Give Gemini and GPT sessions ${s.name}`}
-              aria-checked={s.shared}
-              onClick={() =>
-                void onUpdateSettings({ geminiMcpShare: { ...(settings.geminiMcpShare || {}), [s.name]: !s.shared } })
-              }
-              style={s.shared ? { backgroundColor: 'var(--accent)' } : undefined}
-              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-                s.shared ? '' : 'bg-white/[0.14]'
-              }`}
-            >
-              <span
-                className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
-                  s.shared ? 'translate-x-5' : 'translate-x-0.5'
-                }`}
-              />
-            </button>
-          </div>
-        ))
+          );
+        })
       )}
     </div>
   );
@@ -628,6 +711,43 @@ export const SettingsModal: React.FC<Props> = ({
               </section>
 
               <DotAvatarCard />
+
+              {/* Window & System Tray (Windows opt-in) */}
+              <section className="space-y-2.5">
+                <h3 className="text-[12px] uppercase tracking-wider text-slate-400 font-semibold">
+                  Window &amp; System Tray
+                </h3>
+                <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] flex items-center justify-between gap-4">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="font-semibold text-white text-[13px]">
+                      Keep running in tray (Windows)
+                    </div>
+                    <p className="text-[11.5px] text-slate-400">
+                      Closing the window hides Chud Code to the Windows system tray so local agents and remote
+                      sessions keep running. Use Quit from the tray menu to exit completely.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-label="Keep running in tray (Windows)"
+                    aria-checked={settings.keepRunningInTray === true}
+                    onClick={() =>
+                      void onUpdateSettings({ keepRunningInTray: settings.keepRunningInTray !== true })
+                    }
+                    style={settings.keepRunningInTray === true ? { backgroundColor: 'var(--accent)' } : undefined}
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                      settings.keepRunningInTray === true ? '' : 'bg-white/[0.14]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                        settings.keepRunningInTray === true ? 'translate-x-5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+              </section>
             </>
           )}
 

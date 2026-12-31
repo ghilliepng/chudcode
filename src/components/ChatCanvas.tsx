@@ -1,5 +1,16 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ReviewStatusCard } from './roadmap/ReviewStatusCard';
+import { FIND_BAR_SLOT_ID, useFindBarAlignment } from './findBarSlot';
+import { chatOwnsFindShortcut } from './findShortcut';
+import {
+  FindTargetContext,
+  collectFindRanges,
+  findUnit,
+  paintFindRanges,
+  revealFindRange,
+  type FindTarget,
+} from './findHighlight';
 import { sessionActivity } from '../../shared/roadmapSession';
 import {
   ArrowDown,
@@ -7,6 +18,7 @@ import {
   ArrowUp,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
   CornerDownRight,
   Download,
@@ -26,6 +38,7 @@ import {
   Pencil,
   Plus,
   FolderPlus,
+  Search,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -75,7 +88,11 @@ import {
   type SideSessionReportStatus,
 } from '../../shared/syntheticUserMessage';
 import { parseDotMessage } from '../../shared/dotMessage';
-import { MarkdownView } from './MarkdownView';
+import {
+  extractInlineMarkdownImagePaths,
+  MarkdownView,
+  normalizeComparableImagePath,
+} from './MarkdownView';
 import { ImageLightboxModal, type LightboxImageTarget } from './ImageLightboxModal';
 import { KanseiDoriftoOverlay } from './KanseiDoriftoOverlay';
 import { ProviderIcon } from './ProviderIcon';
@@ -126,6 +143,12 @@ import {
   COMPOSER_TEXTAREA_MAX_HEIGHT,
   computeComposerTextareaSizing,
 } from '../utils/composerSizing';
+import { formatLiveThoughtPreview } from '../utils/streamingPreview';
+import {
+  createThreadSearchIndex,
+  locateSearchOccurrence, resolveThreadOccurrence,
+  type ThreadSearchIndex,
+} from '../utils/threadSearch';
 
 export interface QueuedPromptItem {
   id: string;
@@ -409,6 +432,7 @@ const ToolRow = React.memo<{
   onSelectSession: (id: string) => void;
 }>(function ToolRow({ tool, isRunningTurn = true, onSelectSession }) {
   const [open, setOpen] = useState(false);
+  const isFindTarget = React.useContext(FindTargetContext)?.toolId === tool.id;
   // Historical turns with an interrupted tool must not spin or tick forever offscreen.
   const isRunning = isRunningTurn && tool.status === 'running';
   // Running tools tick in a leaf <LiveElapsed>; finished ones show their fixed duration
@@ -431,7 +455,11 @@ const ToolRow = React.memo<{
         ) : (
           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400/80 shrink-0" />
         )}
-        <span className="truncate flex-1 font-mono text-[12.5px] text-slate-300/95">
+        <span
+          ref={findUnit(tool.summary, 'tool', tool.id)}
+          // The current search match may sit past the ellipsis, so its row shows the whole summary.
+          className={`${isFindTarget ? 'break-all' : 'truncate'} flex-1 font-mono text-[12.5px] text-slate-300/95`}
+        >
           {tool.summary}
         </span>
         {(elapsedMs > 0 || isRunning) && (
@@ -592,6 +620,9 @@ const InlineImageCard: React.FC<{
       className="inline-block max-w-full rounded-xl overflow-hidden border border-white/15 bg-black/40 shadow-lg"
     >
       <img
+        data-gallery-item
+        data-gallery-path={img.path}
+        data-gallery-name={img.caption || img.path?.split(/[\\/]/).pop()}
         src={src}
         alt={img.caption || img.path || 'Image'}
         loading="lazy"
@@ -871,7 +902,10 @@ const ActivityHeaderText: React.FC<{
 
   return (
     <>
-      <span className="truncate max-w-[600px]">{label}</span>
+      {/* Repeats a tool's summary: marked like it, but the current match is the row itself. */}
+      <span data-find-unit={tools.length > 0 ? '' : undefined} className="truncate max-w-[600px]">
+        {label}
+      </span>
       {showTimerPill && (
         <span className="font-mono text-[12px] text-slate-500 tabular-nums shrink-0">
           · {formatElapsed(batchDurationMs, isActiveRunning)}
@@ -902,17 +936,29 @@ const ActivityBatchSummary = React.memo<{
 }) {
   const [expanded, setExpanded] = useState(false);
   const mountedAtRef = useRef<number>(Date.now());
+  // A group holding the current search match opens until the user closes it or the match moves on.
+  const findTarget = React.useContext(FindTargetContext);
+  const [closedForTarget, setClosedForTarget] = useState<FindTarget | null>(null);
+  const holdsFindTarget =
+    findTarget !== null &&
+    items.some((it) =>
+      it.type === 'tool'
+        ? it.tool.id === findTarget.toolId
+        : findTarget.kind === 'thinking' && it.text.includes(findTarget.text.trim())
+    );
+  const open = expanded || (holdsFindTarget && closedForTarget !== findTarget);
 
-  const { tools, latestThought, runningTool, errorCount } = useMemo(() => {
+  const { tools, latestThoughtPreview, runningTool, errorCount } = useMemo(() => {
     const toolList = items
       .filter((it): it is { type: 'tool'; tool: ToolActivity } => it.type === 'tool')
       .map((it) => it.tool);
     const thinkingItems = items.filter(
       (it): it is { type: 'thinking'; text: string } => it.type === 'thinking'
     );
+    const rawThought = thinkingItems[thinkingItems.length - 1]?.text || '';
     return {
       tools: toolList,
-      latestThought: thinkingItems[thinkingItems.length - 1]?.text.trim() || '',
+      latestThoughtPreview: rawThought ? formatLiveThoughtPreview(rawThought, 240) : '',
       runningTool: toolList.find((t) => t.status === 'running'),
       errorCount: toolList.filter((t) => t.status === 'error').length,
     };
@@ -958,7 +1004,10 @@ const ActivityBatchSummary = React.memo<{
       <div className="flex items-center flex-wrap gap-2">
         <button
           type="button"
-          onClick={() => setExpanded((v) => !v)}
+          onClick={() => {
+            setExpanded(!open);
+            if (holdsFindTarget) setClosedForTarget(findTarget);
+          }}
           className="inline-flex items-center gap-1.5 text-[13.5px] text-slate-400 hover:text-slate-200 transition-colors text-left"
         >
           {isActiveRunning && (runningTool || tools.length === 0) && (
@@ -977,7 +1026,7 @@ const ActivityBatchSummary = React.memo<{
               · {errorCount} failed
             </span>
           )}
-          {expanded ? (
+          {open ? (
             <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
           ) : (
             <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
@@ -1003,21 +1052,22 @@ const ActivityBatchSummary = React.memo<{
       ))}
 
       {/* Live streaming reasoning snippet while actively thinking (before expanding) */}
-      {!expanded && isActiveRunning && latestThought && (
+      {!open && isActiveRunning && latestThoughtPreview && (
         <div
           onClick={() => setExpanded(true)}
           className="mt-1.5 pl-3 border-l border-white/[0.1] text-[13px] text-slate-400/85 italic line-clamp-2 cursor-pointer hover:text-slate-300 transition-colors"
         >
-          {latestThought}
+          {latestThoughtPreview}
         </div>
       )}
 
-      {expanded && (
+      {open && (
         <div className="mt-2 pl-3 border-l border-white/[0.1] space-y-1.5">
           {items.filter((it) => it.type !== 'tool' || !subagentToolIds.has(it.tool.id)).map((it, idx) =>
             it.type === 'thinking' ? (
               <div
                 key={`think-${idx}`}
+                ref={findUnit(it.text, 'thinking')}
                 className="text-[13px] text-slate-400/90 whitespace-pre-wrap leading-relaxed py-0.5 max-h-64 overflow-y-auto"
               >
                 {it.text}
@@ -1050,7 +1100,7 @@ function getBackgroundSubagentInfo(s: Session) {
     const stateDetail =
       s.stateDetail ||
       runningTool?.summary ||
-      (latestThinking ? `Thinking: ${latestThinking.split(/\r?\n/)[0].trim().slice(0, 90)}` : '') ||
+      (latestThinking ? `Thinking: ${formatLiveThoughtPreview(latestThinking, 90)}` : '') ||
       (lastTool ? lastTool.summary : 'Working…');
     return {
       session: s,
@@ -1283,12 +1333,36 @@ const BackgroundActivityBlock = React.memo<{
   );
 });
 
-function buildTurnSegments(
+export function buildTurnSegments(
   msgs: ChatMessage[],
   importedFromClaude?: boolean,
-  hideSubagentSpawns = false
+  hideSubagentSpawns = false,
+  baseDir?: string
 ): TurnSegment[] {
   const segments: TurnSegment[] = [];
+
+  // Collect local image paths already embedded inline in assistant Markdown text so fallback
+  // attachment cards (e.g. send_user_file or legacy msg.images) don't duplicate them at the bottom.
+  const embeddedInlineImgKeys = new Set<string>();
+  const recordInlineImages = (text: string | undefined) => {
+    if (!text || !text.includes('![')) return;
+    for (const p of extractInlineMarkdownImagePaths(text)) {
+      embeddedInlineImgKeys.add(normalizeComparableImagePath(p, baseDir));
+    }
+  };
+  for (const msg of msgs) {
+    if (msg.blocks && msg.blocks.length > 0) {
+      for (const b of msg.blocks) {
+        if (b.type === 'text') recordInlineImages(b.text);
+      }
+    } else {
+      recordInlineImages(msg.content);
+    }
+  }
+  const isEmbeddedInline = (im: ChatImageAttachment): boolean => {
+    if (!im.path || embeddedInlineImgKeys.size === 0) return false;
+    return embeddedInlineImgKeys.has(normalizeComparableImagePath(im.path, baseDir));
+  };
 
   const pushActivity = (item: ActivityItem) => {
     if (hideSubagentSpawns && item.type === 'tool' && isSubagentSpawn(item.tool)) return;
@@ -1362,12 +1436,13 @@ function buildTurnSegments(
         if (!seenTools.has(t.id)) pushActivity({ type: 'tool', tool: t });
       }
       const fallbackImgs = deriveFallbackImages(msg).filter((im) => {
+        if (isEmbeddedInline(im)) return false;
         const k = im.path || im.dataUrl || '';
         return !k || !seenImgKeys.has(k);
       });
       if (fallbackImgs.length > 0) pushImages(fallbackImgs);
     } else {
-      const imgs = deriveFallbackImages(msg);
+      const imgs = deriveFallbackImages(msg).filter((im) => !isEmbeddedInline(im));
       if (msg.thinking?.trim()) {
         pushActivity({ type: 'thinking', text: msg.thinking.trim() });
       }
@@ -1417,18 +1492,18 @@ const AssistantTurnBlock = React.memo<{
 
   const showSubagentActivity = Boolean(React.useContext(SubagentCtx)?.showActivity);
   const { segments, endsWithReply, subagentCallRunning } = useMemo(() => {
-    const all = buildTurnSegments(msgs, importedFromClaude);
+    const all = buildTurnSegments(msgs, importedFromClaude, false, baseDir);
     const last = all[all.length - 1];
     const spawns = showSubagentActivity
       ? []
       : msgs.flatMap((m) => (m.tools || []).filter(isSubagentSpawn));
     return {
-      segments: spawns.length > 0 ? buildTurnSegments(msgs, importedFromClaude, true) : all,
+      segments: spawns.length > 0 ? buildTurnSegments(msgs, importedFromClaude, true, baseDir) : all,
       // Judged on the full turn: one that stopped at a hidden subagent call did not end with a reply
       endsWithReply: Boolean(last && ((last.kind === 'text' && !last.isError) || last.kind === 'images')),
       subagentCallRunning: spawns.some((t) => t.status === 'running'),
     };
-  }, [msgs, importedFromClaude, showSubagentActivity]);
+  }, [msgs, importedFromClaude, showSubagentActivity, baseDir]);
 
   const mergedTurnDiff = useMemo(() => {
     const byPath = new Map<string, TurnFileDiff>();
@@ -1528,7 +1603,7 @@ const AssistantTurnBlock = React.memo<{
         }
         if (seg.kind === 'images') {
           return (
-            <div key={`img-${idx}`} className="flex flex-col items-start gap-3 py-1">
+            <div key={`img-${idx}`} data-image-gallery className="flex flex-col items-start gap-3 py-1">
               {seg.images.map((im, i) => (
                 <InlineImageCard key={`${im.path || i}`} img={im} onZoom={onZoomImage} />
               ))}
@@ -1538,6 +1613,8 @@ const AssistantTurnBlock = React.memo<{
         return (
           <div
             key={`txt-${idx}`}
+            ref={findUnit(seg.text)}
+            data-image-gallery
             className={seg.isError ? 'text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg p-3' : 'chat-reply'}
           >
             <MarkdownView content={seg.text} onOpenFilePath={onOpenFilePath} onZoomImage={onZoomImage} baseDir={baseDir} projectRoot={projectRoot} />
@@ -1672,8 +1749,11 @@ function reportStatusBadge(status: SideSessionReportStatus): { label: string; cl
 const SyntheticUserMessageCard = React.memo<{
   parsed: ParsedSyntheticUserMessage;
   onSelectSession?: (id: string) => void;
-}>(function SyntheticUserMessageCard({ parsed, onSelectSession }) {
-  const [expanded, setExpanded] = useState(false);
+  /** Find in Thread's current match is in this message, so the card shows its body. */
+  forceOpen?: boolean;
+}>(function SyntheticUserMessageCard({ parsed, onSelectSession, forceOpen = false }) {
+  const [userExpanded, setExpanded] = useState(false);
+  const expanded = userExpanded || forceOpen;
   const [showRaw, setShowRaw] = useState(false);
 
   if (parsed.kind === 'peer-message') {
@@ -1836,17 +1916,22 @@ const MessageBlock = React.memo<{
   onSelectSession?: (id: string) => void;
   onOpenFilePath?: (filePath: string) => void;
 }>(function MessageBlock({ msg, onZoomImage, onSelectSession, onOpenFilePath }) {
+  const holdsFindTarget = React.useContext(FindTargetContext)?.messageId === msg.id;
   if (msg.role === 'user') {
     const dotMessage = parseDotMessage(msg);
     const synthetic = dotMessage ? null : parseSyntheticUserMessage(msg);
     if (synthetic && !msg.images?.length && !msg.attachments?.length) {
-      return <SyntheticUserMessageCard parsed={synthetic} onSelectSession={onSelectSession} />;
+      return (
+        <div ref={findUnit(msg.content)}>
+          <SyntheticUserMessageCard parsed={synthetic} onSelectSession={onSelectSession} forceOpen={holdsFindTarget} />
+        </div>
+      );
     }
     const nonImageFiles = (msg.attachments || []).filter((a) => !a.isImage);
     return (
       <div className="flex flex-col items-end gap-2 my-4">
         {msg.images && msg.images.length > 0 && (
-          <div className="flex flex-wrap justify-end gap-2 max-w-[85%]">
+          <div data-image-gallery className="flex flex-wrap justify-end gap-2 max-w-[85%]">
             {msg.images.map((im, idx) => (
               <InlineImageCard key={`${im.path || idx}`} img={im} onZoom={onZoomImage} />
             ))}
@@ -1886,7 +1971,7 @@ const MessageBlock = React.memo<{
           </span>
         )}
         {(dotMessage || msg.content) && (
-          <div className="max-w-[82%] rounded-xl px-4 py-2.5 bg-white/[0.09] border border-white/[0.1] text-[15px] leading-relaxed text-white whitespace-pre-wrap shadow-sm">
+          <div ref={findUnit(msg.content)} className="max-w-[82%] rounded-xl px-4 py-2.5 bg-white/[0.09] border border-white/[0.1] text-[15px] leading-relaxed text-white whitespace-pre-wrap shadow-sm">
             {dotMessage ? (
               <>
                 {dotMessage.body}
@@ -1905,6 +1990,7 @@ const MessageBlock = React.memo<{
 
   return (
     <div
+      ref={findUnit(msg.content)}
       className={`my-3 rounded-lg px-3.5 py-2.5 text-[13.5px] border whitespace-pre-wrap ${
         msg.isError
           ? 'bg-rose-500/10 border-rose-500/30 text-rose-200'
@@ -1973,6 +2059,12 @@ const ChatTranscript = React.memo<{
   onZoomImage: (src: string, caption?: string, filePath?: string) => void;
   onOpenFilePath?: (filePath: string) => void;
   onOpenDiffFilePath?: (filePath: string) => void;
+  activeMatchMessageId?: string | null;
+  matchingMessageIds?: ReadonlySet<string>;
+  scrollToMessageRequest?: { messageId: string; nonce: number } | null;
+  /** Find in Thread's query while its bar is open, and where the current match is. */
+  findQuery?: string;
+  findTarget?: FindTarget | null;
 }>(function ChatTranscript({
   messages,
   importedFromClaude,
@@ -1986,6 +2078,11 @@ const ChatTranscript = React.memo<{
   onZoomImage,
   onOpenFilePath,
   onOpenDiffFilePath,
+  activeMatchMessageId,
+  matchingMessageIds,
+  scrollToMessageRequest,
+  findQuery = '',
+  findTarget = null,
 }) {
   const turnsCacheRef = useRef<Map<string, ChatMessage[]> | undefined>(undefined);
   const grouped = useMemo(() => {
@@ -2015,6 +2112,7 @@ const ChatTranscript = React.memo<{
   const [shown, setShown] = useState(TRANSCRIPT_INITIAL_ENTRIES);
   const hiddenCount = Math.max(0, grouped.length - shown);
   const topRef = useRef<HTMLDivElement | null>(null);
+  const turnElsByMsgIdRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const anchorRef = useRef<{ height: number; top: number } | null>(null);
   const lastMetricsRef = useRef<{ firstKey: string | null; lastKey: string | null; count: number; height: number; top: number } | null>(null);
   const showEarlier = useCallback(() => {
@@ -2102,8 +2200,61 @@ const ChatTranscript = React.memo<{
     };
   }, [hasHidden, showEarlier, shown]);
 
+  // Highlight the matched words, again whenever the transcript's text changes under them.
+  const findRootRef = useRef<HTMLDivElement | null>(null);
+  const activeFindRangeRef = useRef<Range | null>(null);
+  const [findPaneKey] = useState(() => ({}));
+  useLayoutEffect(() => {
+    const root = findRootRef.current;
+    if (!root || !findQuery) return;
+    let frame: number | null = null;
+    const paint = () => {
+      frame = null;
+      const activeRoot = findTarget ? turnElsByMsgIdRef.current.get(findTarget.messageId) ?? null : null;
+      const ranges = collectFindRanges(root, findQuery, activeRoot, findTarget);
+      activeFindRangeRef.current = ranges.active;
+      paintFindRanges(findPaneKey, ranges);
+    };
+    paint();
+    const observer = new MutationObserver(() => {
+      if (frame === null) frame = requestAnimationFrame(paint);
+    });
+    observer.observe(root, { childList: true, subtree: true, characterData: true });
+    return () => {
+      observer.disconnect();
+      if (frame !== null) cancelAnimationFrame(frame);
+      activeFindRangeRef.current = null;
+      paintFindRanges(findPaneKey, null);
+    };
+  }, [findQuery, findTarget, findPaneKey]);
+
+  // Expand hidden earlier entries if Find in Thread jumps to an older message, then scroll it into view.
+  useEffect(() => {
+    if (!scrollToMessageRequest) return;
+    const targetId = scrollToMessageRequest.messageId;
+    const groupIdx = grouped.findIndex((entry) =>
+      entry.kind === 'single' ? entry.msg.id === targetId : entry.msgs.some((m) => m.id === targetId)
+    );
+    if (groupIdx === -1) return;
+    const neededShown = grouped.length - groupIdx + 4;
+    if (neededShown > shown) {
+      setShown(neededShown);
+      return;
+    }
+    const raf = requestAnimationFrame(() => {
+      const node = turnElsByMsgIdRef.current.get(targetId);
+      const range = activeFindRangeRef.current;
+      const scroller = findScrollParent(node ?? null);
+      if (range && scroller && node?.contains(range.startContainer)) revealFindRange(range, scroller);
+      else node?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [scrollToMessageRequest?.nonce, scrollToMessageRequest?.messageId, grouped, shown]);
+
   return (
     <SubagentCtx.Provider value={subagentCtx}>
+    <FindTargetContext.Provider value={findTarget}>
+    <div ref={findRootRef} className="contents">
       {hasHidden && (
         <div ref={topRef} className="flex justify-center py-2">
           <button
@@ -2155,20 +2306,40 @@ const ChatTranscript = React.memo<{
             </ErrorBoundary>
           );
         const key = entry.kind === 'single' ? entry.msg.id : entry.msgs[0].id;
+        const entryMsgIds = entry.kind === 'single' ? [entry.msg.id] : entry.msgs.map((m) => m.id);
+        const isActiveMatch = Boolean(activeMatchMessageId && entryMsgIds.includes(activeMatchMessageId));
+        const hasMatch = Boolean(
+          !isActiveMatch && matchingMessageIds && entryMsgIds.some((id) => matchingMessageIds.has(id))
+        );
         // Always the same wrapper element: the newest entry used to be a Fragment and switched to a
         // div once another entry followed it, which remounted it (tool rows collapsed, markdown re-parsed,
         // images blinked). Only the class changes now; the newest entry skips content-visibility.
         const estH = isLastEntry ? undefined : estimateTurnHeight(entry);
+        const matchCls = isActiveMatch
+          ? 'ring-1 ring-brand-400/60 bg-brand-500/[0.07] rounded-xl px-2 -mx-2 transition-colors'
+          : hasMatch
+            ? 'ring-1 ring-white/[0.12] rounded-xl px-2 -mx-2 transition-colors'
+            : '';
+        const wrapperCls = [isLastEntry ? '' : 'chat-turn-item', matchCls].filter(Boolean).join(' ') || undefined;
         return (
           <div
             key={key}
-            className={isLastEntry ? undefined : 'chat-turn-item'}
+            ref={(el) => {
+              const map = turnElsByMsgIdRef.current;
+              for (const mid of entryMsgIds) {
+                if (el) map.set(mid, el);
+                else if (map.get(mid)) map.delete(mid);
+              }
+            }}
+            className={wrapperCls}
             style={estH !== undefined ? ({ '--turn-est-h': `${estH}px` } as React.CSSProperties) : undefined}
           >
             {inner}
           </div>
         );
       })}
+    </div>
+    </FindTargetContext.Provider>
     </SubagentCtx.Provider>
   );
 });
@@ -3183,7 +3354,7 @@ const ChatComposer = React.memo<ChatComposerProps>(function ChatComposer({
       )}
       {/* Pending Attachments Preview Strip */}
       {pendingAttachments.length > 0 && (
-        <div className="flex flex-wrap gap-2 px-3.5 pt-3 pb-1">
+        <div data-image-gallery className="flex flex-wrap gap-2 px-3.5 pt-3 pb-1">
           {pendingAttachments.map((att) => (
             <div
               key={att.path}
@@ -3192,6 +3363,10 @@ const ChatComposer = React.memo<ChatComposerProps>(function ChatComposer({
             >
               {att.isImage && att.previewDataUrl ? (
                 <img
+                  data-gallery-item
+                  data-gallery-path={att.path}
+                  data-gallery-name={att.name}
+                  data-gallery-composer="true"
                   src={att.previewDataUrl}
                   alt={att.name}
                   onClick={() => onOpenLightbox(att.previewDataUrl!, att.name, att.path)}
@@ -4051,6 +4226,106 @@ const ChatCanvasInner: React.FC<Props> = ({
   };
   const dragDepthRef = useRef(0);
 
+  // ---- Find in Thread (Ctrl+F / Cmd+F) using budgeted cached ThreadSearchIndex ----
+  const searchIndexRef = useRef<ThreadSearchIndex | null>(null);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const findBarRef = useRef<HTMLDivElement | null>(null);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findMatchIndex, setFindMatchIndex] = useState(0);
+  const [findScrollNonce, setFindScrollNonce] = useState(0);
+
+  const findResult = useMemo(() => {
+    if (!findOpen || !session || !findQuery) return null;
+    if (!searchIndexRef.current) searchIndexRef.current = createThreadSearchIndex();
+    return searchIndexRef.current.search(session.id, session.messages, findQuery);
+  }, [findOpen, session?.id, session?.messages, findQuery]);
+
+  const activeFindMatch = useMemo(() => {
+    if (!findResult || findResult.totalMatches === 0) return null;
+    return resolveThreadOccurrence(findResult, findMatchIndex);
+  }, [findResult, findMatchIndex]);
+
+  // Where the current match sits inside its message. Held steady while streaming rebuilds `messages`.
+  const locatedFindTarget = useMemo(() => {
+    if (!activeFindMatch || !session) return null;
+    const msg = session.messages[activeFindMatch.messageIndex];
+    const at = msg && locateSearchOccurrence(msg, findQuery, activeFindMatch.occurrenceInMessage);
+    return at ? { ...at, messageId: activeFindMatch.messageId } : null;
+  }, [activeFindMatch, findQuery, session?.messages]);
+  const findTargetRef = useRef<FindTarget | null>(null);
+  const previousTarget = findTargetRef.current;
+  if (
+    previousTarget?.messageId !== locatedFindTarget?.messageId ||
+    previousTarget?.text !== locatedFindTarget?.text ||
+    previousTarget?.toolId !== locatedFindTarget?.toolId ||
+    previousTarget?.indexInPart !== locatedFindTarget?.indexInPart
+  ) {
+    findTargetRef.current = locatedFindTarget;
+  }
+  const findTarget = findTargetRef.current;
+
+  const scrollToMessageRequest = useMemo(
+    () =>
+      findOpen && activeFindMatch && findScrollNonce > 0
+        ? { messageId: activeFindMatch.messageId, nonce: findScrollNonce }
+        : null,
+    [findOpen, activeFindMatch, findScrollNonce]
+  );
+
+  const stepFindMatch = useCallback(
+    (delta: number) => {
+      if (!findResult || findResult.totalMatches <= 0) return;
+      const total = findResult.totalMatches;
+      stickToBottomRef.current = false;
+      setFindMatchIndex((prev) => ((prev + delta) % total + total) % total);
+      setFindScrollNonce((n) => n + 1);
+    },
+    [findResult]
+  );
+
+  const closeFindBar = useCallback(() => {
+    setFindOpen(false);
+  }, []);
+
+  useEffect(() => {
+    setFindMatchIndex(0);
+    if (findOpen && findQuery) {
+      stickToBottomRef.current = false;
+      setFindScrollNonce((n) => n + 1);
+    }
+  }, [findQuery, session?.id, findOpen]);
+
+  useEffect(() => {
+    if (!session) {
+      setFindOpen(false);
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && findOpen) {
+        const active = document.activeElement as HTMLElement | null;
+        if (!active || active === document.body || mainRef.current?.contains(active) || findBarRef.current?.contains(active)) {
+          e.preventDefault();
+          closeFindBar();
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+        // Never hijack Ctrl+F when a modal/dialog is open
+        if (document.querySelector('[role="dialog"], [aria-modal="true"]')) return;
+        if (!mainRef.current || !chatOwnsFindShortcut(mainRef.current, findBarRef.current, isFocusedPane)) return;
+        e.preventDefault();
+        setFindOpen(true);
+        requestAnimationFrame(() => {
+          findInputRef.current?.focus();
+          findInputRef.current?.select();
+        });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [session, isFocusedPane, findOpen, closeFindBar]);
+
   useEffect(() => {
     setSendingError(null);
     // Switching sessions starts anchored at the latest message
@@ -4064,6 +4339,7 @@ const ChatCanvasInner: React.FC<Props> = ({
 
   const lastScrollTopRef = useRef(0);
   const contentRef = useRef<HTMLDivElement | null>(null);
+  useFindBarAlignment(Boolean(session && findOpen && (!isSplitPane || isFocusedPane)), findBarRef, contentRef);
   // True only while the user is physically scrolling (scrollbar drag, touch, nav keys).
   // Layout shifts (composer shrinking after send, blocks collapsing) also move scrollTop up,
   // and must NOT be mistaken for the user scrolling away from the bottom.
@@ -4221,6 +4497,7 @@ const ChatCanvasInner: React.FC<Props> = ({
   return (
     <main
       ref={mainRef}
+      data-chat-pane
       onMouseDown={() => onFocusPane?.()}
       className={`relative flex-1 min-w-0 h-full flex flex-col overflow-hidden ${
         isSplitPane
@@ -4346,6 +4623,82 @@ const ChatCanvasInner: React.FC<Props> = ({
         </div>
       </div>
       )}
+
+      {/* Find in Thread bar (Ctrl+F / Cmd+F): rendered into the top row, left of the Settings icons */}
+      {session &&
+        findOpen &&
+        document.getElementById(FIND_BAR_SLOT_ID) &&
+        createPortal(
+          <div
+            ref={findBarRef}
+            data-find-bar
+            role="search"
+            aria-label="Find in thread"
+            style={{ backgroundColor: 'color-mix(in srgb, var(--surface-bg) 95%, #000)' }}
+            className={`titlebar-no-drag ${
+              isSplitPane && !isFocusedPane ? 'hidden' : 'flex'
+            } h-7 min-w-[13rem] items-center gap-1.5 px-2.5 rounded-lg border border-white/[0.14]`}
+          >
+            <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <input
+              ref={findInputRef}
+              type="text"
+              value={findQuery}
+              onChange={(e) => setFindQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  closeFindBar();
+                } else if (e.key === 'Enter') {
+                  e.preventDefault();
+                  stepFindMatch(e.shiftKey ? -1 : 1);
+                }
+              }}
+              placeholder="Find in thread…"
+              className="w-48 sm:w-56 min-w-0 flex-initial bg-transparent text-[12.5px] text-white placeholder-slate-500 outline-none"
+            />
+            {findQuery && (
+              <span className="text-[11.5px] font-mono tabular-nums text-slate-400 shrink-0 px-1">
+                {findResult && findResult.totalMatches > 0
+                  ? `${(activeFindMatch?.globalIndex ?? 0) + 1} / ${findResult.totalMatches}`
+                  : 'No matches'}
+              </span>
+            )}
+            <div className="flex items-center gap-0.5 shrink-0 border-l border-white/[0.1] pl-1">
+              <button
+                type="button"
+                disabled={!findResult || findResult.totalMatches === 0}
+                onClick={() => stepFindMatch(-1)}
+                className="p-1 rounded-md text-slate-300 hover:text-white hover:bg-white/[0.1] disabled:opacity-35 disabled:pointer-events-none transition-colors"
+                title="Previous match (Shift+Enter)"
+                aria-label="Previous match"
+              >
+                <ChevronUp className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={!findResult || findResult.totalMatches === 0}
+                onClick={() => stepFindMatch(1)}
+                className="p-1 rounded-md text-slate-300 hover:text-white hover:bg-white/[0.1] disabled:opacity-35 disabled:pointer-events-none transition-colors"
+                title="Next match (Enter)"
+                aria-label="Next match"
+              >
+                <ChevronDown className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={closeFindBar}
+                className="p-1 rounded-md text-slate-400 hover:text-white hover:bg-white/[0.1] transition-colors"
+                title="Close (Escape)"
+                aria-label="Close find in thread"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>,
+          document.getElementById(FIND_BAR_SLOT_ID)!
+        )}
 
       {/* Center Reading Column */}
       <div
@@ -4671,6 +5024,11 @@ const ChatCanvasInner: React.FC<Props> = ({
                   onZoomImage={openLightbox}
                   onOpenFilePath={stableOpenFilePath}
                   onOpenDiffFilePath={stableOpenDiffFilePath}
+                  activeMatchMessageId={findOpen ? activeFindMatch?.messageId ?? null : null}
+                  matchingMessageIds={findOpen ? findResult?.matchingMessageIds : undefined}
+                  scrollToMessageRequest={scrollToMessageRequest}
+                  findQuery={findOpen ? findQuery : ''}
+                  findTarget={findOpen ? findTarget : null}
                 />
               )}
 

@@ -42,6 +42,12 @@ import type {
 import type { LocalStore } from './store';
 import type { ClaudeSdkMcpHost, CliRunner, TurnOrigin } from './cliRunner';
 import {
+  AntigravityCompletionDeliveryQueue,
+  createSubagentCompletionNotice,
+  type DeliveredCompletionRecord,
+  type SubagentCompletionNotice,
+} from './antigravitySubagentNotify';
+import {
   SESSION_MGMT_INSTRUCTIONS,
   SESSION_MGMT_SERVER,
   SESSION_MGMT_TOOLS,
@@ -64,7 +70,17 @@ type RunnerLike = Pick<
   | 'getTurnOrigin'
   | 'getPendingConfirmationForSession'
   | 'applyPermissionModeNow'
->;
+> &
+  Partial<
+    Pick<
+      CliRunner,
+      | 'canSteerAntigravityTurn'
+      | 'getAntigravityConvId'
+      | 'getActiveAssistantMessageId'
+      | 'steerAntigravityCompletionNotice'
+      | 'setAntigravitySteerObserver'
+    >
+  >;
 
 export interface SessionMgmtDeps {
   /** Claude plan windows (the usage card's data). Throws when they can't be read. */
@@ -90,6 +106,8 @@ export interface SessionMgmtDeps {
   exportDir?: string;
   /** Approval cards time out after this long (default 30 minutes). */
   approvalTimeoutMs?: number;
+  /** Optional Antigravity brain root override for transcript read-confirmation (testing). */
+  antigravityBrainRoot?: string;
 }
 
 interface ToolResult {
@@ -268,6 +286,7 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
   private readonly delivering = new Set<string>();
   /** Authenticated peer sender id (`external:raiden` vs peer session id) for the active `'peer'` turn. */
   private readonly peerTurnSenders = new Map<string, string>();
+  private readonly antigravityNotifyQueue: AntigravityCompletionDeliveryQueue;
   private exportTimes: number[] = [];
 
   constructor(
@@ -275,7 +294,33 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
     private readonly runner: RunnerLike,
     private readonly emit: (event: StreamEventPayload) => void,
     private readonly deps: SessionMgmtDeps = {}
-  ) {}
+  ) {
+    this.antigravityNotifyQueue = new AntigravityCompletionDeliveryQueue({
+      canSteerActiveTurn: (parentId) => this.runner.canSteerAntigravityTurn?.(parentId) === true,
+      getParentConvId: (parentId) => this.runner.getAntigravityConvId?.(parentId) ?? null,
+      getActiveParentReplyId: (parentId) => this.runner.getActiveAssistantMessageId?.(parentId),
+      hasBlockingUserPrompt: (parentId) =>
+        Boolean(this.runner.getPendingConfirmationForSession(parentId)) ||
+        this.hasPendingApprovalFrom(parentId),
+      sendMidTurnSteer: (parentId, notice) =>
+        this.runner.steerAntigravityCompletionNotice?.(parentId, notice) === true,
+      deliverPostTurn: (parentId, notices) => this.deliverAntigravityFallbackNotices(parentId, notices),
+      brainRoot: deps.antigravityBrainRoot,
+    });
+    this.runner.setAntigravitySteerObserver?.({
+      onStepProgress: (sessionId) => {
+        this.antigravityNotifyQueue.checkInFlightSteers(sessionId);
+      },
+      onTurnSettled: (sessionId) => {
+        void this.handleAntigravityParentTurnSettled(sessionId);
+      },
+    });
+  }
+
+  /** Delivered child completion lineage records for an Antigravity parent session. */
+  getAntigravityCompletionLineage(parentSessionId: string): DeliveredCompletionRecord[] {
+    return this.antigravityNotifyQueue.getLineageRecords(parentSessionId);
+  }
 
   // ── ClaudeSdkMcpHost ───────────────────────────────────────────────────
 
@@ -437,13 +482,103 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
           : s.status === 'error' || last?.isError
             ? 'error'
             : 'finished';
+
+        // If the parent is an Antigravity session currently in an active foreground turn,
+        // steer the completion notice immediately into the running turn with transcript
+        // read-confirmation and unread fallback redelivery (PR #68799 / #68814).
+        if (parent.provider === 'antigravity' && this.runner.canSteerAntigravityTurn?.(parent.id)) {
+          const ex = this.reportExcerpt(s);
+          const notice = createSubagentCompletionNotice({
+            lineage: {
+              parentSessionId: parent.id,
+              childSessionId: s.id,
+              childTitle: s.title,
+              childRole: s.linkName || s.subagentRole,
+              branch: s.worktree?.branch,
+              worktreePath: s.worktree?.path,
+              completionMessageId: last?.id,
+              childProvider: s.provider,
+              childModel: s.model,
+            },
+            kind,
+            resultExcerpt: ex,
+            waitingOnUser: Boolean(this.runner.getPendingConfirmationForSession(s.id)),
+            turnSignature: `msgs:${s.messages.length}:${last?.completedAt || s.updatedAt}`,
+          });
+          const steered = this.antigravityNotifyQueue.enqueueCompletion(notice);
+          if (steered.action === 'steered' || steered.action === 'duplicate') {
+            this.scheduleFlush(sid);
+            return;
+          }
+          // Steer was unavailable (e.g. unreadable transcript or blocking user prompt):
+          // the notice is already queued on antigravityNotifyQueue for post-turn delivery.
+          this.scheduleFlush(parent.id);
+          this.scheduleFlush(sid);
+          return;
+        }
+
         const list = this.notes.get(parent.id) || [];
         list.push({ childId: sid, kind, at: Date.now() });
         this.notes.set(parent.id, list.slice(-20));
         this.scheduleFlush(parent.id);
       }
     }
+    if (s.provider === 'antigravity' && this.antigravityNotifyQueue.hasPendingForParent(sid)) {
+      void this.handleAntigravityParentTurnSettled(sid);
+    }
     this.scheduleFlush(sid);
+  }
+
+  private async handleAntigravityParentTurnSettled(parentSessionId: string): Promise<void> {
+    if (!this.antigravityNotifyQueue.hasPendingForParent(parentSessionId)) return;
+    await this.antigravityNotifyQueue.onParentTurnSettled(parentSessionId, {
+      allowPostTurnFlush: true,
+    });
+  }
+
+  private async deliverAntigravityFallbackNotices(
+    parentSessionId: string,
+    notices: SubagentCompletionNotice[]
+  ): Promise<{ ok: boolean; parentReplyMessageId?: string; error?: string }> {
+    const parent = this.store.getSession(parentSessionId);
+    if (!parent || parent.archived) return { ok: false, error: 'Parent session unavailable.' };
+    if (this.runner.isSessionBusy(parentSessionId) || this.delivering.has(parentSessionId)) {
+      this.scheduleFlush(parentSessionId, 400);
+      return { ok: false, error: 'Parent session is busy.' };
+    }
+    if ((this.autoTurns.get(parentSessionId) || 0) >= MAX_AUTO_TURNS) {
+      return { ok: false, error: 'Auto-turn limit reached.' };
+    }
+
+    this.delivering.add(parentSessionId);
+    try {
+      const blocks: string[] = [...(this.softNotes.get(parent.id) || [])];
+      for (const n of notices) {
+        blocks.push(n.promptText);
+      }
+      const linked = this.linkedStatusLine(parent);
+      if (linked) blocks.push(linked);
+      const kids = this.allSessions().filter(
+        (c) => c.startedBy === parent.id && !c.detached && !c.archived
+      );
+      const anyNeedsUser = kids.some((c) => !!this.runner.getPendingConfirmationForSession(c.id));
+      blocks.push(`\n<side-sessions-event>${anyNeedsUser ? SIDE_EVENT_WAITING : SIDE_EVENT_DONE}</side-sessions-event>`);
+
+      const prevOrigin = this.runner.getTurnOrigin(parentSessionId);
+      const res = await this.deliver(
+        parent,
+        blocks.join('\n'),
+        prevOrigin === 'human' || prevOrigin === 'side_event' ? 'side_event' : 'auto'
+      );
+      if (res.ok) {
+        this.softNotes.delete(parent.id);
+        const latestAssistant = [...parent.messages].reverse().find((m) => m.role === 'assistant');
+        return { ok: true, parentReplyMessageId: latestAssistant?.id };
+      }
+      return { ok: false, error: res.error };
+    } finally {
+      this.delivering.delete(parentSessionId);
+    }
   }
 
   /** The user pressed Stop in a session (its parent's note then says it was stopped). */
@@ -474,6 +609,9 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
       entry.resolve(approved);
     } catch {
       // ignore
+    }
+    if (this.antigravityNotifyQueue.hasPendingForParent(entry.req.fromSessionId)) {
+      this.scheduleFlush(entry.req.fromSessionId);
     }
   }
 
@@ -712,7 +850,14 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
         return;
       }
       const notes = this.notes.get(sessionId);
-      if (!notes || notes.length === 0) return;
+      if (!notes || notes.length === 0) {
+        if (target.provider === 'antigravity' && this.antigravityNotifyQueue.hasPendingForParent(sessionId)) {
+          // Release delivering lock before flushing antigravityNotifyQueue, which acquires it cleanly.
+          this.delivering.delete(sessionId);
+          await this.antigravityNotifyQueue.onParentTurnSettled(sessionId, { allowPostTurnFlush: true });
+        }
+        return;
+      }
       // Wait until none of the sessions it started is still working (desktop behaviour).
       const kids = this.allSessions().filter((c) => c.startedBy === sessionId && !c.detached && !c.archived);
       const working = kids.filter((c) => this.isWorking(c) && !this.runner.getPendingConfirmationForSession(c.id));
@@ -1945,6 +2090,7 @@ export class SessionMgmtService implements ClaudeSdkMcpHost {
       this.runner.releaseIdleProcess(x.id);
       this.queues.delete(x.id);
       this.notes.delete(x.id);
+      this.antigravityNotifyQueue.clearParent(x.id);
       archived.push(x.id);
       this.emit({ type: 'session-updated', session: x });
     };

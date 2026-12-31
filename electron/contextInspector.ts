@@ -14,6 +14,7 @@ import { applyClaudeAppLabel, claudeAppLabelEnabled } from '../shared/claudeAppL
 import { claudeAccountEnv, claudeAccountProblem, findClaudeAccount } from '../shared/claudeAccounts';
 import { discoverLocalConnectors } from './claudeImporter';
 import { resolveCliLaunch, type CliLaunch } from './cliRunner';
+import { mapLimit } from './gitService';
 import type { LocalStore } from './store';
 import { lowerChildPriority } from './lowPriority';
 import { contextTurnMarkerOf } from '../shared/contextTurn';
@@ -124,6 +125,304 @@ function estimateFileTokens(filePath: string): number {
   }
 }
 
+async function estimateFileTokensAsync(filePath: string): Promise<number> {
+  try {
+    const stat = await fsp.stat(filePath);
+    if (!stat.isFile()) return 0;
+    return Math.max(1, Math.ceil(stat.size / 4));
+  } catch {
+    return 0;
+  }
+}
+
+const CONTEXT_SCAN_CONCURRENCY = 16;
+
+async function readDirSafeAsync(dir: string): Promise<fs.Dirent[]> {
+  try {
+    return await fsp.readdir(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Parallelized async scan of local memory files, custom agents, skills, and installed Claude
+ * plugin skills so opening or inspecting a Claude session never blocks the main event loop on
+ * sequential `fs.statSync` / `fs.readdirSync` walks.
+ */
+export async function scanLocalDetailsAsync(
+  projectPath?: string,
+  homeDir?: string
+): Promise<{
+  mcpTools: ContextDetailItem[];
+  memoryFiles: ContextDetailItem[];
+  skills: ContextDetailItem[];
+  customAgents: ContextDetailItem[];
+}> {
+  const home = homeDir ?? os.homedir();
+  const connectors = discoverLocalConnectors(projectPath);
+  const mcpTools: ContextDetailItem[] = connectors.map((c) => ({
+    name: c.name,
+    detail: `${c.source} · ${c.transport}`,
+    tokens: 0,
+  }));
+
+  const memCandidates: { filePath: string; detail: string }[] = [
+    { filePath: path.join(home, '.claude', 'CLAUDE.md'), detail: 'User' },
+  ];
+  const autoMemDir = projectPath
+    ? path.join(home, '.claude', 'projects', projectPath.replace(/[:\\/]/g, '-'), 'memory')
+    : null;
+  if (projectPath) {
+    memCandidates.push(
+      { filePath: path.join(projectPath, 'CLAUDE.md'), detail: 'Project' },
+      { filePath: path.join(projectPath, 'CLAUDE.local.md'), detail: 'Local' },
+      { filePath: path.join(projectPath, '.claude', 'CLAUDE.md'), detail: 'Project' },
+      { filePath: path.join(projectPath, 'GEMINI.md'), detail: 'Project' }
+    );
+  }
+
+  const userAgentsDir = path.join(home, '.claude', 'agents');
+  const projectAgentsDir = projectPath ? path.join(projectPath, '.claude', 'agents') : null;
+  const userSkillsDir = path.join(home, '.claude', 'skills');
+  const projectSkillsDir = projectPath ? path.join(projectPath, '.claude', 'skills') : null;
+  const pluginsJsonPath = path.join(home, '.claude', 'plugins', 'installed_plugins.json');
+
+  const [autoMemEntries, userAgentEntries, projectAgentEntries, userSkillEntries, projectSkillEntries, pluginsRaw] =
+    await Promise.all([
+      autoMemDir ? readDirSafeAsync(autoMemDir) : Promise.resolve([]),
+      readDirSafeAsync(userAgentsDir),
+      projectAgentsDir ? readDirSafeAsync(projectAgentsDir) : Promise.resolve([]),
+      readDirSafeAsync(userSkillsDir),
+      projectSkillsDir ? readDirSafeAsync(projectSkillsDir) : Promise.resolve([]),
+      fsp.readFile(pluginsJsonPath, 'utf8').catch(() => null),
+    ]);
+
+  if (autoMemDir) {
+    for (const entry of autoMemEntries) {
+      if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
+        memCandidates.push({ filePath: path.join(autoMemDir, entry.name), detail: 'Auto-memory' });
+      }
+    }
+  }
+
+  const agentCandidates: { name: string; detail: string; filePath: string }[] = [];
+  for (const entry of userAgentEntries) {
+    if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
+      agentCandidates.push({
+        name: entry.name.replace(/\.md$/i, ''),
+        detail: 'User',
+        filePath: path.join(userAgentsDir, entry.name),
+      });
+    }
+  }
+  if (projectAgentsDir) {
+    for (const entry of projectAgentEntries) {
+      if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
+        agentCandidates.push({
+          name: entry.name.replace(/\.md$/i, ''),
+          detail: 'Project',
+          filePath: path.join(projectAgentsDir, entry.name),
+        });
+      }
+    }
+  }
+
+  const skillCandidates: { name: string; detail: string; filePath: string }[] = [];
+  for (const entry of userSkillEntries) {
+    if (entry.isDirectory() && entry.name !== '.trash' && entry.name !== 'synced') {
+      skillCandidates.push({
+        name: entry.name,
+        detail: 'User',
+        filePath: path.join(userSkillsDir, entry.name, 'SKILL.md'),
+      });
+    }
+  }
+  if (projectSkillsDir) {
+    for (const entry of projectSkillEntries) {
+      if (entry.isDirectory() && entry.name !== '.trash' && entry.name !== 'synced') {
+        skillCandidates.push({
+          name: entry.name,
+          detail: 'Project',
+          filePath: path.join(projectSkillsDir, entry.name, 'SKILL.md'),
+        });
+      }
+    }
+  }
+
+  // Also include installed Claude plugin skills in parallel.
+  if (pluginsRaw) {
+    try {
+      const parsed = JSON.parse(pluginsRaw) as { plugins?: Record<string, Array<{ installPath?: string }>> };
+      const pluginEntries = Object.entries(parsed?.plugins ?? {});
+      const pluginSkillLists = await mapLimit(pluginEntries, CONTEXT_SCAN_CONCURRENCY, async ([key, records]) => {
+        const installPath = Array.isArray(records) ? records[0]?.installPath : undefined;
+        if (!installPath || typeof installPath !== 'string' || /^[\\/]{2}/.test(installPath.trim())) {
+          return [] as { name: string; detail: string; filePath: string }[];
+        }
+        const prefix = key.split('@')[0] || key;
+        const dir = path.join(installPath, 'skills');
+        const entries = await readDirSafeAsync(dir);
+        return entries
+          .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+          .map((e) => ({
+            name: `${prefix}:${e.name}`,
+            detail: 'Plugin',
+            filePath: path.join(dir, e.name, 'SKILL.md'),
+          }));
+      });
+      for (const batch of pluginSkillLists) skillCandidates.push(...batch);
+    } catch {
+      // ignore malformed installed_plugins.json
+    }
+  }
+
+  const [memTokens, agentTokens, skillTokens] = await Promise.all([
+    mapLimit(memCandidates, CONTEXT_SCAN_CONCURRENCY, (m) => estimateFileTokensAsync(m.filePath)),
+    mapLimit(agentCandidates, CONTEXT_SCAN_CONCURRENCY, (a) => estimateFileTokensAsync(a.filePath)),
+    mapLimit(skillCandidates, CONTEXT_SCAN_CONCURRENCY, (s) => estimateFileTokensAsync(s.filePath)),
+  ]);
+
+  const memoryFiles: ContextDetailItem[] = [];
+  const seenFiles = new Set<string>();
+  for (let i = 0; i < memCandidates.length; i++) {
+    const tokens = memTokens[i];
+    if (tokens <= 0) continue;
+    const norm = path.resolve(memCandidates[i].filePath).toLowerCase();
+    if (seenFiles.has(norm)) continue;
+    seenFiles.add(norm);
+    memoryFiles.push({
+      name: path.basename(memCandidates[i].filePath),
+      detail: memCandidates[i].detail,
+      tokens,
+    });
+  }
+
+  const customAgents: ContextDetailItem[] = agentCandidates.map((a, i) => ({
+    name: a.name,
+    detail: a.detail,
+    tokens: agentTokens[i],
+  }));
+
+  const skills: ContextDetailItem[] = [];
+  for (let i = 0; i < skillCandidates.length; i++) {
+    if (skillTokens[i] <= 0) continue;
+    skills.push({
+      name: skillCandidates[i].name,
+      detail: skillCandidates[i].detail,
+      tokens: skillTokens[i],
+    });
+  }
+
+  return { mcpTools, memoryFiles, skills, customAgents };
+}
+
+function assembleLocalContextEstimate(
+  session: Session | null,
+  details: {
+    mcpTools: ContextDetailItem[];
+    memoryFiles: ContextDetailItem[];
+    skills: ContextDetailItem[];
+    customAgents: ContextDetailItem[];
+  }
+): SessionContextBreakdown {
+  const maxTokens = session?.contextWindowTokens || 1_000_000;
+  const u = session?.totalUsage || {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+  };
+  const last = session?.lastContextTokens || 0;
+  const rawUsed = last > 0 && last <= maxTokens ? last : last > maxTokens ? 0 : u.inputTokens + u.outputTokens;
+  const usedTokens = Math.min(maxTokens, Math.max(0, rawUsed));
+
+  const memoryTokens = details.memoryFiles.reduce((s, i) => s + i.tokens, 0);
+  const agentTokens = details.customAgents.reduce((s, i) => s + i.tokens, 0);
+  const skillTokens = details.skills.reduce((s, i) => s + i.tokens, 0);
+  const overheadTokens = memoryTokens + agentTokens + skillTokens;
+  const messagesTokens = Math.max(0, usedTokens - Math.min(usedTokens, overheadTokens));
+
+  const autocompactTokens = Math.min(Math.round(maxTokens * 0.055), 33_000);
+  const freeTokens = Math.max(0, maxTokens - usedTokens - autocompactTokens);
+  const pctOf = (t: number) => Number(((t / Math.max(1, maxTokens)) * 100).toFixed(1));
+
+  const categories: ContextCategoryRow[] = [];
+  categories.push({
+    id: 'messages',
+    label: 'Messages',
+    tokens: messagesTokens,
+    pct: pctOf(messagesTokens),
+    group: 'active',
+  });
+  if (memoryTokens > 0) {
+    categories.push({
+      id: 'memory_files',
+      label: 'Memory files',
+      tokens: memoryTokens,
+      pct: pctOf(memoryTokens),
+      group: 'active',
+      expandableGroup: 'memory_files',
+    });
+  }
+  if (skillTokens > 0) {
+    categories.push({
+      id: 'skills',
+      label: 'Skills',
+      tokens: skillTokens,
+      pct: pctOf(skillTokens),
+      group: 'active',
+      expandableGroup: 'skills',
+    });
+  }
+  if (agentTokens > 0) {
+    categories.push({
+      id: 'custom_agents',
+      label: 'Custom agents',
+      tokens: agentTokens,
+      pct: pctOf(agentTokens),
+      group: 'active',
+      expandableGroup: 'custom_agents',
+    });
+  }
+  categories.push(
+    {
+      id: 'autocompact_buffer',
+      label: 'Autocompact buffer',
+      tokens: autocompactTokens,
+      pct: pctOf(autocompactTokens),
+      group: 'reserve',
+    },
+    {
+      id: 'free_space',
+      label: 'Free space',
+      tokens: freeTokens,
+      pct: pctOf(freeTokens),
+      group: 'reserve',
+    }
+  );
+
+  return {
+    source: 'estimated',
+    model: session?.model || 'claude',
+    usedTokens,
+    maxTokens,
+    usedPct: Math.min(100, Math.round((usedTokens / Math.max(1, maxTokens)) * 100)),
+    untilAutoCompactTokens: freeTokens,
+    categories,
+    details,
+  };
+}
+
+export async function buildLocalContextEstimateAsync(
+  session: Session | null,
+  projectPath?: string,
+  homeDir?: string
+): Promise<SessionContextBreakdown> {
+  const details = await scanLocalDetailsAsync(projectPath, homeDir);
+  return assembleLocalContextEstimate(session, details);
+}
+
 function scanLocalDetails(projectPath?: string): {
   mcpTools: ContextDetailItem[];
   memoryFiles: ContextDetailItem[];
@@ -222,95 +521,7 @@ export function buildLocalContextEstimate(
   session: Session | null,
   projectPath?: string
 ): SessionContextBreakdown {
-  const details = scanLocalDetails(projectPath);
-  const maxTokens = session?.contextWindowTokens || 1_000_000;
-  const u = session?.totalUsage || {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-  };
-  // lastContextTokens is what the last call actually sent. A value above the window is a leftover from
-  // the old per-turn sum (impossible as context), so treat it as unknown rather than "100% used".
-  const last = session?.lastContextTokens || 0;
-  const rawUsed = last > 0 && last <= maxTokens ? last : last > maxTokens ? 0 : u.inputTokens + u.outputTokens;
-  const usedTokens = Math.min(maxTokens, Math.max(0, rawUsed));
-
-  const memoryTokens = details.memoryFiles.reduce((s, i) => s + i.tokens, 0);
-  const agentTokens = details.customAgents.reduce((s, i) => s + i.tokens, 0);
-  const skillTokens = details.skills.reduce((s, i) => s + i.tokens, 0);
-  const overheadTokens = memoryTokens + agentTokens + skillTokens;
-  const messagesTokens = Math.max(0, usedTokens - Math.min(usedTokens, overheadTokens));
-
-  const autocompactTokens = Math.min(Math.round(maxTokens * 0.055), 33_000);
-  const freeTokens = Math.max(0, maxTokens - usedTokens - autocompactTokens);
-  const pctOf = (t: number) => Number(((t / Math.max(1, maxTokens)) * 100).toFixed(1));
-
-  const categories: ContextCategoryRow[] = [];
-  categories.push({
-    id: 'messages',
-    label: 'Messages',
-    tokens: messagesTokens,
-    pct: pctOf(messagesTokens),
-    group: 'active',
-  });
-  if (memoryTokens > 0) {
-    categories.push({
-      id: 'memory_files',
-      label: 'Memory files',
-      tokens: memoryTokens,
-      pct: pctOf(memoryTokens),
-      group: 'active',
-      expandableGroup: 'memory_files',
-    });
-  }
-  if (skillTokens > 0) {
-    categories.push({
-      id: 'skills',
-      label: 'Skills',
-      tokens: skillTokens,
-      pct: pctOf(skillTokens),
-      group: 'active',
-      expandableGroup: 'skills',
-    });
-  }
-  if (agentTokens > 0) {
-    categories.push({
-      id: 'custom_agents',
-      label: 'Custom agents',
-      tokens: agentTokens,
-      pct: pctOf(agentTokens),
-      group: 'active',
-      expandableGroup: 'custom_agents',
-    });
-  }
-  categories.push(
-    {
-      id: 'autocompact_buffer',
-      label: 'Autocompact buffer',
-      tokens: autocompactTokens,
-      pct: pctOf(autocompactTokens),
-      group: 'reserve',
-    },
-    {
-      id: 'free_space',
-      label: 'Free space',
-      tokens: freeTokens,
-      pct: pctOf(freeTokens),
-      group: 'reserve',
-    }
-  );
-
-  return {
-    source: 'estimated',
-    model: session?.model || 'claude',
-    usedTokens,
-    maxTokens,
-    usedPct: Math.min(100, Math.round((usedTokens / Math.max(1, maxTokens)) * 100)),
-    untilAutoCompactTokens: freeTokens,
-    categories,
-    details,
-  };
+  return assembleLocalContextEstimate(session, scanLocalDetails(projectPath));
 }
 
 export function parseClaudeContextMarkdown(
@@ -846,7 +1057,7 @@ export class ContextInspectorService {
       }
 
       if (!isClaude) {
-        const estimate = buildLocalContextEstimate(session, resolvedCwd);
+        const estimate = await buildLocalContextEstimateAsync(session, resolvedCwd);
         this.cacheSet(cacheKey, { key: cacheKey, at: Date.now(), data: estimate });
         return estimate;
       }
@@ -857,7 +1068,7 @@ export class ContextInspectorService {
       void this.runAndCache(cacheKey, session, resolvedCwd, sessionId, true).catch(() => {});
       const prior = this.findFallbackCached(session ? `${session.id}:` : 'draft:');
       if (prior) return prior.data;
-      return buildLocalContextEstimate(session, resolvedCwd);
+      return buildLocalContextEstimateAsync(session, resolvedCwd);
     }
 
     return this.runAndCache(cacheKey, session, resolvedCwd, sessionId, false);
@@ -911,6 +1122,6 @@ export class ContextInspectorService {
       }
     }
 
-    return buildLocalContextEstimate(session, cwd);
+    return buildLocalContextEstimateAsync(session, cwd);
   }
 }

@@ -75,6 +75,10 @@ import {
 import { computeTurnDiff, snapshotGitNumstat, type GitFileStatEntry } from './gitService';
 import type { BrowserBridgeService } from './browserBridge';
 import { AntigravitySubagentTailer } from './subagentTailer';
+import {
+  createSubagentCompletionNotice,
+  type SubagentCompletionNotice,
+} from './antigravitySubagentNotify';
 import { detach, previewJson, truncateDetached } from '../shared/detach';
 import { effortFor, ultracodeFor } from '../shared/effort';
 import { cleanSessionTitle } from '../shared/sessionTitle';
@@ -84,7 +88,14 @@ import { readCodexThreadContext } from './codexContext';
 import type { HeavyJobsService } from './heavyJobs';
 import { heavyInstruction } from '../shared/heavyJobs';
 import { DOT_SESSION_POLICY, formatDotMessagePrompt, parseDotMessage } from '../shared/dotMessage';
+import { CHUD_INLINE_IMAGE_NOTE } from '../shared/displayNote';
 import { SESSION_TOOL_TOKEN_ENV, SessionToolBridge } from './sessionToolBridge';
+import {
+  ON_DEMAND_MCP_TOKEN_ENV,
+  OnDemandMcpGateway,
+  shouldUseOnDemandMcp,
+  type OnDemandServerSpec,
+} from './onDemandMcp';
 import { SESSION_MGMT_SERVER, SESSION_SERVER } from './sessionTools';
 import {
   CODEX_LOGIN_COMMAND,
@@ -662,9 +673,7 @@ const LIVE_CLAUDE_IDLE_MS = 10 * 60_000;
  * can't see the app). Kept short and fixed, so it costs a few tokens and stays prompt-cached.
  */
 export const CHUD_DISPLAY_NOTE =
-  'You are running inside Chud Code, a desktop app for Claude Code. How it shows your replies: link to the exact existing image files (including their filenames and extensions), not a folder, whenever showing screenshots or visual evidence. Image file paths in code or links appear as clickable thumbnails. ' +
-  'Two images in the same folder with the same name apart from a `_before` / `_after` suffix (e.g. `wing_before.png` and `wing_after.png`) show as one tile that opens a drag-slider before/after comparison. ' +
-  'To give the user a comparison, save the pair that way and link both exact files separately. Only link a directory when you intentionally want the user to browse its contents.';
+  `You are running inside Chud Code, a desktop app for Claude Code. ${CHUD_INLINE_IMAGE_NOTE}`;
 
 /**
  * Full trusted system prompt appended to every Claude CLI session (fresh, resumed, forked, and
@@ -677,7 +686,7 @@ export const CHUD_CLAUDE_SYSTEM_PROMPT = `${CHUD_DISPLAY_NOTE}\n\n${DOT_SESSION_
  * re-injected once after compaction, since Antigravity takes no client system prompt.
  */
 export function antigravityStandingNoteText(heavyNames?: readonly string[]): string {
-  const parts = [DOT_SESSION_POLICY];
+  const parts = [CHUD_INLINE_IMAGE_NOTE, DOT_SESSION_POLICY];
   if (heavyNames !== undefined) parts.unshift(heavyInstruction(heavyNames));
   return `[Note from Chud Code: ${parts.join('\n\n')}]`;
 }
@@ -1096,8 +1105,16 @@ interface PersistentAcpEntry {
   idleKillTimer: NodeJS.Timeout | null;
   isTurnActive: () => boolean;
   isAwaitingSubagents: () => boolean;
+  canSteerActiveTurn: () => boolean;
+  getActiveAssistantMessageId: () => string | undefined;
+  steerCompletionNotice: (notice: SubagentCompletionNotice) => boolean;
   startTurn: (turnOpts: PersistentAcpTurnOpts) => void;
   dispose: () => void;
+}
+
+export interface AntigravitySteerObserver {
+  onStepProgress: (sessionId: string) => void;
+  onTurnSettled: (sessionId: string) => void;
 }
 
 export class CliRunner {
@@ -1135,8 +1152,9 @@ export class CliRunner {
   >();
   private sdkMcpHost: ClaudeSdkMcpHost | null = null;
   private sessionToolBridge: SessionToolBridge | null = null;
+  private readonly onDemandMcp: OnDemandMcpGateway;
   private heavyJobs: HeavyJobsService | null = null;
-  private claudeMcpConfig: { key: string; path: string } | null = null;
+  private readonly claudeMcpConfig = new Map<'ondemand' | 'direct', { key: string; path: string }>();
   private readonly turnOrigins = new Map<string, TurnOrigin>();
   /** Sessions whose sendMessage is between its checks and registering the new process. */
   private readonly startingSessions = new Set<string>();
@@ -1162,6 +1180,7 @@ export class CliRunner {
   private readonly limitLog = new LimitLog(() => this.store.getDataDir());
   private onMainClaudeRateLimit: ((info: unknown) => void) | null = null;
   private autoResumeHooks: AutoResumeHooks | null = null;
+  private antigravitySteerObserver: AntigravitySteerObserver | null = null;
 
   private readonly emit: (event: StreamEventPayload) => void;
 
@@ -1188,6 +1207,20 @@ export class CliRunner {
     this.ollamaProxy = new LocalOllamaSanitizerProxy(
       () => this.store.getSettings().ollamaBaseUrl || 'http://127.0.0.1:11434'
     );
+    this.onDemandMcp = new OnDemandMcpGateway({
+      cacheDir: path.join(this.store.getDataDir(), 'mcp-catalogs'),
+      allowed: (sid) => {
+        const s = this.store.getSession(sid);
+        return !!s && !s.archived;
+      },
+      killTree: (child) => killProcessTree(child),
+    });
+  }
+
+  /** Called when MCP sharing or on-demand/eager settings change in Settings. */
+  onMcpSettingsChanged(): void {
+    this.claudeMcpConfig.clear();
+    this.onDemandMcp.resetAllProcesses();
   }
 
   private browserBridgeStarting: Promise<void> | null = null;
@@ -1213,7 +1246,7 @@ export class CliRunner {
   /** Register the in-process MCP servers (ccd_session / ccd_session_mgmt) for Claude sessions. */
   setSdkMcpHost(host: ClaudeSdkMcpHost | null): void {
     this.sdkMcpHost = host;
-    this.claudeMcpConfig = null;
+    this.claudeMcpConfig.clear();
     // GPT and Gemini sessions reach the same tools through a loopback bridge (see sessionToolBridge.ts).
     this.sessionToolBridge?.stop();
     this.sessionToolBridge = host
@@ -1289,6 +1322,45 @@ export class CliRunner {
       return acp.activeSubagents.size + (this.store.getSession(sessionId)?.activeBackgroundTasks?.length || 0);
     }
     return 0;
+  }
+
+  /** Observer notified of Antigravity ACP step progress and turn settlement for mid-turn completion steering. */
+  setAntigravitySteerObserver(observer: AntigravitySteerObserver | null): void {
+    this.antigravitySteerObserver = observer;
+  }
+
+  /** True when the session has a live Antigravity ACP process in an active steerable foreground turn. */
+  canSteerAntigravityTurn(sessionId: string): boolean {
+    const acp = this.persistentAcp.get(sessionId);
+    if (!acp || acp.child.killed || acp.child.exitCode !== null) return false;
+    if (this.getPendingConfirmationForSession(sessionId)) return false;
+    return acp.canSteerActiveTurn();
+  }
+
+  /** Safe Antigravity conversation id (`acpSessionId`) for an active or resumed Antigravity session. */
+  getAntigravityConvId(sessionId: string): string | null {
+    const acp = this.persistentAcp.get(sessionId);
+    if (acp?.acpSessionId) return acp.acpSessionId;
+    const s = this.store.getSession(sessionId);
+    return s?.provider === 'antigravity' && s.cliSessionId ? s.cliSessionId : null;
+  }
+
+  /** Active assistant message id on a running Antigravity ACP turn (for reply lineage attribution). */
+  getActiveAssistantMessageId(sessionId: string): string | undefined {
+    const acp = this.persistentAcp.get(sessionId);
+    if (!acp || acp.child.killed || acp.child.exitCode !== null) return undefined;
+    return acp.getActiveAssistantMessageId();
+  }
+
+  /**
+   * Steers a child sub-session completion notice into an active Antigravity ACP turn without
+   * cancelling or resetting the turn. Returns true iff the steer RPC was accepted and written.
+   */
+  steerAntigravityCompletionNotice(sessionId: string, notice: SubagentCompletionNotice): boolean {
+    if (!this.canSteerAntigravityTurn(sessionId)) return false;
+    const acp = this.persistentAcp.get(sessionId);
+    if (!acp) return false;
+    return acp.steerCompletionNotice(notice);
   }
 
   /**
@@ -1654,6 +1726,7 @@ export class CliRunner {
   stopSession(sessionId: string): void {
     // Closed (or about to be deleted): its Codex process can no longer call the session tools.
     this.sessionToolBridge?.revoke(sessionId);
+    this.onDemandMcp.revoke(sessionId);
     const starting = this.startCancels.get(sessionId);
     if (starting) starting.cancelled = true;
     this.coldCompactions.get(sessionId)?.markStopped();
@@ -1761,6 +1834,7 @@ export class CliRunner {
     }
     this.codexService?.dispose();
     this.sessionToolBridge?.stop();
+    this.onDemandMcp.stop();
     for (const id of Array.from(this.activeProcesses.keys())) {
       this.stopSession(id);
     }
@@ -2946,8 +3020,11 @@ ${effectivePrompt}`
     // GPT through `codex app-server` (OpenAI's JSON-RPC protocol for third-party clients).
     if (session.provider === 'codex') {
       this.turnOrigins.set(session.id, internal.origin || 'human');
-      // Session tools need the bridge listening (it starts with the app; this only waits the first time).
-      await this.sessionToolBridge?.start().catch(() => {});
+      // Session tools and on-demand MCP need their loopback bridges listening.
+      await Promise.all([
+        this.sessionToolBridge?.start().catch(() => {}),
+        this.onDemandMcp.start().catch(() => {}),
+      ]);
       return this.runCodex({
         launch: binaryLaunch,
         session,
@@ -2967,8 +3044,11 @@ ${effectivePrompt}`
       // Who started this turn (a Claude, GPT or Gemini session can message a Gemini one): feeds the
       // session tools' loop guard the same way as a Claude turn.
       this.turnOrigins.set(session.id, internal.origin || 'human');
-      // Session tools need the bridge listening (it starts with the app; this only waits the first time).
-      await this.sessionToolBridge?.start().catch(() => {});
+      // Session tools and on-demand MCP need their loopback bridges listening.
+      await Promise.all([
+        this.sessionToolBridge?.start().catch(() => {}),
+        this.onDemandMcp.start().catch(() => {}),
+      ]);
       return this.runAntigravityAcp({
         binaryPath: binary.path,
         launch: binaryLaunch,
@@ -2985,7 +3065,26 @@ ${effectivePrompt}`
       });
     }
 
-    const cliArgs = this.buildCliArgs(session, effectivePrompt, ollamaBaseOverride, attachmentDirs);
+    let claudeOnDemandGrant: { token: string; env: Record<string, string>; release: () => void } | null = null;
+    if (session.provider === 'claude') {
+      const settings = this.store.getSettings();
+      const browserSpec = this.browserOnDemandSpec(workingCwd, 'claude');
+      if (browserSpec && shouldUseOnDemandMcp('chud-browser', settings)) {
+        await this.onDemandMcp.start().catch(() => {});
+        if (this.onDemandMcp.url) {
+          claudeOnDemandGrant = this.onDemandMcpGrant(session.id, [browserSpec]);
+          Object.assign(childEnv, claudeOnDemandGrant.env);
+        }
+      }
+    }
+
+    const cliArgs = this.buildCliArgs(
+      session,
+      effectivePrompt,
+      ollamaBaseOverride,
+      attachmentDirs,
+      Boolean(claudeOnDemandGrant)
+    );
     const launch = binaryLaunch;
 
     let child: ChildProcessWithoutNullStreams;
@@ -2998,6 +3097,7 @@ ${effectivePrompt}`
         env: childEnv,
       });
     } catch (err) {
+      claudeOnDemandGrant?.release();
       // e.g. EINVAL when a .cmd/.bat slips through (Node refuses batch files without a shell)
       const message = `Failed to launch ${binary.path}: ${err instanceof Error ? err.message : String(err)}`;
       session.status = 'error';
@@ -3007,6 +3107,11 @@ ${effectivePrompt}`
       this.emit({ type: 'session-updated', session });
       this.emit({ type: 'run-finished', sessionId: session.id });
       return { ok: false, error: message };
+    }
+    if (claudeOnDemandGrant) {
+      const releaseGrant = claudeOnDemandGrant.release;
+      child.once('exit', releaseGrant);
+      child.once('close', releaseGrant);
     }
     // Writes to a process that already exited fail asynchronously (EPIPE): without a listener that
     // would be an uncaught exception in the main process.
@@ -4518,7 +4623,10 @@ ${effectivePrompt}`
       this.store.scheduleSave();
       this.emit({ type: 'session-updated', session });
       void this.attachTurnDiffIfChanged(workingCwd, preTurnGit, session, assistantMsg);
-      if (!held) this.emit({ type: 'run-finished', sessionId: session.id });
+      if (!held) {
+        this.emit({ type: 'run-finished', sessionId: session.id });
+        this.antigravitySteerObserver?.onTurnSettled(session.id);
+      }
       this.coldCompactions.get(session.id)?.finish();
     });
 
@@ -4876,13 +4984,18 @@ ${effectivePrompt}`
     const { binaryPath, session, workingCwd, attachmentDirs, childEnv } = opts;
     // Claude Code's own MCP servers that Settings shares with Gemini (e.g. Blender): Antigravity
     // only sees the servers passed in session/new and session/resume.
-    const sharedMcp = geminiMcpServersFor(workingCwd, this.store.getSettings().geminiMcpShare);
+    const settings = this.store.getSettings();
+    const sharedMcp = geminiMcpServersFor(workingCwd, settings.geminiMcpShare);
     const sessionToolEntries = this.sessionToolBridge?.serversFor(process.execPath) || {};
     const sessionToolNames = Object.keys(sessionToolEntries);
+    const onDemandUrl = this.onDemandMcp.url;
     const mcpKey = JSON.stringify({
       sharedMcp,
       sessionTools: sessionToolNames,
       sessionToolUrl: sessionToolNames.length > 0 ? this.sessionToolBridge?.url || '' : '',
+      onDemandMcpServers: settings.onDemandMcpServers !== false,
+      mcpEagerServers: settings.mcpEagerServers || {},
+      onDemandUrl,
     });
 
     // Reuse an already-warm persistent ACP process for this session if cwd, permission mode and
@@ -4933,15 +5046,41 @@ ${effectivePrompt}`
       acpArgs.push('--add-dir', dir);
     }
 
-    // One session-tools token per Antigravity ACP process, revoked when the process exits or is disposed.
+    // Collect command-based MCP servers eligible for lazy on-demand startup (excludes session tools).
+    const onDemandSpecsByName = new Map<string, OnDemandServerSpec>();
+    if (onDemandUrl) {
+      const browserSpec = this.browserOnDemandSpec(workingCwd, 'antigravity');
+      if (browserSpec && shouldUseOnDemandMcp('chud-browser', settings)) {
+        onDemandSpecsByName.set('chud-browser', browserSpec);
+      }
+      for (const s of sharedMcp) {
+        if (!shouldUseOnDemandMcp(s.name, settings)) continue;
+        onDemandSpecsByName.set(s.name, {
+          name: s.name,
+          command: s.command,
+          args: s.args,
+          env: Object.fromEntries(s.env.map((e) => [e.name, e.value])),
+          cwd: workingCwd,
+          scopeKey: 'antigravity',
+        });
+      }
+    }
+
+    // One session-tools token and one on-demand MCP token per Antigravity ACP process, revoked on exit/dispose.
     const sessionGrant = sessionToolNames.length > 0 ? this.sessionToolGrant(session.id) : null;
+    const onDemandGrant =
+      onDemandSpecsByName.size > 0 ? this.onDemandMcpGrant(session.id, [...onDemandSpecsByName.values()]) : null;
     let sessionGrantReleased = false;
     const releaseSessionGrant = () => {
       if (sessionGrantReleased) return;
       sessionGrantReleased = true;
       sessionGrant?.release();
+      onDemandGrant?.release();
     };
-    const acpEnv = sessionGrant ? { ...childEnv, ...sessionGrant.env } : childEnv;
+    const acpEnv =
+      sessionGrant || onDemandGrant
+        ? { ...childEnv, ...(sessionGrant?.env || {}), ...(onDemandGrant?.env || {}) }
+        : childEnv;
 
     let child: ChildProcessWithoutNullStreams;
     try {
@@ -4979,6 +5118,8 @@ ${effectivePrompt}`
     let resumeReqId: number | null = null;
     let newSessReqId: number | null = null;
     let promptReqId: number | null = null;
+    const steerPromptReqIds = new Set<number>();
+    const deliveredFallbackKeys = new Set<string>();
     let yieldTimer: NodeJS.Timeout | null = null;
     let wakeQuietTimer: NodeJS.Timeout | null = null;
     let bgTaskPollTimer: NodeJS.Timeout | null = null;
@@ -5280,9 +5421,38 @@ ${effectivePrompt}`
       idleKillTimer: null,
       isTurnActive: () => !currentTurn.finished,
       isAwaitingSubagents: () => !currentTurn.finished && currentTurn.awaitingSubagents,
+      canSteerActiveTurn: () =>
+        !disposed &&
+        !child.killed &&
+        child.exitCode === null &&
+        Boolean(acpSessionId) &&
+        !currentTurn.finished &&
+        !currentTurn.awaitingSubagents &&
+        !this.getPendingConfirmationForSession(session.id),
+      getActiveAssistantMessageId: () => (!currentTurn.finished ? currentTurn.assistantMsg.id : undefined),
+      steerCompletionNotice: (notice) => {
+        if (
+          disposed ||
+          child.killed ||
+          child.exitCode !== null ||
+          !acpSessionId ||
+          currentTurn.finished ||
+          currentTurn.awaitingSubagents ||
+          this.getPendingConfirmationForSession(session.id)
+        ) {
+          return false;
+        }
+        const steerId = sendRpc('session/prompt', {
+          sessionId: acpSessionId,
+          prompt: [{ type: 'text', text: notice.promptText }],
+        });
+        steerPromptReqIds.add(steerId);
+        return true;
+      },
       startTurn: (turnOpts) => {
         if (disposed || !acpSessionId) return;
         cancelYieldTimer();
+        steerPromptReqIds.clear();
         if (entry.idleKillTimer) {
           clearTimeout(entry.idleKillTimer);
           entry.idleKillTimer = null;
@@ -5298,7 +5468,9 @@ ${effectivePrompt}`
       },
       dispose: () => {
         if (disposed) return;
+        const hadActiveTurn = !currentTurn.finished;
         disposed = true;
+        steerPromptReqIds.clear();
         releaseSessionGrant();
         cancelYieldTimer();
         if (wakeQuietTimer) {
@@ -5333,6 +5505,10 @@ ${effectivePrompt}`
           // ignore
         }
         killProcessTree(child);
+        if (hadActiveTurn) {
+          currentTurn.finished = true;
+          this.antigravitySteerObserver?.onTurnSettled(session.id);
+        }
       },
     };
     this.persistentAcp.set(session.id, entry);
@@ -5389,6 +5565,7 @@ ${effectivePrompt}`
       this.emit({ type: 'session-updated', session });
       void this.attachTurnDiffIfChanged(workingCwd, currentTurn.preTurnGit, session, msg);
       this.emit({ type: 'run-finished', sessionId: session.id });
+      this.antigravitySteerObserver?.onTurnSettled(session.id);
     };
 
     const scheduleYieldIfAwaitingSubagents = () => {
@@ -5476,8 +5653,10 @@ ${effectivePrompt}`
       currentTurn.finished = true;
       currentTurn.awaitingSubagents = false;
       promptReqId = null;
+      steerPromptReqIds.clear();
 
       if (alreadyYielded && !isError && !forceKill) {
+        this.antigravitySteerObserver?.onTurnSettled(session.id);
         scheduleIdleShutdownIfClear();
         this.coldCompactions.get(session.id)?.holds(true);
         this.coldCompactions.get(session.id)?.finish();
@@ -5515,7 +5694,10 @@ ${effectivePrompt}`
       this.store.scheduleSave();
       this.emit({ type: 'session-updated', session });
       void this.attachTurnDiffIfChanged(workingCwd, currentTurn.preTurnGit, session, msg);
-      if (!held) this.emit({ type: 'run-finished', sessionId: session.id });
+      if (!held) {
+        this.emit({ type: 'run-finished', sessionId: session.id });
+        this.antigravitySteerObserver?.onTurnSettled(session.id);
+      }
 
       if (forceKill || isError) {
         if (this.persistentAcp.get(session.id) === entry) {
@@ -5748,11 +5930,16 @@ ${effectivePrompt}`
                 ],
               }))
             : [];
-          acpMcpServers = [
-            ...sessionToolAcpServers,
-            ...(this.browserBridge && this.browserBridge.getBaseUrl()
+          const browserAcpEntry: AcpStdioServer[] =
+            this.browserBridge && this.browserBridge.getBaseUrl()
               ? [
-                  {
+                  (onDemandGrant &&
+                    onDemandSpecsByName.has('chud-browser') &&
+                    this.onDemandMcp.acpShimEntryFor(
+                      process.execPath,
+                      onDemandSpecsByName.get('chud-browser')!,
+                      onDemandGrant.token
+                    )) || {
                     name: 'chud-browser',
                     command: process.execPath,
                     args: [this.browserBridge.getMcpScriptPath()],
@@ -5763,9 +5950,15 @@ ${effectivePrompt}`
                     ],
                   },
                 ]
-              : []),
-            ...sharedMcp,
-          ];
+              : [];
+          const sharedAcpEntries: AcpStdioServer[] = sharedMcp.map((s) => {
+            const spec = onDemandSpecsByName.get(s.name);
+            return (
+              (onDemandGrant && spec && this.onDemandMcp.acpShimEntryFor(process.execPath, spec, onDemandGrant.token)) ||
+              s
+            );
+          });
+          acpMcpServers = [...sessionToolAcpServers, ...browserAcpEntry, ...sharedAcpEntries];
           if (session.cliSessionId) {
             resumeReqId = sendRpc('session/resume', {
               sessionId: session.cliSessionId,
@@ -5818,6 +6011,15 @@ ${effectivePrompt}`
             return;
           }
           configureAndPrompt(res.sessionId);
+          return;
+        }
+
+        if (typeof msg.id === 'number' && steerPromptReqIds.has(msg.id)) {
+          steerPromptReqIds.delete(msg.id);
+          // Mid-turn steer RPC finished: never close or fail the parent's primary turn here.
+          // Check transcript read-confirmation so confirmed notices are finalized immediately,
+          // while unread or declined notices safely fall back after the primary turn settles.
+          this.antigravitySteerObserver?.onStepProgress(session.id);
           return;
         }
 
@@ -5976,10 +6178,32 @@ ${effectivePrompt}`
                         // didn't already wake up natively within 2.5s
                         if (childConvId) {
                           const completedAt = Date.now();
+                          const lastChildAssistant = [...completedChild.messages]
+                            .reverse()
+                            .find((m) => m.role === 'assistant');
+                          const fallbackNotice = createSubagentCompletionNotice({
+                            lineage: {
+                              parentSessionId: session.id,
+                              childSessionId: completedChild.id,
+                              childTitle: completedChild.title,
+                              childRole: completedChild.subagentRole,
+                              branch: completedChild.worktree?.branch,
+                              worktreePath: completedChild.worktree?.path,
+                              originToolUseId: completedChild.originToolUseId,
+                              completionMessageId: lastChildAssistant?.id,
+                              childProvider: completedChild.provider,
+                              childModel: completedChild.model,
+                            },
+                            kind: completedChild.status === 'error' ? 'error' : 'finished',
+                            rawResultText: lastChildAssistant?.content || '',
+                            turnSignature: childConvId,
+                          });
                           setTimeout(() => {
                             if (disposed || (entry.isTurnActive() && !entry.isAwaitingSubagents())) return;
                             if (this.persistentAcp.get(session.id) !== entry) return;
                             if (session.updatedAt > completedAt + 300) return;
+                            if (deliveredFallbackKeys.has(fallbackNotice.key)) return;
+                            deliveredFallbackKeys.add(fallbackNotice.key);
                             const followupMsg: ChatMessage = {
                               id: crypto.randomUUID(),
                               role: 'assistant',
@@ -5997,7 +6221,7 @@ ${effectivePrompt}`
                             session.updatedAt = Date.now();
                             this.store.scheduleSave();
                             this.emit({ type: 'session-updated', session });
-                            const wakeupPrompt = `Your subagent "${completedChild.title}" has finished and reported back. Review its report and summarize the results for the user.`;
+                            const wakeupPrompt = `${fallbackNotice.promptText}\n\nYour subagent "${completedChild.title}" has finished and reported back. Review its report and summarize the results for the user.`;
                             entry.startTurn({
                               assistantMsg: followupMsg,
                               preTurnGit: null,
@@ -6075,6 +6299,7 @@ ${effectivePrompt}`
             session.contextWindowTokens = upd.size;
           }
           this.emit({ type: 'session-updated', session });
+          this.antigravitySteerObserver?.onStepProgress(session.id);
           scheduleYieldIfAwaitingSubagents();
         }
       }
@@ -6203,32 +6428,66 @@ ${effectivePrompt}`
   }
 
   /** Claude Code's stdio MCP servers shared with GPT sessions (same toggles as Gemini), plus the browser bridge. */
-  private codexMcpServers(cwd: string): Record<string, CodexMcpServer> {
+  private codexMcpServers(cwd: string): {
+    servers: Record<string, CodexMcpServer>;
+    onDemandSpecs: OnDemandServerSpec[];
+  } {
     const out: Record<string, CodexMcpServer> = {};
+    const onDemandSpecs: OnDemandServerSpec[] = [];
+    const settings = this.store.getSettings();
+    const canProxy = Boolean(this.onDemandMcp.url);
     // Chud Code's session tools. The token that binds them to this session is per app-server process
     // and forwarded from its environment by name (sessionToolBridge.ts, runCodex's processGrant).
     for (const [name, s] of Object.entries(this.sessionToolBridge?.serversFor(process.execPath) || {})) {
       out[name] = { command: s.command, args: s.args, env: s.env, envVars: s.env_vars, chudSessionTools: true };
     }
     if (this.browserBridge && this.browserBridge.getBaseUrl()) {
-      out['chud-browser'] = {
-        command: process.execPath,
-        args: [this.browserBridge.getMcpScriptPath()],
-        env: {
-          ELECTRON_RUN_AS_NODE: '1',
-          CHUD_BROWSER_URL: this.browserBridge.getBaseUrl(),
-        },
-        // The token is in the app-server's environment (buildChildEnv): forwarded by name, so it
-        // never lands in thread config on disk.
-        envVars: ['CHUD_BROWSER_TOKEN'],
-      };
+      const browserSpec = this.browserOnDemandSpec(cwd, 'codex');
+      const shim =
+        canProxy && browserSpec && shouldUseOnDemandMcp('chud-browser', settings)
+          ? this.onDemandMcp.shimEntryFor(process.execPath, browserSpec)
+          : null;
+      if (shim && browserSpec) {
+        onDemandSpecs.push(browserSpec);
+        out['chud-browser'] = { command: shim.command, args: shim.args, env: shim.env, envVars: shim.envVars };
+      } else {
+        out['chud-browser'] = {
+          command: process.execPath,
+          args: [this.browserBridge.getMcpScriptPath()],
+          env: {
+            ELECTRON_RUN_AS_NODE: '1',
+            CHUD_BROWSER_URL: this.browserBridge.getBaseUrl(),
+          },
+          // The token is in the app-server's environment (buildChildEnv): forwarded by name, so it
+          // never lands in thread config on disk.
+          envVars: ['CHUD_BROWSER_TOKEN'],
+        };
+      }
     }
-    for (const s of geminiMcpServersFor(cwd, this.store.getSettings().geminiMcpShare)) {
+    for (const s of geminiMcpServersFor(cwd, settings.geminiMcpShare)) {
       // Codex keys servers by name in its config table: keep names it accepts.
       if (!/^[A-Za-z0-9_-]{1,64}$/.test(s.name) || out[s.name]) continue;
-      out[s.name] = { command: s.command, args: s.args, env: Object.fromEntries(s.env.map((e) => [e.name, e.value])) };
+      const envObj = Object.fromEntries(s.env.map((e) => [e.name, e.value]));
+      const spec: OnDemandServerSpec = {
+        name: s.name,
+        command: s.command,
+        args: s.args,
+        env: envObj,
+        cwd,
+        scopeKey: 'codex',
+      };
+      const shim =
+        canProxy && shouldUseOnDemandMcp(s.name, settings)
+          ? this.onDemandMcp.shimEntryFor(process.execPath, spec)
+          : null;
+      if (shim) {
+        onDemandSpecs.push(spec);
+        out[s.name] = { command: shim.command, args: shim.args, env: shim.env, envVars: shim.envVars };
+      } else {
+        out[s.name] = { command: s.command, args: s.args, env: envObj };
+      }
     }
-    return out;
+    return { servers: out, onDemandSpecs };
   }
 
   private recordTurnUsage(session: Session, msg: ChatMessage, usage: TokenUsage): void {
@@ -6331,7 +6590,7 @@ ${effectivePrompt}`
     childEnv: NodeJS.ProcessEnv;
   }): { ok: boolean; error?: string } {
     const { session, workingCwd } = opts;
-    const mcpServers = this.codexMcpServers(workingCwd);
+    const { servers: mcpServers, onDemandSpecs } = this.codexMcpServers(workingCwd);
     const projectPath = this.store.getProject(session.projectId)?.path;
     const sessionTools = Object.values(mcpServers).some((s) => s.chudSessionTools);
     const mcpKey = codexMcpKey(mcpServers);
@@ -6352,16 +6611,18 @@ ${effectivePrompt}`
           mcpKey,
           // Re-read for every new process: edits to CLAUDE.md or skills apply without an app restart.
           context: () => readCodexThreadContext({ home: os.homedir(), cwd: workingCwd, projectPath, sessionTools, role: this.codexRole(session.id), heavyNames: this.heavyJobs ? (this.store.getSettings().heavyCommandNames ?? []) : undefined }),
-          // A new session-tools token for every app-server spawn, revoked when that process ends.
+          // A new session-tools token and on-demand MCP token for every app-server spawn, revoked on exit.
           // The same for what it starts through `chud-heavy`.
           processGrant: () => {
             const tools = sessionTools ? this.sessionToolGrant(session.id) : null;
+            const onDemand = onDemandSpecs.length > 0 ? this.onDemandMcpGrant(session.id, onDemandSpecs) : null;
             const heavy = this.heavyJobs?.newOwner(session.id);
             return {
-              env: { ...tools?.env, ...heavy?.env },
+              env: { ...tools?.env, ...onDemand?.env, ...heavy?.env },
               entered: heavy?.entered,
               release: () => {
                 tools?.release();
+                onDemand?.release();
                 heavy?.release();
               },
             };
@@ -6402,6 +6663,41 @@ ${effectivePrompt}`
     return { env: { [SESSION_TOOL_TOKEN_ENV]: token }, release: () => bridge.revokeToken(token) };
   }
 
+  /** One CLI process's on-demand MCP gateway token: in its env only, revoked (and children killed) on exit. */
+  private onDemandMcpGrant(
+    sessionId: string,
+    specs: OnDemandServerSpec[]
+  ): { token: string; env: Record<string, string>; release: () => void } {
+    const token = this.onDemandMcp.issue(sessionId, specs);
+    let released = false;
+    return {
+      token,
+      env: { [ON_DEMAND_MCP_TOKEN_ENV]: token },
+      release: () => {
+        if (released) return;
+        released = true;
+        this.onDemandMcp.revokeToken(token);
+      },
+    };
+  }
+
+  /** On-demand spec for Chud Code's built-in `chud-browser` stdio MCP server. */
+  private browserOnDemandSpec(cwd: string, scopeKey: string): OnDemandServerSpec | null {
+    if (!this.browserBridge || !this.browserBridge.getBaseUrl()) return null;
+    return {
+      name: 'chud-browser',
+      command: process.execPath,
+      args: [this.browserBridge.getMcpScriptPath()],
+      env: {
+        ELECTRON_RUN_AS_NODE: '1',
+        CHUD_BROWSER_URL: this.browserBridge.getBaseUrl(),
+        CHUD_BROWSER_TOKEN: this.browserBridge.getToken(),
+      },
+      cwd,
+      scopeKey,
+    };
+  }
+
   /**
    * A session that was archived or switched provider (or is gone): revoke its session-tools tokens
    * and close any idle Codex / Antigravity process that no longer matches. Call after a session's
@@ -6412,6 +6708,9 @@ ${effectivePrompt}`
     const usesBridge = !!s && !s.archived && (s.provider === 'codex' || s.provider === 'antigravity');
     if (!usesBridge || providerChanged) {
       this.sessionToolBridge?.revoke(sessionId);
+    }
+    if (!s || s.archived || providerChanged) {
+      this.onDemandMcp.revoke(sessionId);
     }
     if (!s || s.archived || s.provider !== 'codex') {
       const codex = this.persistentCodex.get(sessionId);
@@ -6471,15 +6770,26 @@ ${effectivePrompt}`
   }
 
   /**
-   * One --mcp-config file for Claude sessions: the browser MCP (stdio) plus the in-process
-   * session servers (type "sdk"), whose traffic arrives as `mcp_message` control requests.
+   * One --mcp-config file for Claude sessions: the browser MCP (stdio, or lazy on-demand shim when
+   * enabled — token stays in process env, never written to disk) plus the in-process session servers
+   * (type "sdk"), whose traffic arrives as `mcp_message` control requests.
    */
-  private getClaudeMcpConfigPath(): string | null {
+  private getClaudeMcpConfigPath(useOnDemandBrowser = false): string | null {
     const browserPath = this.browserBridge?.getMcpConfigPath() || null;
     const sdkNames = (this.sdkMcpHost?.serverNames() || []).filter((n) => SDK_MCP_SERVER_NAME_RE.test(n));
-    if (sdkNames.length === 0) return browserPath;
+    const onDemandBrowser =
+      useOnDemandBrowser && this.onDemandMcp.url
+        ? (() => {
+            const spec = this.browserOnDemandSpec('', 'claude');
+            const shim = spec ? this.onDemandMcp.shimEntryFor(process.execPath, spec) : null;
+            return shim ? { command: shim.command, args: shim.args, env: shim.env } : null;
+          })()
+        : null;
+    if (sdkNames.length === 0 && !onDemandBrowser) return browserPath;
     let servers: Record<string, unknown> = {};
-    if (browserPath) {
+    if (onDemandBrowser) {
+      servers['chud-browser'] = onDemandBrowser;
+    } else if (browserPath) {
       try {
         const parsed = JSON.parse(fs.readFileSync(browserPath, 'utf8')) as { mcpServers?: Record<string, unknown> };
         if (parsed.mcpServers && typeof parsed.mcpServers === 'object') servers = { ...parsed.mcpServers };
@@ -6489,15 +6799,27 @@ ${effectivePrompt}`
     }
     for (const name of sdkNames) servers[name] = { type: 'sdk', name };
     const body = JSON.stringify({ mcpServers: servers }, null, 2);
-    if (this.claudeMcpConfig && this.claudeMcpConfig.key === body && fs.existsSync(this.claudeMcpConfig.path)) {
-      return this.claudeMcpConfig.path;
+    const mode: 'ondemand' | 'direct' = onDemandBrowser ? 'ondemand' : 'direct';
+    const cached = this.claudeMcpConfig.get(mode);
+    if (cached && cached.key === body && fs.existsSync(cached.path)) {
+      return cached.path;
     }
-    const outPath = path.join(this.store.getDataDir(), 'claude-mcp.json');
+    const outPath = path.join(
+      this.store.getDataDir(),
+      mode === 'ondemand' ? 'claude-mcp-ondemand.json' : 'claude-mcp.json'
+    );
+    const tmpPath = `${outPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
     try {
-      fs.writeFileSync(outPath, body, { encoding: 'utf8', mode: 0o600 });
-      this.claudeMcpConfig = { key: body, path: outPath };
+      fs.writeFileSync(tmpPath, body, { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmpPath, outPath);
+      this.claudeMcpConfig.set(mode, { key: body, path: outPath });
       return outPath;
     } catch {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore
+      }
       return browserPath;
     }
   }
@@ -6594,7 +6916,8 @@ ${effectivePrompt}`
     session: Session,
     prompt: string,
     ollamaBaseOverride?: string,
-    attachmentDirs: string[] = []
+    attachmentDirs: string[] = [],
+    useOnDemandBrowser = false
   ): string[] {
     // Values persisted in the session (or imported from transcripts) are re-validated so they can
     // never be parsed as extra flags by the CLI.
@@ -6628,7 +6951,7 @@ ${effectivePrompt}`
       for (const dir of attachmentDirs) {
         args.push('--add-dir', dir);
       }
-      const mcpCfg = this.getClaudeMcpConfigPath();
+      const mcpCfg = this.getClaudeMcpConfigPath(useOnDemandBrowser);
       if (mcpCfg) {
         args.push('--mcp-config', mcpCfg);
       }
